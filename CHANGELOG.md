@@ -94,18 +94,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **"Start session" brings back a session that has no file yet** (issue
-  #142, pi-extension). The room registry can hold a Pi session id whose
-  file does not exist: the conversation was deleted, or the session was left
-  before its first message, because Pi writes the file with the first message.
-  `pi --session <id>` then answered `No session found matching`, exited at
-  once, the tmux session closed with it, and the app had already reported
-  "resuming the saved Pi session".
-  - **Fix**: the handler now runs `pi --session-id <id>`. Pi opens that
-    session or creates it, so the tile comes back either way.
-  - **Still open in #142**: a session that already runs elsewhere is started a
-    second time instead of refused.
-
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
@@ -121,6 +109,25 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.5] - 2026-11-30
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **"Start session" brings back a session that has no file yet** (issue
+  #142). The room registry can hold a Pi session id whose file does not
+  exist: the conversation was deleted, or the session was left before its
+  first message, because Pi writes the file with the first message.
+  `pi --session <id>` then answered `No session found matching`, exited at
+  once, the tmux session closed with it, and the app had already reported
+  "resuming the saved Pi session".
+  - **Fix**: the handler now runs `pi --session-id <id>`. Pi opens that
+    session or creates it, so the tile comes back either way.
+  - **Still open in #142**: a session that already runs elsewhere is started a
+    second time instead of refused.
 
 ## [0.10.4] - 2026-11-28
 
