@@ -146,16 +146,35 @@ export function terminalKindHere(): OpenTerminalOutcome["method"] {
 }
 
 /**
+ * The `agent_name` a Pi started in `cwd` announces, when the folder's FILE
+ * config sets one (issue #149). File config only — this also runs inside the
+ * device daemon, whose inline config (room `device`) is not the folder's.
+ * Worktree creation writes such a name (see `saveLocalConfig` below), so a
+ * new worktree's Pi does not use the folder's default room.
+ */
+export function folderConfigName(cwd: string): string | undefined {
+  return loadLocalConfigFile(cwd).agent_name;
+}
+
+/**
+ * The room a Pi started in `cwd` announces. "Start session" looks the
+ * room's stored session id up under it and names the tmux session after it
+ * (issue #149). A custom `agent_name` makes the room name-scoped, exactly as
+ * `roomIdFor` does for the session itself; without one `roomIdFor` returns
+ * the folder's legacy room.
+ */
+export function roomForFolder(cwd: string): string {
+  return roomIdFor(cwd, folderConfigName(cwd));
+}
+
+/**
  * The tmux session name when a caller gives none: the room the Pi started in
- * `cwd` will announce. A custom `agent_name` in the folder's FILE config makes
- * the room name-scoped, exactly as `roomIdFor` does for the session itself.
- * File config only — this also runs inside the device daemon, whose inline
- * config (room `device`) is not the folder's. One fallback for every caller,
- * so a session started from "Start session" and one started from "Open
- * terminal" in the same folder end up in the same tmux session.
+ * `cwd` will announce. One fallback for every caller, so a session started
+ * from "Start session" and one started from "Open terminal" in the same
+ * folder end up in the same tmux session.
  */
 export function defaultTermuxSessionName(cwd: string): string {
-  return roomIdFor(cwd, loadLocalConfigFile(cwd).agent_name);
+  return roomForFolder(cwd);
 }
 
 /** Quote a token for a cmd.exe double-quoted context (paths have no "). */

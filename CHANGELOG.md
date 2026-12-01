@@ -94,6 +94,22 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **"Start session" finds the stored session of the room the folder's Pi
+  really uses** (issue #149, pi-extension). The device daemon derived the
+  room from the request alone. A tile that has no name sent none, so the
+  daemon looked in the folder's default room. A worktree the app created
+  carries the project's name in its config, and its Pi announces another
+  room. On 2026-12-01 the stored session id was not found there, the daemon
+  ran `pi --continue`, and a new session replaced the room's. The tile stayed
+  offline and the app reported success.
+  - **Now**: the room is the one a Pi started in that folder announces. The
+    stored id is looked up there and the tmux session is named after it, so
+    the fix for #142 is reached.
+  - **Refused**: a tile that names a room the folder's Pi will not use. The
+    reply says under which name that Pi runs, and nothing is started.
+  - **Logged**: one line per start in the handling session's `ext-<room>.log`
+    (the device daemon's on a phone): room, folder, command and the
+    launcher's result, on failure too.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local

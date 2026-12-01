@@ -6349,11 +6349,11 @@ export function _routeClientMessageFrom(
       void handleChangeLayout(sender, msg);
       break;
     // Plan/124 — bring an offline session back to life in its own cwd: the
-    // device daemon asks the supervisor for a transient `pi --mode rpc
-    // --continue` spawn (resumes the existing conversation, re-announces the
-    // same room). No new worktree, no pin.
+    // device daemon opens a visible terminal there that resumes the room's
+    // stored Pi session (plan/152, issue #149). No new worktree, no pin.
+    // Issue #149 — every start leaves one line in this session's ext log.
     case "start_session_request":
-      void handleStartSession(sender, msg);
+      void handleStartSession(sender, msg, (event, detail) => _relayLog(ext.myRoomId, event, detail));
       break;
     // Plan/173 — the paired device describes itself (host class, terminal
     // kind, startable agents, version) for the app's start sheet.

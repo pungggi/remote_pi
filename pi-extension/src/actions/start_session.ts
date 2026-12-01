@@ -9,10 +9,16 @@
  * deleted one has none either, so `pi --session <id>` would exit at once and
  * take the terminal with it (issue #142).
  *
- * Older rooms have no stored ID. They open the SAME kind of visible terminal
- * with `pi --continue`, preserving the cwd's most-recent conversation without
- * a hidden RPC process. Because the App↔Pi room is `roomIdFor(cwd, name)`,
- * either path re-announces the SAME room and the tile flips live.
+ * Rooms with no stored ID open the SAME kind of visible terminal with
+ * `pi --continue`, preserving the cwd's most-recent conversation without
+ * a hidden RPC process.
+ *
+ * Issue #149 — the room is the one a Pi started in `cwd` announces
+ * (`roomForFolder`). The stored ID is looked up there and the tmux session is
+ * named after it. The request's name counts only when the folder's Pi will
+ * use it too; a tile that names another room could never come online, so it
+ * is refused instead of starting a Pi that shows up elsewhere. The started Pi
+ * re-announces that same room and the tile flips live.
  *
  * Plan/173 — the request may name another agent and a one-session model.
  * `agent: "agy"` starts `remote-pi agy` in the folder instead: AGY has no
@@ -35,8 +41,10 @@ import { roomIdFor } from "../rooms.js";
 import { readRoomsRegistry } from "../session/rooms_registry.js";
 import {
   AGY_TMUX_SIZE,
+  folderConfigName,
   openTerminalTab,
   readStartSelection,
+  roomForFolder,
   startModelProblem,
 } from "./open_terminal.js";
 
@@ -45,9 +53,18 @@ type StartSessionRequestMsg = Extract<
   { type: "start_session_request" }
 >;
 
+/**
+ * Issue #149 — one durable line per start, written to the log of the session
+ * that handles the request (`~/.pi/piper/ext-<room>.log`; the device daemon's
+ * on a phone): room, folder, command and the launcher's result, on failure
+ * too. The 2026-12-01 start on the owner's phone left no trace at all.
+ */
+export type StartSessionLog = (event: string, detail?: string) => void;
+
 export async function handleStartSession(
   sender: ActionReplySender,
   msg: StartSessionRequestMsg,
+  log: StartSessionLog = () => {},
 ): Promise<void> {
   // Plan/173 — a bad agent or model token is refused before the folder is
   // even looked at.
@@ -92,7 +109,35 @@ export async function handleStartSession(
     return;
   }
 
-  const roomId = roomIdFor(cwd, name);
+  // AGY announces no room: the reply's room id only names the tmux session.
+  let roomId: string;
+  if (selection.agent === "agy") {
+    roomId = roomIdFor(cwd, name);
+  } else {
+    // Issue #149 — a Pi in `cwd` uses the folder's config name (worktree
+    // creation writes one), so a tile that sends no name must not fall back
+    // to the folder's default room. A tile that names another room can never
+    // come online this way: refuse instead of starting a second session.
+    const folderRoom = roomForFolder(cwd);
+    roomId = name ? roomIdFor(cwd, name) : folderRoom;
+    if (roomId !== folderRoom) {
+      log("start-session refused", `room=${roomId} folder_room=${folderRoom} cwd=${cwd}`);
+      // The name the folder's Pi really uses: its config name, else the
+      // folder's default one.
+      const configName = folderConfigName(cwd);
+      sender.send({
+        type: "start_session_result",
+        in_reply_to: msg.id,
+        ok: false,
+        room_id: roomId,
+        message:
+          "Not started: the Pi in this folder runs as " +
+          (configName ? `"${configName}"` : "the folder's default name") +
+          " and would come online on that session's tile, not on this one.",
+      });
+      return;
+    }
+  }
   const sessionId = readRoomsRegistry().get(roomId)?.sessionId?.trim();
   let command: string;
   let successMessage: string;
@@ -108,6 +153,7 @@ export async function handleStartSession(
       ? "Opened terminal — resuming the Pi session of this room."
       : "Opened terminal — continuing the latest Pi session in this folder.";
   }
+  const what = `room=${roomId} cwd=${cwd} command=${command}`;
   void openTerminalTab(
     cwd,
     command,
@@ -118,6 +164,7 @@ export async function handleStartSession(
       : { newWindow: true, sessionName: roomId },
   ).then(
     (outcome) => {
+      log("start-session", `${what} via=${outcome.method} ${outcome.ok ? "ok" : `failed: ${outcome.message}`}`);
       sender.send({
         type: "start_session_result",
         in_reply_to: msg.id,
@@ -127,12 +174,14 @@ export async function handleStartSession(
       });
     },
     (e: unknown) => {
+      const message = e instanceof Error ? e.message : String(e);
+      log("start-session failed", `${what} error=${message}`);
       sender.send({
         type: "start_session_result",
         in_reply_to: msg.id,
         ok: false,
         room_id: roomId,
-        message: e instanceof Error ? e.message : String(e),
+        message,
       });
     },
   );
