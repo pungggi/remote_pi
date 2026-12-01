@@ -94,23 +94,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **"Start session" finds the stored session of the room the folder's Pi
-  really uses** (issue #149, pi-extension). The device daemon derived the
-  room from the request alone. A tile that has no name sent none, so the
-  daemon looked in the folder's default room. A worktree the app created
-  carries the project's name in its config, and its Pi announces another
-  room. On 2026-12-01 the stored session id was not found there, the daemon
-  ran `pi --continue`, and a new session replaced the room's. The tile stayed
-  offline and the app reported success.
-  - **Now**: the room is the one a Pi started in that folder announces. The
-    stored id is looked up there and the tmux session is named after it, so
-    the fix for #142 is reached.
-  - **Refused**: a tile that names a room the folder's Pi will not use and
-    has no stored session. The reply says under which name that Pi runs, and
-    nothing is started. A stored session is resumed as before.
-  - **Logged**: one line per start in the handling session's `ext-<room>.log`
-    (the device daemon's on a phone): room, folder, whether a stored session
-    was found, the command and the launcher's result, on failure too.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
@@ -126,6 +109,31 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.6] - 2026-12-01
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **"Start session" finds the stored session of the room the folder's Pi
+  really uses** (issue #149). The device daemon derived the room from the
+  request alone. A tile that has no name sent none, so the daemon looked in
+  the folder's default room. A worktree the app created carries the project's
+  name in its config, and its Pi announces another room. On 2026-12-01 the
+  stored session id was not found there, the daemon ran `pi --continue`, and
+  a new session replaced the room's. The tile stayed offline and the app
+  reported success.
+  - **Now**: the room is the one a Pi started in that folder announces. The
+    stored id is looked up there and the tmux session is named after it, so
+    the fix for #142 is reached.
+  - **Refused**: a tile that names a room the folder's Pi will not use and
+    has no stored session. The reply says under which name that Pi runs, and
+    nothing is started. A stored session is resumed as before.
+  - **Logged**: one line per start in the handling session's `ext-<room>.log`
+    (the device daemon's on a phone): room, folder, whether a stored session
+    was found, the command and the launcher's result, on failure too.
 
 ## [0.10.5] - 2026-11-30
 
