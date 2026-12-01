@@ -309,7 +309,8 @@ handled it, the device daemon's `~/.pi/piper/ext-device.log` on a phone:
 `start-session room=<room> cwd=<folder> stored_id=<yes|no> command=<command>
 via=tmux ok`. A failed start logs the launcher's message. The line is in the
 log of the session that handled the request, which is not always the room it
-is about. `tile_room=` appears when the request named another room.
+is about. `tile_room=` names the room the request's name stood for, when that
+is not the folder's room.
 
 ## Manual steps (fallback for `phone-setup`)
 
