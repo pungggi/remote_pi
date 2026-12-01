@@ -15,10 +15,10 @@
  *
  * Issue #149 — the room is the one a Pi started in `cwd` announces
  * (`roomForFolder`). The stored ID is looked up there and the tmux session is
- * named after it. The request's name counts only when the folder's Pi will
- * use it too; a tile that names another room could never come online, so it
- * is refused instead of starting a Pi that shows up elsewhere. The started Pi
- * re-announces that same room and the tile flips live.
+ * named after it, so the started Pi re-announces that room and the tile
+ * flips live. A tile that names a room the folder's Pi will not use is
+ * served only through its stored session, resumed as before; with none it is
+ * refused instead of a blind `pi --continue` that shows up on another tile.
  *
  * Plan/173 — the request may name another agent and a one-session model.
  * `agent: "agy"` starts `remote-pi agy` in the folder instead: AGY has no
@@ -111,16 +111,21 @@ export async function handleStartSession(
 
   // AGY announces no room: the reply's room id only names the tmux session.
   let roomId: string;
+  let sessionId: string | undefined;
   if (selection.agent === "agy") {
     roomId = roomIdFor(cwd, name);
   } else {
     // Issue #149 — a Pi in `cwd` uses the folder's config name (worktree
     // creation writes one), so a tile that sends no name must not fall back
-    // to the folder's default room. A tile that names another room can never
-    // come online this way: refuse instead of starting a second session.
+    // to the folder's default room.
     const folderRoom = roomForFolder(cwd);
     roomId = name ? roomIdFor(cwd, name) : folderRoom;
-    if (roomId !== folderRoom) {
+    sessionId = readRoomsRegistry().get(roomId)?.sessionId?.trim();
+    // A tile that names a room the folder's Pi will not use can only come
+    // back through its stored session, which is resumed as before. Without
+    // one the old path was a blind `pi --continue` that shows up elsewhere:
+    // refuse it with a message instead of starting a second session.
+    if (roomId !== folderRoom && !sessionId) {
       log("start-session refused", `room=${roomId} folder_room=${folderRoom} cwd=${cwd}`);
       // The name the folder's Pi really uses: its config name, else the
       // folder's default one.
@@ -138,7 +143,6 @@ export async function handleStartSession(
       return;
     }
   }
-  const sessionId = readRoomsRegistry().get(roomId)?.sessionId?.trim();
   let command: string;
   let successMessage: string;
   if (selection.agent === "agy") {
@@ -153,7 +157,9 @@ export async function handleStartSession(
       ? "Opened terminal — resuming the Pi session of this room."
       : "Opened terminal — continuing the latest Pi session in this folder.";
   }
-  const what = `room=${roomId} cwd=${cwd} command=${command}`;
+  // `stored_id=no` is the start that found no session for the room (issue
+  // #149): the line must show that without reading the command.
+  const what = `room=${roomId} cwd=${cwd} stored_id=${sessionId ? "yes" : "no"} command=${command}`;
   void openTerminalTab(
     cwd,
     command,

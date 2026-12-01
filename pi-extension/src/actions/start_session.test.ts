@@ -126,7 +126,7 @@ describe("handleStartSession visible terminal resume", () => {
     // Issue #149 — a failed start leaves a line too.
     expect(log).toHaveBeenCalledWith(
       "start-session",
-      "room=room-1 cwd=/x command=pi --session-id 'saved-id' via=wt failed: wt failed",
+      "room=room-1 cwd=/x stored_id=yes command=pi --session-id 'saved-id' via=wt failed: wt failed",
     );
   });
 
@@ -225,7 +225,7 @@ describe("handleStartSession visible terminal resume", () => {
     }]);
     expect(log).toHaveBeenCalledWith(
       "start-session",
-      `room=folder-room cwd=/x command=pi --session-id '${sessionId}' via=tmux ok`,
+      `room=folder-room cwd=/x stored_id=yes command=pi --session-id '${sessionId}' via=tmux ok`,
     );
   });
 
@@ -254,7 +254,6 @@ describe("handleStartSession visible terminal resume", () => {
     } as StartMsg, log);
     await flush();
 
-    expect(readRoomsRegistry).not.toHaveBeenCalled();
     expect(openTerminalTab).not.toHaveBeenCalled();
     expect(s.sent).toEqual([{
       type: "start_session_result",
@@ -268,6 +267,43 @@ describe("handleStartSession visible terminal resume", () => {
     expect(log).toHaveBeenCalledWith(
       "start-session refused",
       "room=tile-room folder_room=folder-room cwd=/x",
+    );
+  });
+
+  // Review of PR #150: a tile whose Pi ran under another name keeps its
+  // stored session. That conversation is resumed as before; the Pi shows up
+  // under the folder's current name.
+  test("a tile that names another room is still resumed through its stored session", async () => {
+    const sessionId = "01a20ff1-88bf-7598-94f4-7b4cd7de6638";
+    vi.mocked(roomForFolder).mockReturnValue("folder-room");
+    vi.mocked(roomIdFor).mockReturnValue("tile-room");
+    vi.mocked(readRoomsRegistry).mockReturnValue(new Map([
+      ["tile-room", { cwd: "/x", roomId: "tile-room", lastSeenAt: 1, sessionId }],
+    ]));
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+
+    handleStartSession(s as any, {
+      type: "start_session_request", id: "stale-tile", cwd: "/x", name: "worker",
+    } as StartMsg, log);
+    await flush();
+
+    expect(openTerminalTab).toHaveBeenCalledWith(
+      "/x",
+      `pi --session-id '${sessionId}'`,
+      { newWindow: true, sessionName: "tile-room" },
+    );
+    expect(s.sent).toEqual([{
+      type: "start_session_result",
+      in_reply_to: "stale-tile",
+      ok: true,
+      room_id: "tile-room",
+      message: "Opened terminal — resuming the Pi session of this room.",
+    }]);
+    expect(log).toHaveBeenCalledWith(
+      "start-session",
+      `room=tile-room cwd=/x stored_id=yes command=pi --session-id '${sessionId}' via=tmux ok`,
     );
   });
 
@@ -320,7 +356,7 @@ describe("handleStartSession visible terminal resume", () => {
     expect(s.sent[0]).toMatchObject({ ok: false, room_id: "room-1", message: "boom" });
     expect(log).toHaveBeenCalledWith(
       "start-session failed",
-      "room=room-1 cwd=/x command=pi --continue error=boom",
+      "room=room-1 cwd=/x stored_id=no command=pi --continue error=boom",
     );
   });
 });
