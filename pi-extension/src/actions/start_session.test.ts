@@ -4,7 +4,8 @@
  * rooms use `pi --continue`.
  *
  * Issue #149 — the room is the one a Pi started in the folder announces, so
- * a tile without a name still finds the stored ID.
+ * a tile without a name still finds the stored ID, and a tile that carries
+ * another name (the folder name of a worktree) is started all the same.
  */
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -24,13 +25,12 @@ vi.mock("./open_terminal.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("./open_terminal.js")>(),
   openTerminalTab: vi.fn(),
   roomForFolder: vi.fn(() => "room-1"),
-  folderConfigName: vi.fn(() => undefined),
 }));
 
 import { handleStartSession } from "./start_session.js";
 import { roomIdFor } from "../rooms.js";
 import { readRoomsRegistry } from "../session/rooms_registry.js";
-import { folderConfigName, openTerminalTab, roomForFolder } from "./open_terminal.js";
+import { openTerminalTab, roomForFolder } from "./open_terminal.js";
 import type { ClientMessage, ServerMessage } from "../protocol/types.js";
 
 type StartMsg = Extract<ClientMessage, { type: "start_session_request" }>;
@@ -45,6 +45,14 @@ function flush() {
 }
 
 const OK = { ok: true, message: "opened", method: "tmux" as const };
+const STORED = "01a231da-4473-7158-979c-b4e730373b23";
+
+function registryWith(...pairs: [string, string][]) {
+  return new Map(pairs.map(([roomId, sessionId]) => [
+    roomId,
+    { cwd: "/x", roomId, lastSeenAt: 1, sessionId },
+  ]));
+}
 
 describe("handleStartSession visible terminal resume", () => {
   beforeEach(() => {
@@ -53,17 +61,13 @@ describe("handleStartSession visible terminal resume", () => {
     vi.mocked(roomIdFor).mockReturnValue("room-1");
     vi.mocked(roomForFolder).mockReset();
     vi.mocked(roomForFolder).mockReturnValue("room-1");
-    vi.mocked(folderConfigName).mockReset();
-    vi.mocked(folderConfigName).mockReturnValue(undefined);
     vi.mocked(readRoomsRegistry).mockReturnValue(new Map());
     vi.mocked(openTerminalTab).mockReset();
   });
 
   test("stored ID opens a new visible terminal with pi --session-id", async () => {
     const sessionId = "123e4567-e89b-42d3-a456-426614174000";
-    vi.mocked(readRoomsRegistry).mockReturnValue(new Map([
-      ["room-1", { cwd: "/x", roomId: "room-1", lastSeenAt: 1, sessionId }],
-    ]));
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", sessionId]));
     vi.mocked(openTerminalTab).mockResolvedValue({ ...OK, method: "wt" });
     const s = fakeSender();
 
@@ -93,9 +97,7 @@ describe("handleStartSession visible terminal resume", () => {
   // deleted. The start must not use `pi --session`, which exits then.
   test("a stored ID whose session has no file is started, not refused", async () => {
     const sessionId = "01a22212-e81e-70d3-ad8d-f657d0ed74c5";
-    vi.mocked(readRoomsRegistry).mockReturnValue(new Map([
-      ["room-1", { cwd: "/x", roomId: "room-1", lastSeenAt: 1, sessionId }],
-    ]));
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", sessionId]));
     vi.mocked(openTerminalTab).mockResolvedValue(OK);
 
     handleStartSession(fakeSender() as any, {
@@ -109,9 +111,7 @@ describe("handleStartSession visible terminal resume", () => {
   });
 
   test("exact terminal failure does not fall back to a different session", async () => {
-    vi.mocked(readRoomsRegistry).mockReturnValue(new Map([
-      ["room-1", { cwd: "/x", roomId: "room-1", lastSeenAt: 1, sessionId: "saved-id" }],
-    ]));
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", "saved-id"]));
     vi.mocked(openTerminalTab).mockResolvedValue({ ok: false, message: "wt failed", method: "wt" });
     const s = fakeSender();
     const log = vi.fn();
@@ -149,7 +149,7 @@ describe("handleStartSession visible terminal resume", () => {
     }]);
   });
 
-  test("a custom name scopes the registry room and a blank name uses the folder's room", async () => {
+  test("a custom name and a blank name both look in the room the folder's Pi announces", async () => {
     vi.mocked(openTerminalTab).mockResolvedValue(OK);
 
     handleStartSession(fakeSender() as any, {
@@ -190,16 +190,13 @@ describe("handleStartSession visible terminal resume", () => {
     expect(openTerminalTab).not.toHaveBeenCalled();
   });
 
-  // Issue #149 — the 2026-12-01 start on the owner's phone. The tile of an
+  // Issue #149, first face (2026-12-01 14:45, 0.10.5): the tile of an
   // app-created worktree has no name, and the worktree's Pi announces the
   // room of its config name, not the folder's default room. The daemon looked
   // in the default room, found no stored ID and ran `pi --continue`.
   test("a tile without a name finds the stored ID under the room the folder's Pi announces", async () => {
-    const sessionId = "01a22212-e81e-70d3-ad8d-f657d0ed74c5";
     vi.mocked(roomForFolder).mockReturnValue("folder-room");
-    vi.mocked(readRoomsRegistry).mockReturnValue(new Map([
-      ["folder-room", { cwd: "/x", roomId: "folder-room", lastSeenAt: 1, sessionId }],
-    ]));
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["folder-room", STORED]));
     vi.mocked(openTerminalTab).mockResolvedValue(OK);
     const s = fakeSender();
     const log = vi.fn();
@@ -213,7 +210,7 @@ describe("handleStartSession visible terminal resume", () => {
     expect(roomIdFor).not.toHaveBeenCalled();
     expect(openTerminalTab).toHaveBeenCalledWith(
       "/x",
-      `pi --session-id '${sessionId}'`,
+      `pi --session-id '${STORED}'`,
       { newWindow: true, sessionName: "folder-room" },
     );
     expect(s.sent).toEqual([{
@@ -225,7 +222,7 @@ describe("handleStartSession visible terminal resume", () => {
     }]);
     expect(log).toHaveBeenCalledWith(
       "start-session",
-      `room=folder-room cwd=/x stored_id=yes command=pi --session-id '${sessionId}' via=tmux ok`,
+      `room=folder-room cwd=/x stored_id=yes command=pi --session-id '${STORED}' via=tmux ok`,
     );
   });
 
@@ -242,89 +239,87 @@ describe("handleStartSession visible terminal resume", () => {
     expect(openTerminalTab).toHaveBeenCalledWith("/x", "pi --continue", { newWindow: true, sessionName: "folder-room" });
   });
 
-  test("a name the folder's Pi will not use is refused and nothing is started", async () => {
+  // Issue #149, second face (2026-12-01 22:54, 0.10.6): the app keeps the
+  // folder name for a worktree tile, so the request named "demo2_test" while
+  // the Pi in the folder runs as "demo2". 0.10.6 refused that tile; the
+  // tapped tile IS the room the Pi announces, so it must be started.
+  test("a tile that carries the folder's name is started with the folder's stored session", async () => {
     vi.mocked(roomForFolder).mockReturnValue("folder-room");
     vi.mocked(roomIdFor).mockReturnValue("tile-room");
-    vi.mocked(folderConfigName).mockReturnValue("folder");
-    const s = fakeSender();
-    const log = vi.fn();
-
-    handleStartSession(s as any, {
-      type: "start_session_request", id: "other-room", cwd: "/x", name: "worker",
-    } as StartMsg, log);
-    await flush();
-
-    expect(openTerminalTab).not.toHaveBeenCalled();
-    expect(s.sent).toEqual([{
-      type: "start_session_result",
-      in_reply_to: "other-room",
-      ok: false,
-      room_id: "tile-room",
-      message:
-        "Not started: the Pi in this folder runs as \"folder\" " +
-        "and would come online on that session's tile, not on this one.",
-    }]);
-    expect(log).toHaveBeenCalledWith(
-      "start-session refused",
-      "room=tile-room folder_room=folder-room cwd=/x",
-    );
-  });
-
-  // Review of PR #150: a tile whose Pi ran under another name keeps its
-  // stored session. That conversation is resumed as before; the Pi shows up
-  // under the folder's current name.
-  test("a tile that names another room is still resumed through its stored session", async () => {
-    const sessionId = "01a20ff1-88bf-7598-94f4-7b4cd7de6638";
-    vi.mocked(roomForFolder).mockReturnValue("folder-room");
-    vi.mocked(roomIdFor).mockReturnValue("tile-room");
-    vi.mocked(readRoomsRegistry).mockReturnValue(new Map([
-      ["tile-room", { cwd: "/x", roomId: "tile-room", lastSeenAt: 1, sessionId }],
-    ]));
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["folder-room", STORED]));
     vi.mocked(openTerminalTab).mockResolvedValue(OK);
     const s = fakeSender();
     const log = vi.fn();
 
     handleStartSession(s as any, {
-      type: "start_session_request", id: "stale-tile", cwd: "/x", name: "worker",
+      type: "start_session_request", id: "folder-name", cwd: "/x", name: "demo2_test",
     } as StartMsg, log);
     await flush();
 
     expect(openTerminalTab).toHaveBeenCalledWith(
       "/x",
-      `pi --session-id '${sessionId}'`,
-      { newWindow: true, sessionName: "tile-room" },
+      `pi --session-id '${STORED}'`,
+      { newWindow: true, sessionName: "folder-room" },
     );
     expect(s.sent).toEqual([{
       type: "start_session_result",
-      in_reply_to: "stale-tile",
+      in_reply_to: "folder-name",
       ok: true,
-      room_id: "tile-room",
+      room_id: "folder-room",
       message: "Opened terminal — resuming the Pi session of this room.",
     }]);
     expect(log).toHaveBeenCalledWith(
       "start-session",
-      `room=tile-room cwd=/x stored_id=yes command=pi --session-id '${sessionId}' via=tmux ok`,
+      `room=folder-room tile_room=tile-room cwd=/x stored_id=yes command=pi --session-id '${STORED}' via=tmux ok`,
     );
   });
 
-  test("a refused start without a config name names the folder's default name", async () => {
+  test("with no stored session anywhere the folder's latest session is continued", async () => {
     vi.mocked(roomForFolder).mockReturnValue("folder-room");
     vi.mocked(roomIdFor).mockReturnValue("tile-room");
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+
+    handleStartSession(s as any, {
+      type: "start_session_request", id: "folder-name-2", cwd: "/x", name: "demo2_test",
+    } as StartMsg, log);
+    await flush();
+
+    expect(openTerminalTab).toHaveBeenCalledWith("/x", "pi --continue", { newWindow: true, sessionName: "folder-room" });
+    expect(s.sent[0]).toMatchObject({
+      ok: true,
+      room_id: "folder-room",
+      message: "Opened terminal — continuing the latest Pi session in this folder.",
+    });
+    expect(log).toHaveBeenCalledWith(
+      "start-session",
+      "room=folder-room tile_room=tile-room cwd=/x stored_id=no command=pi --continue via=tmux ok",
+    );
+  });
+
+  // Review of PR #150: a tile whose Pi ran under another name keeps its
+  // stored session. That conversation is resumed; the Pi shows up in the
+  // room the folder's Pi announces.
+  test("a stored session of the room the tile names is preferred over the folder's", async () => {
+    const tileSession = "01a20ff1-88bf-7598-94f4-7b4cd7de6638";
+    vi.mocked(roomForFolder).mockReturnValue("folder-room");
+    vi.mocked(roomIdFor).mockReturnValue("tile-room");
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["folder-room", STORED], ["tile-room", tileSession]));
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
     const s = fakeSender();
 
     handleStartSession(s as any, {
-      type: "start_session_request", id: "other-room-2", cwd: "/x", name: "worker#2",
+      type: "start_session_request", id: "stale-tile", cwd: "/x", name: "worker",
     } as StartMsg);
     await flush();
 
-    expect(openTerminalTab).not.toHaveBeenCalled();
-    expect(s.sent[0]).toMatchObject({
-      ok: false,
-      room_id: "tile-room",
-      message:
-        "Not started: the Pi in this folder runs as the folder's default name " +
-        "and would come online on that session's tile, not on this one.",
-    });
+    expect(openTerminalTab).toHaveBeenCalledWith(
+      "/x",
+      `pi --session-id '${tileSession}'`,
+      { newWindow: true, sessionName: "folder-room" },
+    );
+    expect(s.sent[0]).toMatchObject({ ok: true, room_id: "folder-room" });
   });
 
   test("AGY keeps the requested room: it announces none, the id only names the tmux session", async () => {

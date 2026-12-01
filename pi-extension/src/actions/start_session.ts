@@ -14,11 +14,13 @@
  * a hidden RPC process.
  *
  * Issue #149 — the room is the one a Pi started in `cwd` announces
- * (`roomForFolder`). The stored ID is looked up there and the tmux session is
- * named after it, so the started Pi re-announces that room and the tile
- * flips live. A tile that names a room the folder's Pi will not use is
- * served only through its stored session, resumed as before; with none it is
- * refused instead of a blind `pi --continue` that shows up on another tile.
+ * (`roomForFolder`): the tmux session is named after it and the reply carries
+ * it, so the started Pi re-announces that room and the tile flips live. The
+ * request's name is the name the app keeps for the tile, which need not be
+ * the Pi's (a worktree tile keeps the folder name, 2026-12-01). It only
+ * decides which stored session is preferred: the tile's own when the room it
+ * names has one, else the folder room's; with none the folder's latest
+ * session is continued.
  *
  * Plan/173 — the request may name another agent and a one-session model.
  * `agent: "agy"` starts `remote-pi agy` in the folder instead: AGY has no
@@ -41,7 +43,6 @@ import { roomIdFor } from "../rooms.js";
 import { readRoomsRegistry } from "../session/rooms_registry.js";
 import {
   AGY_TMUX_SIZE,
-  folderConfigName,
   openTerminalTab,
   readStartSelection,
   roomForFolder,
@@ -112,36 +113,25 @@ export async function handleStartSession(
   // AGY announces no room: the reply's room id only names the tmux session.
   let roomId: string;
   let sessionId: string | undefined;
+  // The room the request's name stood for, when it is not the folder's.
+  let tileLabel = "";
   if (selection.agent === "agy") {
     roomId = roomIdFor(cwd, name);
   } else {
-    // Issue #149 — a Pi in `cwd` uses the folder's config name (worktree
-    // creation writes one), so a tile that sends no name must not fall back
-    // to the folder's default room.
-    const folderRoom = roomForFolder(cwd);
-    roomId = name ? roomIdFor(cwd, name) : folderRoom;
-    sessionId = readRoomsRegistry().get(roomId)?.sessionId?.trim();
-    // A tile that names a room the folder's Pi will not use can only come
-    // back through its stored session, which is resumed as before. Without
-    // one the old path was a blind `pi --continue` that shows up elsewhere:
-    // refuse it with a message instead of starting a second session.
-    if (roomId !== folderRoom && !sessionId) {
-      log("start-session refused", `room=${roomId} folder_room=${folderRoom} cwd=${cwd}`);
-      // The name the folder's Pi really uses: its config name, else the
-      // folder's default one.
-      const configName = folderConfigName(cwd);
-      sender.send({
-        type: "start_session_result",
-        in_reply_to: msg.id,
-        ok: false,
-        room_id: roomId,
-        message:
-          "Not started: the Pi in this folder runs as " +
-          (configName ? `"${configName}"` : "the folder's default name") +
-          " and would come online on that session's tile, not on this one.",
-      });
-      return;
-    }
+    // Issue #149 — a Pi started in `cwd` announces the folder's room (its
+    // config name scopes it; worktree creation writes one). That room names
+    // the tmux session and the reply. The request's name is the name the app
+    // keeps for the tile, which need not be the Pi's: a worktree tile keeps
+    // the folder name. So the name only decides which stored session is
+    // preferred: the tile's own when the room it names has one, else the
+    // folder room's.
+    const tileRoom = name ? roomIdFor(cwd, name) : undefined;
+    roomId = roomForFolder(cwd);
+    const registry = readRoomsRegistry();
+    sessionId =
+      (tileRoom && registry.get(tileRoom)?.sessionId?.trim()) ||
+      registry.get(roomId)?.sessionId?.trim();
+    if (tileRoom && tileRoom !== roomId) tileLabel = `tile_room=${tileRoom} `;
   }
   let command: string;
   let successMessage: string;
@@ -159,7 +149,7 @@ export async function handleStartSession(
   }
   // `stored_id=no` is the start that found no session for the room (issue
   // #149): the line must show that without reading the command.
-  const what = `room=${roomId} cwd=${cwd} stored_id=${sessionId ? "yes" : "no"} command=${command}`;
+  const what = `room=${roomId} ${tileLabel}cwd=${cwd} stored_id=${sessionId ? "yes" : "no"} command=${command}`;
   void openTerminalTab(
     cwd,
     command,

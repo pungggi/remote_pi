@@ -94,6 +94,14 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **"Start session" also starts a tile that carries the folder's name**
+  (issue #149, pi-extension). 0.10.6 refused a tile whose name is not the
+  name of the folder's Pi when that name had no stored session. The app keeps
+  the folder name for a worktree tile, so the owner's `demo2_test` tile was
+  refused on 2026-12-01 although its Pi announces exactly that room.
+  - **Now**: the request's name only decides which stored session is
+    preferred: the tile's own, else the folder room's. The Pi always starts
+    in the room the folder's Pi announces, and the reply names that room.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
