@@ -94,14 +94,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **"Start session" also starts a tile that carries the folder's name**
-  (issue #149, pi-extension). 0.10.6 refused a tile whose name is not the
-  name of the folder's Pi when that name had no stored session. The app keeps
-  the folder name for a worktree tile, so the owner's `demo2_test` tile was
-  refused on 2026-12-01 although its Pi announces exactly that room.
-  - **Now**: the request's name only decides which stored session is
-    preferred: the tile's own, else the folder room's. The Pi always starts
-    in the room the folder's Pi announces, and the reply names that room.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
@@ -117,6 +109,22 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.7] - 2026-12-01
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **"Start session" also starts a tile that carries the folder's name**
+  (issue #149). 0.10.6 refused a tile whose name is not the name of the
+  folder's Pi when that name had no stored session. The app keeps the folder
+  name for a worktree tile, so the owner's `demo2_test` tile was refused on
+  2026-12-01 although its Pi announces exactly that room.
+  - **Now**: the request's name only decides which stored session is
+    preferred: the tile's own, else the folder room's. The Pi always starts
+    in the room the folder's Pi announces, and the reply names that room.
 
 ## [0.10.6] - 2026-12-01
 
