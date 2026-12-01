@@ -298,16 +298,18 @@ announces. A configured `agent_name` in the folder's
 created carries the project's name there. So that Pi does not use the folder's
 default room. "Start session" looks the room's stored session id up under the
 same room (issue #149); it is the `pi --session-id <id>` of issue #142 that
-needs the right room. A tile that names a room the folder's Pi will not use
-is refused with a message when that room has no stored session. With one, the
-session is resumed as before.
+needs the right room. The name the app sends with the request is the name it
+keeps for the tile, which need not be the Pi's: a worktree tile keeps the
+folder name. It only decides which stored session is preferred (the tile's
+own, else the folder room's). The Pi always starts in the room the folder's
+Pi announces.
 
 **Where a start is logged.** One line per start in the log of the session that
 handled it, the device daemon's `~/.pi/piper/ext-device.log` on a phone:
 `start-session room=<room> cwd=<folder> stored_id=<yes|no> command=<command>
-via=tmux ok`. A refused start logs `start-session refused`, a failed one the
-launcher's message. The line is in the log of the session that handled the
-request, which is not always the room it is about.
+via=tmux ok`. A failed start logs the launcher's message. The line is in the
+log of the session that handled the request, which is not always the room it
+is about. `tile_room=` appears when the request named another room.
 
 ## Manual steps (fallback for `phone-setup`)
 
