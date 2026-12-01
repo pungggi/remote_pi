@@ -18,7 +18,12 @@ import {
   tmuxNewSessionArgs,
   tmuxSessionNameOk,
 } from "./termux.js";
-import { defaultTermuxSessionName, launcherKind } from "./open_terminal.js";
+import {
+  defaultTermuxSessionName,
+  folderConfigName,
+  launcherKind,
+  roomForFolder,
+} from "./open_terminal.js";
 import { roomIdFor } from "../rooms.js";
 
 /** Minimal child double: stderr pipe + error/close events, like spawn's. */
@@ -195,9 +200,14 @@ describe("defaultTermuxSessionName (plan/173 review: one fallback for every call
     dir = mkdtempSync(join(tmpdir(), "pi-termux-name-"));
     try {
       expect(defaultTermuxSessionName(dir)).toBe(roomIdFor(dir));
+      // Issue #149 — the room a Pi in this folder announces, and its name.
+      expect(roomForFolder(dir)).toBe(roomIdFor(dir));
+      expect(folderConfigName(dir)).toBeUndefined();
       mkdirSync(join(dir, ".pi", "remote-pi"), { recursive: true });
       writeFileSync(join(dir, ".pi", "remote-pi", "config.json"), JSON.stringify({ agent_name: "worker", auto_start_relay: true }));
       expect(defaultTermuxSessionName(dir)).toBe(roomIdFor(dir, "worker"));
+      expect(roomForFolder(dir)).toBe(roomIdFor(dir, "worker"));
+      expect(folderConfigName(dir)).toBe("worker");
       expect(defaultTermuxSessionName(dir)).not.toBe(roomIdFor(dir));
     } finally {
       rmSync(dir, { recursive: true, force: true });

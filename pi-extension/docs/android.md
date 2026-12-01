@@ -143,6 +143,14 @@ log reading.
 | **Termux:Boot** | everything after a reboot | Android, `~/.termux/boot/start-piper.sh` | the script's comments |
 | Termux app gone | nothing inside Termux can restart it | not built: plan/173 A7 | research and spike |
 
+**How to read a restart in `guard.log`.** A `guard stopped` line means the
+guard ended gracefully: it got a stop signal, which a soft reboot of Termux
+sends. A hard reboot kills it without one, so the next `guard started` stands
+there without a `guard stopped` before it. After either kind Termux:Boot
+starts the guard and the supervisor again once the phone is unlocked. The gap
+between the last line and the next `guard started` is how long the phone was
+dark.
+
 **termux-exec, or why the device daemon died after every reboot.** npm links
 `pi` to a script whose shebang is `#!/usr/bin/env node`. Android has no
 `/usr/bin/env`. In a Termux shell that still works, because the app preloads
@@ -283,6 +291,23 @@ The device daemon that launches tmux carries its own identity
 environment and from the command, because the tmux server keeps the
 environment of whichever client started it. Without that, a new `pi` would
 join the phone-filtered `device` room and never appear as a tile.
+
+**Which room names the tmux session.** The room a Pi started in that folder
+announces. A configured `agent_name` in the folder's
+`.pi/remote-pi/config.json` makes the room name-scoped, and a worktree the app
+created carries the project's name there. So that Pi does not use the folder's
+default room. "Start session" looks the room's stored session id up under the
+same room (issue #149); it is the `pi --session-id <id>` of issue #142 that
+needs the right room. A tile that names a room the folder's Pi will not use
+is refused with a message when that room has no stored session. With one, the
+session is resumed as before.
+
+**Where a start is logged.** One line per start in the log of the session that
+handled it, the device daemon's `~/.pi/piper/ext-device.log` on a phone:
+`start-session room=<room> cwd=<folder> stored_id=<yes|no> command=<command>
+via=tmux ok`. A refused start logs `start-session refused`, a failed one the
+launcher's message. The line is in the log of the session that handled the
+request, which is not always the room it is about.
 
 ## Manual steps (fallback for `phone-setup`)
 
