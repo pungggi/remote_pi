@@ -312,6 +312,36 @@ log of the session that handled the request, which is not always the room it
 is about. `tile_room=` names the room the request's name stood for, when that
 is not the folder's room.
 
+**When the daemon answers nothing: follow the request.** A request that times
+out leaves four kinds of line in the same `ext-<room>.log`, one per client
+frame, each with the request's id:
+
+- **`frame-in`**: the request reached the handlers.
+- **`frame-drop`**: it was discarded before any handler, and `reason=` says
+  why (`policy`, `downgrade`, `unsigned`, `undecodable`, `replay`,
+  `no-pi-bound`).
+- **`frame-reply`**: the answer left for the relay. `UNSENT relay-down`
+  means a handler answered while the relay socket was down, so the answer
+  was lost.
+- **`frame-no-reply`**: a handler got the request and answered nothing within
+  a minute.
+
+Read them together. No `frame-in` for an id means the frame never reached
+this process: look at the relay. `frame-in` with no `frame-reply` means the
+request arrived and nothing answered: the daemon is the one to restart. The
+2026-11-28 incident, when "Open terminal" timed out twice, left no line on
+the phone for either request. These lines exist so that the next one can be
+read.
+
+On the relay, start it with `REMOTEPI_TRACE_FORWARD=1` to add one line per
+forwarded frame: `forwarded frame` with the destination, the room and the
+connections that received it. A `/meta` suffix marks a connection that
+announced room meta, which is the daemon or a real session. A bare id is a
+connection without meta, such as the keeper's control-only mirror. With a
+`/meta` recipient in the relay log and no `frame-in` on the phone, the socket
+between them is the suspect. Leave the flag off otherwise: it logs every
+frame.
+
 ## Manual steps (fallback for `phone-setup`)
 
 Kept for a phone where the command refuses to run, and as the record of

@@ -73,6 +73,129 @@ export interface InnerSigPolicy {
   onV2Verified: (peerId: string) => void;
 }
 
+/** Why a frame addressed to us was discarded before any handler ran. */
+export type FrameDropReason =
+  /** The signature check failed: `detail` is the verdict's reason
+   *  (`stale`, `mismatch`, `bad_sig_b64`, ...). */
+  | "policy"
+  /** `sig` only, from a peer that already proved v2: a stripped frame. */
+  | "downgrade"
+  /** No signature at all from a peer whose signing ratchet is on. */
+  | "unsigned"
+  /** Not base64, not JSON, or no `type` (`detail` says which). */
+  | "undecodable"
+  /** This id was already delivered for this peer. */
+  | "replay";
+
+/**
+ * Issue #144 — what happened to a client frame on this channel. The device
+ * daemon could sit "dark": registered at the relay, alive and idle, while
+ * the app's requests went unanswered for hours. Nothing on the phone said
+ * whether a request ever arrived, was dropped before a handler, was answered
+ * but could not send, or simply got no reply. These events narrate that path.
+ *
+ * They carry routing facts only (type, id, size) — never message content.
+ */
+export type FrameTraceEvent =
+  /** A frame from the peer reached the handlers. */
+  | { kind: "in"; type: string; id?: string; bytes: number }
+  /** Discarded before any handler. `type`/`id` are present only when the
+   *  plaintext could be read (replay, undecodable after parse). */
+  | {
+      kind: "drop";
+      reason: FrameDropReason;
+      detail?: string;
+      type?: string;
+      id?: string;
+      bytes: number;
+    }
+  /** The reply to an awaited request left the channel: handed to the relay,
+   *  or not (`sent: false`, the relay socket was down). `ms` counts from the
+   *  request's arrival. */
+  | { kind: "reply"; type: string; id: string; reply: string; sent: boolean; ms: number }
+  /** An awaited request got no reply through this channel within
+   *  [NO_REPLY_MS]. */
+  | { kind: "no-reply"; type: string; id: string; ms: number };
+
+/** Sink for [FrameTraceEvent]s. Injected by the host; absent in tests that
+ * do not look at frames (and then nothing is recorded, timed or allocated). */
+export type FrameTrace = (event: FrameTraceEvent) => void;
+
+/** How long an awaited request may stay unanswered before the trace says so.
+ *  Past every app action timeout (15 s by default, 30 s for the terminal
+ *  launches), so the line means "the app has given up", not "still busy". */
+export const NO_REPLY_MS = 60_000;
+
+/** Cap on requests awaited at once: a flood of unanswered requests must not
+ *  grow the map (or hold timers) without bound. */
+const MAX_AWAITING = 512;
+
+/**
+ * Client frames whose answer comes back with `in_reply_to`, so a missing
+ * reply means something. Everything else that carries an id is traced on
+ * arrival only: a `user_message` is answered by a stream, a queued item by a
+ * state push, an `extension_ui_response` by nothing. `pair_request` and
+ * `approve_tool` are deliberately left unanswered on a paired channel.
+ */
+const REPLY_BEARING = new Set([
+  "ping",
+  "session_sync",
+  "cancel",
+  "session_new",
+  "session_shutdown",
+  "session_compact",
+  "model_set",
+  "thinking_set",
+  "list_models",
+  "daemon_control",
+  "agent_file_fetch",
+]);
+
+function expectsReply(type: string): boolean {
+  if (type === "pair_request" || type === "approve_tool") return false;
+  return type.endsWith("_request") || REPLY_BEARING.has(type);
+}
+
+/**
+ * Issue #144 — one log line per event, for a host that keeps a per-room text
+ * log. `event` names the outcome (`frame-in`, `frame-drop`, `frame-reply`,
+ * `frame-no-reply`); `detail` carries the routing facts. Follow a request by
+ * its id: `frame-in` without a `frame-reply` is a handler that never
+ * answered; no `frame-in` at all is a frame that never reached this process.
+ */
+export function formatFrameEvent(
+  event: FrameTraceEvent,
+  peerShort: string,
+): { event: string; detail: string } {
+  switch (event.kind) {
+    case "in":
+      return {
+        event: "frame-in",
+        detail: `type=${event.type}${event.id ? ` id=${event.id}` : ""} from=${peerShort} bytes=${event.bytes}`,
+      };
+    case "drop":
+      return {
+        event: "frame-drop",
+        detail:
+          `reason=${event.reason}${event.detail ? ` (${event.detail})` : ""}` +
+          `${event.type ? ` type=${event.type}` : ""}${event.id ? ` id=${event.id}` : ""}` +
+          ` from=${peerShort} bytes=${event.bytes}`,
+      };
+    case "reply":
+      return {
+        event: "frame-reply",
+        detail:
+          `type=${event.type} id=${event.id} as=${event.reply} to=${peerShort} ` +
+          `${event.sent ? "sent" : "UNSENT relay-down"} ms=${event.ms}`,
+      };
+    case "no-reply":
+      return {
+        event: "frame-no-reply",
+        detail: `type=${event.type} id=${event.id} from=${peerShort} ms=${event.ms}`,
+      };
+  }
+}
+
 /**
  * Plaintext PeerChannel backed by a RelayClient WebSocket.
  *
@@ -103,6 +226,8 @@ export class PlainPeerChannel implements PeerChannel {
     /** Security fix 2026-08 — signing/verification policy. Optional so
      *  non-production callers (tests) keep the legacy unsigned wire format. */
     private readonly sigPolicy?: InnerSigPolicy,
+    /** Issue #144 — optional ingress/egress trace (see [FrameTrace]). */
+    private readonly trace?: FrameTrace,
   ) {
     const listener = (line: string) => this._onLine(line);
     relay.on("message", listener);
@@ -141,16 +266,97 @@ export class PlainPeerChannel implements PeerChannel {
     // uncaughtException that kills the whole pi process. The relay auto-reconnects
     // and the app re-syncs via session_sync, so a dropped frame is recoverable — a
     // crash is not. Mirrors RelayClient.sendControl's no-op-when-closed policy.
+    let sent = true;
     try {
       this.relay.send(JSON.stringify(outer));
     } catch {
-      /* relay down — drop this frame; reconnect + session_sync will recover */
+      // relay down — drop this frame; reconnect + session_sync will recover
+      sent = false;
     }
+    this._traceReply(msg, sent);
   }
 
   /** Detaches from relay (does not close the relay itself). */
   detach(): void {
     this._unsubscribe();
+  }
+
+  // ── Issue #144: ingress/egress trace ────────────────────────────────────────
+
+  /** Awaited requests: id → arrival time, type and its no-reply timer.
+   *  Bounded by [MAX_AWAITING]; an entry leaves on its reply or when the timer
+   *  fires. Kept across `detach()`: a handler may still answer on this channel
+   *  after the host replaced it for a reconnecting owner. */
+  private readonly _awaiting = new Map<
+    string,
+    { type: string; at: number; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  private _trace(event: FrameTraceEvent): void {
+    try {
+      this.trace?.(event);
+    } catch {
+      /* a failing trace must never break the frame path */
+    }
+  }
+
+  private _traceDrop(
+    reason: FrameDropReason,
+    detail: string | undefined,
+    bytes: number,
+    type?: string,
+    id?: string,
+  ): void {
+    if (!this.trace) return;
+    this._trace({
+      kind: "drop",
+      reason,
+      ...(detail ? { detail } : {}),
+      ...(type ? { type } : {}),
+      ...(id ? { id } : {}),
+      bytes,
+    });
+  }
+
+  private _awaitReply(type: string, id: string): void {
+    if (this._awaiting.size >= MAX_AWAITING) {
+      const oldest = this._awaiting.keys().next().value;
+      if (oldest !== undefined) this._forgetAwaiting(oldest);
+    }
+    const timer = setTimeout(() => {
+      const entry = this._awaiting.get(id);
+      if (!entry) return;
+      this._awaiting.delete(id);
+      this._trace({ kind: "no-reply", type: entry.type, id, ms: Date.now() - entry.at });
+    }, NO_REPLY_MS);
+    // Never keep a process alive for a log line.
+    timer.unref?.();
+    this._awaiting.set(id, { type, at: Date.now(), timer });
+  }
+
+  private _forgetAwaiting(id: string): void {
+    const entry = this._awaiting.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this._awaiting.delete(id);
+  }
+
+  private _traceReply(msg: ServerMessage, sent: boolean): void {
+    if (!this.trace) return;
+    const replyTo = (msg as { in_reply_to?: unknown }).in_reply_to;
+    if (typeof replyTo !== "string") return;
+    const entry = this._awaiting.get(replyTo);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this._awaiting.delete(replyTo);
+    this._trace({
+      kind: "reply",
+      type: entry.type,
+      id: replyTo,
+      reply: String(msg.type),
+      sent,
+      ms: Date.now() - entry.at,
+    });
   }
 
   // ── Incoming line from relay ────────────────────────────────────────────────
@@ -165,6 +371,7 @@ export class PlainPeerChannel implements PeerChannel {
 
     if (outer.peer !== this.remotePeerId) return;
     if (!outer.ct) return;
+    const bytes = outer.ct.length;
 
     // Security fix 2026-08 + PR #25 review follow-up — end-to-end sender
     // verification. `peer` is the relay-asserted sender pubkey. Outcomes:
@@ -194,14 +401,20 @@ export class PlainPeerChannel implements PeerChannel {
           outer.ts,
           policy.now(),
         );
-        if (!verdict.ok) return;
+        if (!verdict.ok) {
+          this._traceDrop("policy", verdict.reason, bytes);
+          return;
+        }
         policy.onV2Verified(outer.peer);
         policy.onSignatureVerified(outer.peer);
-        this._deliver(outer.ct);
+        this._deliver(outer.ct, bytes);
         return;
       }
       if (hasSig) {
-        if (policy.peerV2(outer.peer)) return; // downgrade strip from a v2 peer
+        if (policy.peerV2(outer.peer)) {
+          this._traceDrop("downgrade", undefined, bytes);
+          return; // downgrade strip from a v2 peer
+        }
         const verdict = verifyInnerDual(
           outer.peer,
           policy.ownPeerId,
@@ -211,13 +424,19 @@ export class PlainPeerChannel implements PeerChannel {
           undefined,
           policy.now(),
         );
-        if (!verdict.ok) return;
-        this._deliver(outer.ct);
+        if (!verdict.ok) {
+          this._traceDrop("policy", verdict.reason, bytes);
+          return;
+        }
+        this._deliver(outer.ct, bytes);
         return;
       }
-      if (policy.requiresSignature(outer.peer)) return; // ratcheted, unsigned — drop
+      if (policy.requiresSignature(outer.peer)) {
+        this._traceDrop("unsigned", undefined, bytes);
+        return; // ratcheted, unsigned — drop
+      }
     }
-    this._deliver(outer.ct);
+    this._deliver(outer.ct, bytes);
   }
 
   /** Auto-listener reconnect path (PR #25 review #3): deliver an
@@ -228,11 +447,12 @@ export class PlainPeerChannel implements PeerChannel {
     this._deliver(ct);
   }
 
-  private _deliver(ct: string): void {
+  private _deliver(ct: string, bytes: number = ct.length): void {
     let plaintext: string;
     try {
       plaintext = Buffer.from(ct, "base64").toString("utf8");
     } catch {
+      this._traceDrop("undecodable", "not-base64", bytes);
       return;
     }
 
@@ -240,14 +460,17 @@ export class PlainPeerChannel implements PeerChannel {
     try {
       msg = JSON.parse(plaintext);
     } catch {
+      this._traceDrop("undecodable", "not-json", bytes);
       return;
     }
 
-    if (
-      !msg ||
-      typeof msg !== "object" ||
-      typeof (msg as Record<string, unknown>).type !== "string"
-    ) {
+    if (!msg || typeof msg !== "object") {
+      this._traceDrop("undecodable", "no-type", bytes);
+      return;
+    }
+    const rec = msg as Record<string, unknown>;
+    if (typeof rec.type !== "string") {
+      this._traceDrop("undecodable", "no-type", bytes);
       return;
     }
 
@@ -263,14 +486,28 @@ export class PlainPeerChannel implements PeerChannel {
     // stuck. Responses are idempotent at the pi-ask level (an active flow
     // accepts it; a resolved flow answers flow_not_found), so they bypass
     // the dedupe. Streaming state (chunks/echoes) keeps full dedupe.
-    const type = (msg as Record<string, unknown>).type;
-    const id = (msg as Record<string, unknown>).id;
+    const type = rec.type;
+    const id = typeof rec.id === "string" ? rec.id : undefined;
     if (type !== "extension_ui_response") {
-      if (this.sigPolicy && typeof id === "string") {
-        if (this.sigPolicy.seenId(this.remotePeerId, id)) return;
-      } else if (this._seenBeforeLocal(id)) {
+      // With a policy the seen-id LRU lives there (it survives channel
+      // re-creation); without one, in this channel. An empty or missing id
+      // reaches the local LRU, which ignores it — as before.
+      const replay =
+        this.sigPolicy && id !== undefined
+          ? this.sigPolicy.seenId(this.remotePeerId, id)
+          : this._seenBeforeLocal(id);
+      if (replay) {
+        this._traceDrop("replay", undefined, bytes, type, id);
         return;
       }
+    }
+
+    // Issue #144 — arrival is traced for every frame; only requests whose
+    // answer carries `in_reply_to` are awaited (see `expectsReply`).
+    if (this.trace) {
+      const hasId = id !== undefined && id.length > 0;
+      this._trace({ kind: "in", type, ...(hasId && id ? { id } : {}), bytes });
+      if (hasId && id && expectsReply(type)) this._awaitReply(type, id);
     }
 
     this.onMessage(msg as ClientMessage);
