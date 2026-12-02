@@ -1868,11 +1868,6 @@ function _relayLog(roomId: string | null | undefined, event: string, detail = ""
   }
 }
 
-/** `id` of a client frame when it carries one, for log correlation. */
-function _frameId(msg: ClientMessage): string {
-  return "id" in msg && typeof msg.id === "string" ? ` id=${msg.id}` : "";
-}
-
 /**
  * Issue #144 — one line per client frame in this room's ext log, next to
  * the relay lifecycle lines. The 2026-11-28 dark daemon left nothing of the
@@ -6186,8 +6181,12 @@ export function _routeClientMessageFrom(
   }
   if (!ext.pi) {
     // Issue #144 — a bare return here was one more way for a request to
-    // vanish without a trace: no handler ran and nothing was logged.
-    _relayLog(ext.myRoomId, "frame-drop", `reason=no-pi-bound type=${msg.type}${_frameId(msg)}`);
+    // vanish without a trace. The channel ends this request's wait and logs
+    // the drop itself, so it is not reported as "no reply" a minute later.
+    // (A test double may be a bare `{ send }`.)
+    if (typeof sender.noteDrop === "function") {
+      sender.noteDrop("id" in msg && typeof msg.id === "string" ? msg.id : undefined, "no-pi-bound");
+    }
     return;
   }
   switch (msg.type) {

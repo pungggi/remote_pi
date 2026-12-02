@@ -85,7 +85,10 @@ export type FrameDropReason =
   /** Not base64, not JSON, or no `type` (`detail` says which). */
   | "undecodable"
   /** This id was already delivered for this peer. */
-  | "replay";
+  | "replay"
+  /** The host's router dropped it after arrival, before any handler ran
+   *  (`detail` says why, e.g. `no-pi-bound`). */
+  | "router";
 
 /**
  * Issue #144 — what happened to a client frame on this channel. The device
@@ -107,14 +110,16 @@ export type FrameTraceEvent =
       detail?: string;
       type?: string;
       id?: string;
-      bytes: number;
+      /** Frame size; absent for a `router` drop, where the frame itself is
+       *  no longer at hand. */
+      bytes?: number;
     }
-  /** The reply to an awaited request left the channel: handed to the relay,
-   *  or not (`sent: false`, the relay socket was down). `ms` counts from the
+  /** The reply to an awaited request left for the relay: handed over, or
+   *  not (`sent: false`, the relay socket was down). `ms` counts from the
    *  request's arrival. */
   | { kind: "reply"; type: string; id: string; reply: string; sent: boolean; ms: number }
-  /** An awaited request got no reply through this channel within
-   *  [NO_REPLY_MS]. */
+  /** An awaited request got no reply, through any channel of its peer,
+   *  within [NO_REPLY_MS]. */
   | { kind: "no-reply"; type: string; id: string; ms: number };
 
 /** Sink for [FrameTraceEvent]s. Injected by the host; absent in tests that
@@ -126,18 +131,20 @@ export type FrameTrace = (event: FrameTraceEvent) => void;
  *  launches), so the line means "the app has given up", not "still busy". */
 export const NO_REPLY_MS = 60_000;
 
-/** Cap on requests awaited at once: a flood of unanswered requests must not
- *  grow the map (or hold timers) without bound. */
+/** Cap on requests awaited at once, per peer: a flood of unanswered requests
+ *  must not grow the map (or hold timers) without bound. */
 const MAX_AWAITING = 512;
 
 /**
  * Client frames whose answer comes back with `in_reply_to`, so a missing
- * reply means something. Everything else that carries an id is traced on
- * arrival only: a `user_message` is answered by a stream, a queued item by a
- * state push, an `extension_ui_response` by nothing. `pair_request` and
- * `approve_tool` are deliberately left unanswered on a paired channel.
+ * reply means something. An explicit list, on purpose: everything else that
+ * carries an id is traced on arrival only (a `user_message` is answered by a
+ * stream, a queued item by a state push, an `extension_ui_response` and a
+ * retired `approve_tool` by nothing), and a new request type that is not
+ * listed here never produces a false `no-reply`. `pair_request` on a paired
+ * channel is ignored by design.
  */
-const REPLY_BEARING = new Set([
+const REPLY_BEARING: ReadonlySet<string> = new Set([
   "ping",
   "session_sync",
   "cancel",
@@ -149,19 +156,56 @@ const REPLY_BEARING = new Set([
   "list_models",
   "daemon_control",
   "agent_file_fetch",
+  "git_status_request",
+  "open_terminal_request",
+  "list_worktrees_request",
+  "remove_worktree_request",
+  "forget_room_request",
+  "list_projects_request",
+  "change_layout_request",
+  "start_session_request",
+  "device_info_request",
+  "set_session_ref_request",
+  "plan_reset_card_request",
 ]);
 
 function expectsReply(type: string): boolean {
-  if (type === "pair_request" || type === "approve_tool") return false;
-  return type.endsWith("_request") || REPLY_BEARING.has(type);
+  return REPLY_BEARING.has(type);
+}
+
+/** One awaited request of a peer. */
+interface Awaiting {
+  type: string;
+  at: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Awaited requests per REMOTE PEER, shared by every channel of that peer and
+ * owned by none of them. The host replaces the channel when the relay
+ * reconnects, and the reply to a request that arrived on the old one may
+ * leave through the new one (or the reverse). Keyed here, that request is
+ * still settled and no false `no-reply` follows. An entry leaves on its
+ * reply, on a drop after arrival, or when its timer fires.
+ */
+const awaitingByPeer = new Map<string, Map<string, Awaiting>>();
+
+function awaitingFor(peerId: string): Map<string, Awaiting> {
+  let map = awaitingByPeer.get(peerId);
+  if (!map) {
+    map = new Map();
+    awaitingByPeer.set(peerId, map);
+  }
+  return map;
 }
 
 /**
  * Issue #144 — one log line per event, for a host that keeps a per-room text
  * log. `event` names the outcome (`frame-in`, `frame-drop`, `frame-reply`,
  * `frame-no-reply`); `detail` carries the routing facts. Follow a request by
- * its id: `frame-in` without a `frame-reply` is a handler that never
- * answered; no `frame-in` at all is a frame that never reached this process.
+ * its id: `frame-in` followed by neither `frame-reply` nor `frame-drop` is a
+ * handler that never answered; no `frame-in` at all is a frame that never
+ * reached this process.
  */
 export function formatFrameEvent(
   event: FrameTraceEvent,
@@ -179,7 +223,7 @@ export function formatFrameEvent(
         detail:
           `reason=${event.reason}${event.detail ? ` (${event.detail})` : ""}` +
           `${event.type ? ` type=${event.type}` : ""}${event.id ? ` id=${event.id}` : ""}` +
-          ` from=${peerShort} bytes=${event.bytes}`,
+          `${event.bytes !== undefined ? ` from=${peerShort} bytes=${event.bytes}` : ` from=${peerShort}`}`,
       };
     case "reply":
       return {
@@ -283,14 +327,11 @@ export class PlainPeerChannel implements PeerChannel {
 
   // ── Issue #144: ingress/egress trace ────────────────────────────────────────
 
-  /** Awaited requests: id → arrival time, type and its no-reply timer.
-   *  Bounded by [MAX_AWAITING]; an entry leaves on its reply or when the timer
-   *  fires. Kept across `detach()`: a handler may still answer on this channel
-   *  after the host replaced it for a reconnecting owner. */
-  private readonly _awaiting = new Map<
-    string,
-    { type: string; at: number; timer: ReturnType<typeof setTimeout> }
-  >();
+  /** This peer's awaited requests (see `awaitingByPeer`): shared with every
+   *  other channel of the same peer, so they outlive `detach()`. */
+  private get _awaiting(): Map<string, Awaiting> {
+    return awaitingFor(this.remotePeerId);
+  }
 
   private _trace(event: FrameTraceEvent): void {
     try {
@@ -303,7 +344,7 @@ export class PlainPeerChannel implements PeerChannel {
   private _traceDrop(
     reason: FrameDropReason,
     detail: string | undefined,
-    bytes: number,
+    bytes?: number,
     type?: string,
     id?: string,
   ): void {
@@ -314,11 +355,13 @@ export class PlainPeerChannel implements PeerChannel {
       ...(detail ? { detail } : {}),
       ...(type ? { type } : {}),
       ...(id ? { id } : {}),
-      bytes,
+      ...(bytes !== undefined ? { bytes } : {}),
     });
   }
 
   private _awaitReply(type: string, id: string): void {
+    // The same id twice (an app retry) awaits the newer request only.
+    this._forgetAwaiting(id);
     if (this._awaiting.size >= MAX_AWAITING) {
       const oldest = this._awaiting.keys().next().value;
       if (oldest !== undefined) this._forgetAwaiting(oldest);
@@ -339,6 +382,20 @@ export class PlainPeerChannel implements PeerChannel {
     if (!entry) return;
     clearTimeout(entry.timer);
     this._awaiting.delete(id);
+  }
+
+  /**
+   * Issue #144 — the host dropped an awaited request after its arrival and
+   * before any handler ran. Ends the wait and says why, so the log does not
+   * later blame a handler that never saw it. A no-op without a trace, for an
+   * id that is not awaited, or when called twice for one id.
+   */
+  noteDrop(id: string | undefined, detail: string): void {
+    if (!this.trace || !id) return;
+    const entry = this._awaiting.get(id);
+    if (!entry) return;
+    this._forgetAwaiting(id);
+    this._trace({ kind: "drop", reason: "router", detail, type: entry.type, id });
   }
 
   private _traceReply(msg: ServerMessage, sent: boolean): void {

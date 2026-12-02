@@ -319,7 +319,7 @@ frame, each with the request's id:
 - **`frame-in`**: the request reached the handlers.
 - **`frame-drop`**: it was discarded before any handler, and `reason=` says
   why (`policy`, `downgrade`, `unsigned`, `undecodable`, `replay`,
-  `no-pi-bound`).
+  `router`).
 - **`frame-reply`**: the answer left for the relay. `UNSENT relay-down`
   means a handler answered while the relay socket was down, so the answer
   was lost.
@@ -327,11 +327,12 @@ frame, each with the request's id:
   a minute.
 
 Read them together. No `frame-in` for an id means the frame never reached
-this process: look at the relay. `frame-in` with no `frame-reply` means the
-request arrived and nothing answered: the daemon is the one to restart. The
-2026-11-28 incident, when "Open terminal" timed out twice, left no line on
-the phone for either request. These lines exist so that the next one can be
-read.
+this process: look at the relay. `frame-in` followed by neither
+`frame-reply` nor `frame-drop` means the request arrived and nothing
+answered: the daemon is the one to restart. `frame-drop reason=router
+(no-pi-bound)` means this process had no Pi bound at all. The 2026-11-28
+incident, when "Open terminal" timed out twice, left no line on the phone for
+either request. These lines exist so that the next one can be read.
 
 On the relay, start it with `REMOTEPI_TRACE_FORWARD=1` to add one line per
 forwarded frame: `forwarded frame` with the destination, the room and the

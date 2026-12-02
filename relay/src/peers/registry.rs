@@ -448,8 +448,10 @@ impl PeerRegistry {
             // Char-safe tail: `peer` is wire input and `parse_line` does not
             // validate it, so a byte slice could land inside a multibyte char.
             let tail: String = {
-                let n = dest_peer.chars().count();
-                dest_peer.chars().skip(n.saturating_sub(8)).collect()
+                // (Chars is not ExactSizeIterator, so Take cannot be reversed.)
+                let mut last: Vec<char> = dest_peer.chars().rev().take(8).collect();
+                last.reverse();
+                last.into_iter().collect()
             };
             tracing::info!(
                 dest = %tail,
