@@ -200,6 +200,25 @@ class _RecordingActions implements IActionsRepository {
     message: '',
   );
 
+  /// Issue #144 — thrown by the NEXT `startSession`, as the repository
+  /// throws when the device daemon never answers. Cleared when thrown.
+  Object? startErrorOnce;
+
+  /// Issue #144 — device-daemon repair bookkeeping. [onRestart] lets a test
+  /// play what the supervisor does: the room goes dark, the daemon returns.
+  int restarts = 0;
+  Object? restartError;
+  Future<void> Function()? onRestart;
+
+  @override
+  Future<DaemonControlResult> restartDeviceDaemon() async {
+    restarts++;
+    final err = restartError;
+    if (err != null) throw err;
+    await onRestart?.call();
+    return DaemonRestartResult(daemon: 'device', restarted: true);
+  }
+
   // Plan/148 — worktree registry + remove bookkeeping.
   List<WireWorktree> worktrees = const [];
   final List<String> removedIds = [];
@@ -257,6 +276,11 @@ class _RecordingActions implements IActionsRepository {
     String? name,
   }) async {
     startCalls.add(_StartCall(cwd: cwd, name: name));
+    final err = startErrorOnce;
+    if (err != null) {
+      startErrorOnce = null;
+      throw err;
+    }
     return nextStartResult;
   }
 
@@ -1192,6 +1216,315 @@ void main() {
       await conn.disconnect();
       conn.dispose();
     });
+  });
+
+  // Issue #144 — the repair the Projects screen has had since plan/168, on
+  // the two flows where the owner met the dark daemon: "Start session" and
+  // "Open terminal" answered "timeout" while the daemon was registered,
+  // alive and not answering (2026-11-27/28).
+  group('HomeViewModel — a dark device daemon (issue #144)', () {
+    Future<
+      ({
+        HomeViewModel vm,
+        ConnectionManager conn,
+        _ControllableChannel ch,
+        _RecordingActions actions,
+      })
+    >
+    harness({Duration daemonReturnWait = const Duration(seconds: 1)}) async {
+      final ch = _ControllableChannel();
+      final storage = _FakeStorage([_peerA]);
+      final conn = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: storage,
+        emitDebounce: Duration.zero,
+      );
+      final prefs = Preferences(_FakeSecureStorage());
+      final actions = _RecordingActions();
+      final vm = HomeViewModel(
+        storage,
+        prefs,
+        conn,
+        actions,
+        _stubCompletion(),
+        daemonReturnWait: daemonReturnWait,
+      );
+      await conn.connectTo(_peerA);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      return (vm: vm, conn: conn, ch: ch, actions: actions);
+    }
+
+    Future<void> teardown(HomeViewModel vm, ConnectionManager conn) async {
+      vm.dispose();
+      await conn.disconnect();
+      conn.dispose();
+    }
+
+    test(
+      'only the keeper holds the device room: the daemon is restarted first, then ONE dispatch',
+      () async {
+        final h = await harness();
+        final notices = <String>[];
+        final sub = h.vm.notices.listen(notices.add);
+        // The keeper's control-only mirror: relay-live, but it serves no action.
+        h.ch.pushControl(
+          const RoomAnnounced(
+            peer: 'epk_A',
+            roomId: kDeviceRoom,
+            startedAt: 1,
+            keeper: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(h.vm.isRoomLive('epk_A', kDeviceRoom), isTrue);
+        // The restarted daemon announces the room as its own.
+        h.actions.onRestart =
+            () => Future<void>.delayed(const Duration(milliseconds: 30), () {
+              h.ch.pushControl(
+                const RoomAnnounced(
+                  peer: 'epk_A',
+                  roomId: kDeviceRoom,
+                  startedAt: 2,
+                ),
+              );
+            });
+
+        final r = await h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj');
+
+        expect(r.ok, isTrue);
+        expect(h.actions.restarts, 1);
+        expect(h.actions.startCalls, hasLength(1));
+        expect(h.conn.activeRoomId, kDeviceRoom);
+        // The user is told what is happening while the call is pending.
+        expect(notices.single, contains('Restarting'));
+        await sub.cancel();
+        await teardown(h.vm, h.conn);
+      },
+    );
+
+    test(
+      'the daemon holds its room and does not answer: restart, wait for it back, ONE retry',
+      () async {
+        final h = await harness();
+        h.ch.pushControl(
+          const RoomAnnounced(peer: 'epk_A', roomId: kDeviceRoom, startedAt: 1),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        // The first send times out, as the repository reports it.
+        h.actions.startErrorOnce =
+            const ActionFailure('No answer from pi.', timedOut: true);
+        h.actions.onRestart = () async {
+          // The acked daemon exits, the supervisor respawns it.
+          Future<void>.delayed(const Duration(milliseconds: 10), () {
+            h.ch.pushControl(
+              RoomEnded(peer: 'epk_A', roomId: kDeviceRoom, sinceTs: 3),
+            );
+          });
+          Future<void>.delayed(const Duration(milliseconds: 60), () {
+            h.ch.pushControl(
+              const RoomAnnounced(
+                peer: 'epk_A',
+                roomId: kDeviceRoom,
+                startedAt: 4,
+              ),
+            );
+          });
+        };
+
+        final r = await h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj');
+
+        expect(r.ok, isTrue);
+        expect(h.actions.startCalls, hasLength(2));
+        expect(h.actions.restarts, 1);
+        await teardown(h.vm, h.conn);
+      },
+    );
+
+    test(
+      'the restart is acked but the daemon never comes back: a clear failure, no retry',
+      () async {
+        final h = await harness(
+          daemonReturnWait: const Duration(milliseconds: 100),
+        );
+        h.ch.pushControl(
+          const RoomAnnounced(
+            peer: 'epk_A',
+            roomId: kDeviceRoom,
+            startedAt: 1,
+            keeper: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        await expectLater(
+          h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj'),
+          throwsA(
+            isA<ActionFailure>().having(
+              (e) => e.message,
+              'message',
+              contains('did not come back'),
+            ),
+          ),
+        );
+        expect(h.actions.restarts, 1);
+        expect(h.actions.startCalls, isEmpty);
+        await teardown(h.vm, h.conn);
+      },
+    );
+
+    test('the restart cannot be sent: said so, and nothing is dispatched', () async {
+      final h = await harness();
+      h.ch.pushControl(
+        const RoomAnnounced(
+          peer: 'epk_A',
+          roomId: kDeviceRoom,
+          startedAt: 1,
+          keeper: true,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      h.actions.restartError = const ActionFailure('x');
+
+      await expectLater(
+        h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj'),
+        throwsA(
+          isA<ActionFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('could not be sent'),
+          ),
+        ),
+      );
+      expect(h.actions.startCalls, isEmpty);
+      await teardown(h.vm, h.conn);
+    });
+
+    test('two actions that need the daemon share ONE restart', () async {
+      final h = await harness();
+      h.ch.pushControl(
+        const RoomAnnounced(
+          peer: 'epk_A',
+          roomId: kDeviceRoom,
+          startedAt: 1,
+          keeper: true,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      h.actions.onRestart =
+          () => Future<void>.delayed(const Duration(milliseconds: 30), () {
+            h.ch.pushControl(
+              const RoomAnnounced(
+                peer: 'epk_A',
+                roomId: kDeviceRoom,
+                startedAt: 2,
+              ),
+            );
+          });
+
+      final results = await Future.wait([
+        h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj'),
+        h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj', name: 'two'),
+      ]);
+
+      expect(results.every((r) => r.ok), isTrue);
+      expect(h.actions.restarts, 1);
+      expect(h.actions.startCalls, hasLength(2));
+      await teardown(h.vm, h.conn);
+    });
+
+    test('an ok:false answer is a result, not a failure: no repair, no retry', () async {
+      final h = await harness();
+      h.ch.pushControl(
+        const RoomAnnounced(peer: 'epk_A', roomId: kDeviceRoom, startedAt: 1),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // E.g. the second-writer refusal of issue #142.
+      h.actions.nextStartResult = StartSessionResult(
+        inReplyTo: 'x',
+        ok: false,
+        roomId: '',
+        message: 'This conversation is already open on the device.',
+      );
+
+      final r = await h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj');
+
+      expect(r.ok, isFalse);
+      expect(h.actions.restarts, 0);
+      expect(h.actions.startCalls, hasLength(1));
+      await teardown(h.vm, h.conn);
+    });
+
+    test('the view model disposed mid-repair ends the wait at once: "cancelled"', () async {
+      final h = await harness(daemonReturnWait: const Duration(seconds: 5));
+      h.ch.pushControl(
+        const RoomAnnounced(
+          peer: 'epk_A',
+          roomId: kDeviceRoom,
+          startedAt: 1,
+          keeper: true,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      final pending = h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj');
+      final expectation = expectLater(
+        pending,
+        throwsA(
+          isA<ActionFailure>().having(
+            (e) => e.message,
+            'message',
+            'cancelled',
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(h.actions.restarts, 1); // now waiting for the daemon
+
+      h.vm.dispose();
+      // Long before the 5 s wait: the screen going away ended it.
+      await expectation.timeout(const Duration(seconds: 1));
+      expect(h.actions.startCalls, isEmpty);
+      await h.conn.disconnect();
+      h.conn.dispose();
+    });
+
+    test(
+      'Open terminal on an offline tile with only the keeper holding the device room: restart, then dispatch',
+      () async {
+        final h = await harness();
+        h.ch.pushControl(
+          const RoomAnnounced(
+            peer: 'epk_A',
+            roomId: kDeviceRoom,
+            startedAt: 1,
+            keeper: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        h.actions.onRestart =
+            () => Future<void>.delayed(const Duration(milliseconds: 30), () {
+              h.ch.pushControl(
+                const RoomAnnounced(
+                  peer: 'epk_A',
+                  roomId: kDeviceRoom,
+                  startedAt: 2,
+                ),
+              );
+            });
+
+        final r = await h.vm.openTerminal(
+          epk: 'epk_A',
+          roomId: 'r1',
+          branch: 'b',
+        );
+
+        expect(r.ok, isTrue);
+        expect(h.actions.restarts, 1);
+        expect(h.actions.openCalls, hasLength(1));
+        expect(h.actions.startCalls, isEmpty);
+        await teardown(h.vm, h.conn);
+      },
+    );
   });
 
   group('HomeViewModel — worktree cleanup gating (plan/148, PR #70 review)', () {

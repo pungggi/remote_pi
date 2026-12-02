@@ -94,6 +94,31 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **"Start session" and "Open terminal" survive a reconnect and heal a
+  silent device daemon** (issues #154 and #144, app part).
+  - **Wait instead of "offline"** (issue #154). The action channel follows
+    the app's WebSocket, and a reconnect that landed between the Home
+    screen's checks and the send made the app throw "offline" before
+    anything was sent. On 2026-11-30 and 12-01 that answered a "Start
+    session" tap on a paired phone whose link was back seconds later. A
+    dispatch with no channel now waits up to 5 s for the link and sends
+    then. The request stays pinned to the peer and room it was made on: a
+    link that comes back on another session does not receive it. Nothing
+    is ever re-sent.
+  - **Repair where the user is** (issue #144). Only the Projects screen
+    restarted a device daemon that was registered, alive and not answering;
+    Home answered a bare "timeout" after 15 s. Both Home actions now use
+    the same repair. When only the supervisor's keeper mirror holds the
+    device room, the daemon is restarted before the first send. When the
+    daemon holds its room and does not answer, it is restarted and the
+    request is retried once. A start or a terminal is not idempotent, so
+    never more than once. Two actions share one restart.
+  - **Say what happened.** "Not connected to the relay yet. Try again in a
+    moment.", "No answer from <name>. It may be offline or busy; try
+    again." and "The device daemon on <name> was restarted but did not come
+    back." replace "offline", "timeout" and a silent wait. A toast says
+    "Restarting it…" while a repair runs. A reconnecting app is no longer
+    told to start the supervisor on its computer.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
