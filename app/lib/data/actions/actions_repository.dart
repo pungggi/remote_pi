@@ -84,11 +84,23 @@ class ActiveRoomMeta {
 /// complete. UI layer renders [message] as a snackbar.
 class ActionFailure implements Exception {
   final String message;
-  const ActionFailure(this.message);
+
+  /// `true` when no answer arrived in time. A caller that can repair the far
+  /// end (issue #144: restart a device daemon that stopped answering) keys
+  /// off this flag, never off the wording of [message].
+  final bool timedOut;
+
+  const ActionFailure(this.message, {this.timedOut = false});
 
   @override
   String toString() => 'ActionFailure: $message';
 }
+
+/// Issue #154 — how long a dispatch with no channel waits for the link to
+/// come back before it gives up. A reconnect normally completes within a few
+/// seconds; past that, a message that names the cause serves the user better
+/// than a longer silent wait.
+const kActionOfflineGrace = Duration(seconds: 5);
 
 abstract class IActionsRepository extends Repository {
   Future<void> compact();
@@ -205,10 +217,20 @@ class ActionsRepository extends Repository implements IActionsRepository {
   final ConnectionManager _conn;
   final Duration _timeout;
 
+  /// Issue #154 — see [kActionOfflineGrace].
+  final Duration _offlineGrace;
+
   StreamSubscription<ConnectionStatus>? _statusSub;
   StreamSubscription<ServerMessage>? _msgSub;
   StreamSubscription<Map<String, List<RoomInfo>>>? _roomsSub;
   IChannel? _channel;
+
+  /// Issue #154 — dispatches waiting for the link. Tracked so that [dispose]
+  /// ends them: a repository thrown away mid-wait must not leave a timer or
+  /// a status subscription behind (it did, and a widget test that builds a
+  /// real repository caught it).
+  final Set<_LinkWait> _linkWaits = {};
+  bool _disposed = false;
 
   final Map<String, _Pending> _pending = {};
   final Map<String, ModelsCatalogue> _modelsCache = {};
@@ -226,7 +248,9 @@ class ActionsRepository extends Repository implements IActionsRepository {
   ActionsRepository(
     this._conn, {
     Duration timeout = const Duration(seconds: 15),
-  }) : _timeout = timeout {
+    Duration offlineGrace = kActionOfflineGrace,
+  }) : _timeout = timeout,
+       _offlineGrace = offlineGrace {
     _statusSub = _conn.statusStream.listen(_onStatus);
     _roomsSub = _conn.roomsStream.listen(_onRooms);
     _onStatus(_conn.status);
@@ -250,7 +274,7 @@ class ActionsRepository extends Repository implements IActionsRepository {
       );
     } else {
       _channel = null;
-      _failAllPending('disconnected');
+      _failAllPending('Connection lost before the answer arrived. Try again.');
     }
     _refreshActiveRoomMeta();
   }
@@ -677,17 +701,21 @@ class ActionsRepository extends Repository implements IActionsRepository {
     ClientMessage Function(String id) builder, {
     Duration? timeout,
   }) async {
-    final ch = _channel;
-    if (ch == null) {
-      throw const ActionFailure('offline');
-    }
+    // Issue #154 — this used to throw "offline" at once, before anything
+    // was sent. It fired whenever a reconnect landed between a caller's own
+    // check and this send: on 2026-11-30 and 12-01 "Start session" answered
+    // "offline" on a paired phone whose link came back seconds later. A
+    // reconnect is usually that short, so wait for it.
+    final ch = _channel ?? await _waitForChannel();
     final id = 'act_${uuid7()}';
     final completer = Completer<dynamic>();
     final timer = Timer(timeout ?? _timeout, () {
       final p = _pending.remove(id);
       if (p == null) return;
       if (!p.completer.isCompleted) {
-        p.completer.completeError(const ActionFailure('timeout'));
+        p.completer.completeError(
+          ActionFailure(_noAnswerMessage(), timedOut: true),
+        );
       }
     });
     _pending[id] = _Pending(completer: completer, timeout: timer);
@@ -703,6 +731,55 @@ class ActionsRepository extends Repository implements IActionsRepository {
     return value as T;
   }
 
+  /// Issue #154 — "No answer" instead of a bare "timeout": the owner of a
+  /// dark device daemon (issue #144) got one word and no hint to retry.
+  String _noAnswerMessage() {
+    final label =
+        _conn.activePeer?.nickname ??
+        _conn.activePeer?.sessionName ??
+        'the computer';
+    return 'No answer from $label. It may be offline or busy; try again.';
+  }
+
+  /// Issue #154 — wait for [StatusOnline], at most [_offlineGrace]. The
+  /// request is pinned to the peer and room that were active when it was
+  /// made: a link that comes back on ANOTHER session must not receive it.
+  /// Nothing is ever re-sent here; the caller decides what is safe to repeat.
+  Future<IChannel> _waitForChannel() async {
+    final pinnedPeer = _conn.activePeer?.remoteEpk;
+    final pinnedRoom = _conn.activeRoomId;
+    final wait = _LinkWait();
+    _linkWaits.add(wait);
+    // First of these wins: the link, the grace, or the repository going away.
+    wait.sub = _conn.statusStream.listen((s) {
+      if (s is StatusOnline) wait.settle();
+    });
+    wait.timer = Timer(_offlineGrace, wait.settle);
+    try {
+      await wait.done.future;
+    } finally {
+      wait.close();
+      _linkWaits.remove(wait);
+    }
+    if (_disposed) throw const ActionFailure('cancelled');
+    final ch = _channel;
+    if (ch == null) {
+      throw const ActionFailure(
+        'Not connected to the relay yet. Try again in a moment.',
+      );
+    }
+    // A request made before the app ever connected has no peer to pin to.
+    final moved =
+        (pinnedPeer != null && _conn.activePeer?.remoteEpk != pinnedPeer) ||
+        _conn.activeRoomId != pinnedRoom;
+    if (moved) {
+      throw const ActionFailure(
+        'The connection moved to another session. Try again.',
+      );
+    }
+    return ch;
+  }
+
   String _sessionKey() {
     final epk = _conn.activePeer?.remoteEpk ?? '';
     final room = _conn.activeRoomId;
@@ -711,6 +788,12 @@ class ActionsRepository extends Repository implements IActionsRepository {
 
   @override
   void dispose() {
+    _disposed = true;
+    // Each waiting dispatch resumes with "cancelled" and cleans up its own
+    // wait in `finally`.
+    for (final w in List<_LinkWait>.of(_linkWaits)) {
+      w.settle();
+    }
     _statusSub?.cancel();
     _msgSub?.cancel();
     _roomsSub?.cancel();
@@ -726,4 +809,22 @@ class _Pending {
   final Completer<dynamic> completer;
   final Timer timeout;
   _Pending({required this.completer, required this.timeout});
+}
+
+/// One dispatch waiting for the link (issue #154). [settle] completes once;
+/// the first of link-up, grace elapsed or dispose wins. [close] releases the
+/// subscription and the timer.
+class _LinkWait {
+  final done = Completer<void>();
+  StreamSubscription<ConnectionStatus>? sub;
+  Timer? timer;
+
+  void settle() {
+    if (!done.isCompleted) done.complete();
+  }
+
+  void close() {
+    sub?.cancel();
+    timer?.cancel();
+  }
 }

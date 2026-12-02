@@ -748,6 +748,8 @@ class HomePage extends StatelessWidget {
       return;
     }
     final OpenTerminalResult r;
+    // Issue #144 — a repair under way says so while this call is pending.
+    final notices = vm.notices.listen((m) => _toast(messenger, m, isError: false));
     try {
       r = await vm.openTerminal(
         epk: it.peer.remoteEpk,
@@ -761,6 +763,8 @@ class HomePage extends StatelessWidget {
     } catch (_) {
       _toast(messenger, 'Could not open terminal', isError: true);
       return;
+    } finally {
+      await notices.cancel();
     }
     if (!context.mounted) return;
     _toast(messenger, r.message, isError: !r.ok);
@@ -782,6 +786,8 @@ class HomePage extends StatelessWidget {
       return;
     }
     _toast(messenger, 'Starting session…', isError: false);
+    // Issue #144 — a repair under way says so while this call is pending.
+    final notices = vm.notices.listen((m) => _toast(messenger, m, isError: false));
     try {
       final result = await vm.startSession(
         epk: it.peer.remoteEpk,
@@ -804,6 +810,8 @@ class HomePage extends StatelessWidget {
     } catch (_) {
       if (!context.mounted) return;
       _toast(messenger, 'Could not start session', isError: true);
+    } finally {
+      await notices.cancel();
     }
   }
 
