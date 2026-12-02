@@ -88,7 +88,7 @@ import type {
   QueuedMessageItem,
 } from "./protocol/types.js";
 import { RelayClient, RoomAlreadyOpenError } from "./transport/relay_client.js";
-import { PlainPeerChannel } from "./transport/peer_channel.js";
+import { PlainPeerChannel, formatFrameEvent, type FrameTrace } from "./transport/peer_channel.js";
 import {
   createExtensionUiBridge,
   type ExtensionUiBridge,
@@ -1868,6 +1868,21 @@ function _relayLog(roomId: string | null | undefined, event: string, detail = ""
   }
 }
 
+/**
+ * Issue #144 — one line per client frame in this room's ext log, next to
+ * the relay lifecycle lines. The 2026-11-28 dark daemon left nothing of the
+ * kind: the supervisor's keeper logged the requests it saw, the daemon that
+ * had to answer them logged nothing, so "arrived? dropped? answered?" could
+ * not be told apart afterwards. Event names and line format:
+ * [formatFrameEvent]. Routing facts only — never message content.
+ */
+function _frameTrace(peerShort: string): FrameTrace {
+  return (e) => {
+    const line = formatFrameEvent(e, peerShort);
+    _relayLog(ext.myRoomId, line.event, line.detail);
+  };
+}
+
 function _probeBroadcast(msg: ServerMessage): void {
   if (msg.type === "agent_chunk") {
     const t = Date.now();
@@ -2782,6 +2797,7 @@ function _attachOwner(
     (msg) => _routeClientMessageFrom(channel, msg, (_liveCtx() as typeof _noopCtx) ?? _noopCtx),
     () => _onPeerDisconnect(appPeerId),
     _innerSigPolicy(),
+    _frameTrace(peerShort),
   );
 
   _attachPeerChannel(appPeerId, channel);
@@ -6163,7 +6179,16 @@ export function _routeClientMessageFrom(
     ext.extensionUiBridge?.respond(msg);
     return;
   }
-  if (!ext.pi) return;
+  if (!ext.pi) {
+    // Issue #144 — a bare return here was one more way for a request to
+    // vanish without a trace. The channel ends this request's wait and logs
+    // the drop itself, so it is not reported as "no reply" a minute later.
+    // (A test double may be a bare `{ send }`.)
+    if (typeof sender.noteDrop === "function") {
+      sender.noteDrop("id" in msg && typeof msg.id === "string" ? msg.id : undefined, "no-pi-bound");
+    }
+    return;
+  }
   switch (msg.type) {
     case "queued_message_set": {
       const text = msg.text.trim();
