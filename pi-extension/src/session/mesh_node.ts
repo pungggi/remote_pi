@@ -1,6 +1,6 @@
 import { SessionPeer, type AckResult, type SessionPeerOptions } from "./peer.js";
 import type { Envelope } from "./envelope.js";
-import type { Broker } from "./broker.js";
+import type { Broker, PeerInfo } from "./broker.js";
 import type { BrokerRemote } from "./broker_remote.js";
 import type { PiForwardClient } from "../transport/pi_forward_client.js";
 import { RelayClient } from "../transport/relay_client.js";
@@ -727,6 +727,27 @@ export class MeshNode {
     const reply = await this.peer_.request("broker", { type: "list_peers" }, timeoutMs);
     const body = reply.body as { peers?: string[] } | null;
     return (body?.peers ?? []).filter((peer) => peer !== this.peer_.address());
+  }
+
+  /**
+   * Issue #142 — the roster with each peer's FOLDER (plan/38 `peers_detailed`).
+   * [listPeers] returns addresses only; a caller that needs to know whether a
+   * Pi is live in a given folder reads this and parses nothing. Malformed
+   * entries are dropped rather than trusted; this Pi's own entry is left out.
+   */
+  async listPeerInfos(timeoutMs = 2_000): Promise<PeerInfo[]> {
+    const reply = await this.peer_.request("broker", { type: "list_peers" }, timeoutMs);
+    const body = reply.body as { peers_detailed?: unknown } | null;
+    if (!Array.isArray(body?.peers_detailed)) return [];
+    return body.peers_detailed.filter(
+      (p): p is PeerInfo =>
+        !!p &&
+        typeof p === "object" &&
+        typeof (p as PeerInfo).address === "string" &&
+        typeof (p as PeerInfo).cwd === "string" &&
+        typeof (p as PeerInfo).name === "string" &&
+        (p as PeerInfo).address !== this.peer_.address(),
+    );
   }
 
   close(): Promise<void> {

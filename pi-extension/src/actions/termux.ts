@@ -41,6 +41,17 @@ export interface TermuxLaunchOutcome {
 /** Environment variables that carry a daemon's identity into a child. */
 export const TERMUX_DAEMON_SCRUB = "unset REMOTE_PI_DIRECT_CONFIG REMOTE_PI_DAEMON";
 
+/**
+ * Issue #142 — how long a pane whose program exited non-zero stays open
+ * before it closes itself. Pi exits 0 on every normal quit (Ctrl+C twice,
+ * Ctrl+D, `/quit`, SIGTERM all go through its own shutdown); a non-zero exit
+ * is a crash or a bad invocation, and its message used to vanish with the
+ * pane before anyone attached. Ten minutes is long enough to attach and read
+ * (`tmux attach -t <room>`), short enough that the room is free again when
+ * the user retries.
+ */
+export const FAILED_PANE_HOLD_SECONDS = 600;
+
 /** Login shell for a session without a command. `$SHELL` is set by Termux's
  *  login; a boot-time process may lack it, hence the Termux bash fallback. */
 const TERMUX_LOGIN_SHELL = '"${SHELL:-/data/data/com.termux/files/usr/bin/bash}" -l';
@@ -53,9 +64,31 @@ export function tmuxSessionNameOk(name: string): boolean {
 }
 
 /** The command string tmux executes inside the session. Without a command a
- *  login shell is opened in the folder (the "just a terminal there" case). */
-export function termuxShellCommand(command: string | undefined): string {
-  return command ? `${TERMUX_DAEMON_SCRUB}; ${command}` : `${TERMUX_DAEMON_SCRUB}; exec ${TERMUX_LOGIN_SHELL}`;
+ *  login shell is opened in the folder (the "just a terminal there" case).
+ *  With one, a non-zero exit keeps the pane open for `holdSeconds` and says
+ *  why (issue #142); a normal exit still ends the session at once, so a quit
+ *  does not leave a dead terminal that the next start would meet as
+ *  "already open". tmux runs this with `sh -c`, so it stays plain POSIX. */
+export function termuxShellCommand(
+  command: string | undefined,
+  holdSeconds: number = FAILED_PANE_HOLD_SECONDS,
+): string {
+  if (!command) return `${TERMUX_DAEMON_SCRUB}; exec ${TERMUX_LOGIN_SHELL}`;
+  return (
+    `${TERMUX_DAEMON_SCRUB}; ${command}; rc=$?; ` +
+    `if [ "$rc" -ne 0 ]; then ` +
+    `echo "Exit code $rc. This pane closes in ${holdLabel(holdSeconds)}."; ` +
+    `sleep ${holdSeconds}; fi`
+  );
+}
+
+/** Whole minutes when the hold is a multiple of 60, seconds otherwise. */
+function holdLabel(seconds: number): string {
+  if (seconds % 60 === 0) {
+    const minutes = seconds / 60;
+    return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  }
+  return `${seconds} second${seconds === 1 ? "" : "s"}`;
 }
 
 export interface TmuxNewSessionInput {
