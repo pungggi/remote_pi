@@ -48,6 +48,19 @@ Numeração `00-` é proposital: este arquivo carrega antes dos planos numerados
 - **Termux background execution is the accepted cost on Android.** Wake lock, Termux:Boot autostart and the one-time phantom-process and battery settings are documented prerequisites. Reason: the platform's limits are a ceiling, not a gap to code around (same stance as the 2026-07-27 keep-alive decision).
 - **A model can be chosen when a session starts, for Pi and AGY.** The choice reuses the Quick actions model sheet with a list coming from the target device (`agy models` for AGY). It is optional: untouched, the session starts as before. The start model applies to that one session and never changes Pi's saved default. Switching the model of a running AGY session from the app is not planned (AGY has no channel to the app).
 
+### Local LLM manager (closed 2026-12-04 — plan 177)
+
+- **Drivers are latency and offline, not privacy or cost.** Reason: the manager must answer instantly and keep accepting commands with no network. A local model is the means, not the goal.
+- **Not a resident model: a front desk plus a brain.** A **front desk** (rules, delegation queue, app actions, no LLM) is always on inside the app process. A **brain** (local LLM, Pi session in Termux with a llama.cpp provider) loads with the app. Reason: a 24/7 model fights Doze and the 6 h `dataSync` ceiling, and the front desk must survive the brain being dead.
+- **Thin router: quote, don't think.** A delegation forwards the user's words verbatim plus metadata (repo, priority, queued-at). No model on the phone rewrites technical content. Reason: a 4B model paraphrasing an instruction is lossy compression of intent, and planning is the orchestrator's job.
+- **Escalation ladder S1 → S2 → user.** S1 (rules plus tiny embeddings) runs **in the app** against the live peer inventory, because orchestrators come and go. Unsure goes to the brain; both unsure asks the user. Reason: routing is closed-world classification, not generation.
+- **Hands over localhost, voice over the mesh.** The app exposes a token-gated `127.0.0.1` HTTP API for app control. The brain is a mesh peer and delegates with `agent_send` directly. Reason: on-device control must not round-trip through a relay, and the mesh already exists.
+- **Day-one powers, and what stays out.** Queue management, status plus task ledger, session lifecycle, navigation. Settings changes and destructive operations (revoke pairing, delete history) are **not in the API at all**, not even behind a confirmation. Guardrails: whitelist, confirmation card (the `ask_user` pattern), audit trail.
+- **Delegation queue.** Accepts whenever the app process lives. Stores the text verbatim; the **orchestrator** adapts on arrival with its own context. Keep until removed by the user or the orchestrator; nothing expires silently. Reason: the weak model never mutates the text, and nothing the user said vanishes.
+- **Conversations stay in the orchestrator's room.** The manager room shows dispatch cards with deep links; it does not mirror the delegated conversation. The overlay is an entry point to the room, not a second chat. Reason: one live source of truth per conversation (plans 11/13/140/145).
+- **Order: spike, front desk, brain.** A 1–2 day Termux benchmark on the Fold 4 comes first. Reason: on-device inference speed is the riskiest assumption and is cheap to test; the front desk ships value even if the model disappoints; the brain needs plan 173's Stages A and B on the device.
+- **Personal-first.** A guided Termux bootstrap or a dedicated inference service is deferred until the manager becomes a public feature.
+
 ## Cockpit — motor de agente (fechado 2026-08-12 — plano 58)
 
 | Decisão | Razão / nota |

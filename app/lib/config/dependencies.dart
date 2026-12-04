@@ -3,6 +3,12 @@ import 'dart:io' show Platform;
 
 import 'package:app/config/utils/injector.dart';
 import 'package:app/data/actions/actions_repository.dart';
+import 'package:app/data/manager/delegation_queue.dart';
+import 'package:app/data/manager/local_api/api_audit.dart';
+import 'package:app/data/manager/local_api/api_token.dart';
+import 'package:app/data/manager/local_api/local_api_server.dart';
+import 'package:app/data/manager/manager_inventory.dart';
+import 'package:app/data/manager/manager_service.dart';
 import 'package:app/data/mesh/mesh_client.dart';
 import 'package:app/data/mesh/mesh_sync_service.dart';
 import 'package:app/data/local/boxes.dart';
@@ -237,6 +243,37 @@ Future<void> setupDependencies() async {
   // Repositories
   _injector.addRepository<IActionsRepository>(
     () => ActionsRepository(_injector.get<ConnectionManager>()),
+  );
+
+  // Plan/177 — local LLM manager, front desk. The delegation queue is the
+  // durable outbox; the service routes the user's words by rules and keeps
+  // the ledger. Both are model-free and work with Termux absent. Nothing
+  // resolves them until the manager room ships (slice 2.5), so registering
+  // them changes no behaviour at runtime yet.
+  _injector.addService<DelegationQueue>(
+    () => DelegationQueue(_injector.get<LocalBoxes>()),
+  );
+  _injector.addService<PeerInventorySource>(
+    () => PeerInventorySource(
+      _injector.get<ConnectionManager>(),
+      _injector.get<PairingStorage>(),
+    ),
+  );
+  _injector.addService<ManagerService>(
+    () => ManagerService(
+      queue: _injector.get<DelegationQueue>(),
+      inventory: _injector.get<PeerInventorySource>(),
+    ),
+  );
+  // The brain's hands (slice 2.4). NOT started at boot: nothing can call
+  // it before the brain exists (slice 3), so the app opens no socket until
+  // phone-setup starts it.
+  _injector.addService<LocalApiServer>(
+    () => LocalApiServer(
+      manager: _injector.get<ManagerService>(),
+      audit: ApiAuditLog(_injector.get<LocalBoxes>()),
+      tokens: ApiTokenStore.secure(),
+    ),
   );
 
   // ViewModels
