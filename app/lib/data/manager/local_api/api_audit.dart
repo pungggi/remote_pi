@@ -117,13 +117,27 @@ class ApiAuditLog extends Service {
   /// -1 until the first write reads the highest key on disk.
   int _nextKey = -1;
 
+  /// Appends take turns, although the server answers requests side by
+  /// side.
+  Future<void> _writes = Future<void>.value();
+
   /// Add one entry. Durable when the returned future completes.
-  Future<void> append(ApiAuditEntry entry) async {
-    await _box.put(_useNextKey(), entry.toJson());
-    final excess = _box.length - maxEntries;
-    if (excess <= 0) return;
-    final oldest = _box.keys.whereType<int>().toList()..sort();
-    await _box.deleteAll(oldest.take(excess));
+  ///
+  /// Appends take turns. The key is allocated inside the turn, so two
+  /// appends never share one and the order of the lines is the order the
+  /// requests arrived in. What the turn really protects is the trim: each
+  /// one sees the final length, so the cap holds exactly.
+  Future<void> append(ApiAuditEntry entry) {
+    final result = _writes.then((_) async {
+      await _box.put(_useNextKey(), entry.toJson());
+      final excess = _box.length - maxEntries;
+      if (excess <= 0) return;
+      final oldest = _box.keys.whereType<int>().toList()..sort();
+      await _box.deleteAll(oldest.take(excess));
+    });
+    // A failed append is reported to its caller and still frees the turn.
+    _writes = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
   }
 
   /// The newest [limit] entries, oldest first.

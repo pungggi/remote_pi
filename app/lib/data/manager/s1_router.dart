@@ -269,12 +269,16 @@ RouteDecision route(String text, List<RouteTarget> inventory) {
   // --- session control ----------------------------------------------------
   final s = _sessionPattern.firstMatch(lower);
   if (s != null) {
+    final target = _singleMatch(inventory, s.namedGroup('name') ?? '');
+    // "stop relay" with two relay rooms must not become "stop something".
+    // Stopping the wrong session is worse than asking, same as navigating.
+    if (target == null) return RouteDecision.escalate(0.5);
     return RouteDecision(
       intent: ManagerIntent.sessionControl,
       confidence: 1,
       decidedBy: 'rule',
       argument: s.namedGroup('verb'),
-      target: _singleMatch(inventory, s.namedGroup('name') ?? ''),
+      target: target,
     );
   }
 

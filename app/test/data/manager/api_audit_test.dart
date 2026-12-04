@@ -86,4 +86,18 @@ void main() {
     );
     expect(LocalBoxes().managerAuditBox().length, 3);
   });
+
+  test('appends take turns: nothing is lost and the cap holds exactly', () async {
+    final log = ApiAuditLog(LocalBoxes(), maxEntries: 10);
+    await Future.wait([for (var i = 0; i < 30; i++) log.append(_entry('/p$i'))]);
+
+    final kept = await log.recent();
+    expect(kept, hasLength(10), reason: 'the cap holds exactly');
+    // The newest ten survive, in arrival order, with no gap.
+    expect(
+      kept.map((e) => e.path),
+      [for (var i = 20; i < 30; i++) '/p$i'],
+    );
+    expect(LocalBoxes().managerAuditBox().length, 10);
+  });
 }

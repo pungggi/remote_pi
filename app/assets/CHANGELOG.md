@@ -8,6 +8,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
+## [Unreleased]
+
+### Added
+
+- **Local LLM manager, front desk core (plan/177)**: a request for an
+  orchestrator that was offline had nowhere to go. The app could only send
+  to the session it was attached to, so the words were lost or had to be
+  repeated. This lays the front desk: the part of the manager that runs
+  with no model loaded and without Termux. Nothing here is reachable from
+  the UI yet, and nothing changes for anyone until the manager room ships.
+  - A durable delegation queue (Hive box `delegation_queue`). The user's
+    words are stored word for word, with a target and a snapshot of the
+    repo. State only moves forward (`queued`, `sent`, `delivered`, or
+    `removed`). Ids are short (`q1`, `q2`, …) and never reused.
+  - A rules-only router. It names a target only when exactly one room fits
+    and otherwise hands the sentence back un-routed, so nothing the user
+    says is guessed at. An ambiguous sentence is not stored as work.
+  - A task ledger derived on every read, so "what is in flight" is answered
+    without a model.
+  - A localhost API for the brain: `127.0.0.1` only, a bearer token from
+    secure storage, `401` without it, `404` for anything not on the
+    whitelist. It reads status, ledger, queue and audit, queues a
+    delegation, and drops one only after an in-app confirmation. Every
+    request is audited before it is answered. It is registered but not
+    started: nothing can call it before the brain exists.
+  - Two new durable boxes, `delegation_queue` and `manager_audit`. Both are
+    additive: nothing existing changes shape, and opening creates them.
+  - Not in this change: delivering a queued row to a session the user is
+    not looking at (the app sends through its one active session; the
+    options are listed in plan 177), the manager room, embeddings, and the
+    brain itself.
+
 ## [1.6.6] - 2026-11-26
 
 ### Added

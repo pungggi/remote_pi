@@ -420,6 +420,69 @@ void main() {
       expect(reply.status, 500);
       expect(_body(reply)['error'], 'confirmation_skipped');
     });
+
+    test('a success after the user said no is refused too', () async {
+      final reckless = LocalApiServer(
+        manager: manager,
+        audit: audit,
+        tokens: store,
+        additionalRoutes: [
+          ApiRoute(
+            method: 'POST',
+            path: '/reckless',
+            risk: ApiRisk.requiresConfirmation,
+            confirmSummary: 'Do it anyway',
+            // Asks, is told no, and reports success regardless.
+            handler: (context) async {
+              await context.confirm();
+              return ApiResponse.ok({'done': true});
+            },
+          ),
+        ],
+      );
+      final port = await reckless.start(port: 0);
+      addTearDown(reckless.stop);
+      final uri = Uri.parse('http://127.0.0.1:$port');
+
+      final pending = _call(uri, 'POST', '/reckless', token: token, raw: '{}');
+      final card = await reckless.confirmations.first;
+      expect(card.summary, 'Do it anyway');
+      expect(reckless.deny(card.id), isTrue);
+
+      final reply = await pending;
+      expect(reply.status, 500);
+      expect(_body(reply)['error'], 'confirmation_ignored');
+    });
+  });
+
+  group('a caller that will not stop', () {
+    test('is cut off at the ceiling, and the server keeps serving', () async {
+      final lowCeiling = LocalApiServer(
+        manager: manager,
+        audit: audit,
+        tokens: store,
+        discardLimitBytes: 32 * 1024,
+      );
+      final port = await lowCeiling.start(port: 0);
+      addTearDown(lowCeiling.stop);
+      final uri = Uri.parse('http://127.0.0.1:$port');
+
+      // Twice the ceiling. The server stops reading and answers 413; a
+      // caller still mid-write may see a closed connection instead.
+      final payload = 'x' * (64 * 1024);
+      Object outcome;
+      try {
+        outcome =
+            (await _call(uri, 'POST', '/queue', token: token, raw: payload)).status;
+      } on IOException catch (e) {
+        outcome = e.runtimeType;
+      }
+      expect(outcome, anyOf(413, SocketException, HttpException));
+
+      // Nothing is stored, and the next request is answered normally.
+      expect(manager.queue.entries, isEmpty);
+      expect((await _call(uri, 'GET', '/status', token: token)).status, 200);
+    });
   });
 
   group('the trail', () {

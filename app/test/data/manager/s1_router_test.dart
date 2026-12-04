@@ -258,4 +258,26 @@ void main() {
       expect(d.target, isNull);
     });
   });
+
+  group('stopping needs one target too', () {
+    const twoRelays = [
+      RouteTarget(epk: 'pc', roomId: 'relay', label: 'relay', peer: 'work-pc'),
+      RouteTarget(epk: 'laptop', roomId: 'relay', label: 'relay', peer: 'laptop'),
+    ];
+
+    test('"stop relay" with two relay rooms asks instead of picking one', () {
+      // It used to come back as sessionControl with no target, leaving the
+      // caller to guess. Stopping the wrong session is worse than asking.
+      final d = route('stop relay', twoRelays);
+      expect(d.intent, ManagerIntent.escalate);
+      expect(d.target, isNull);
+    });
+
+    test('"stop relay" with one relay room still names it', () {
+      final d = route('stop relay', [twoRelays.first]);
+      expect(d.intent, ManagerIntent.sessionControl);
+      expect(d.argument, 'stop');
+      expect(d.target, twoRelays.first);
+    });
+  });
 }

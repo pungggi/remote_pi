@@ -145,6 +145,9 @@ upgrade layer, never a dependency.
   tuned from the spike's misroute log, never by feel.
 - **Every escalation is recorded** (which step decided, score). This is the
   tuning signal.
+- **A command that names no single room asks.** "stop relay" with two relay
+  rooms escalates instead of coming back as "stop something". Stopping the
+  wrong session is worse than asking.
 
 ### The delegation queue
 
@@ -211,6 +214,9 @@ differently ("waiting for relay" versus "queued in session").
 - **Audited before answered.** Every request writes one durable line
   (`method`, `path`, `decision`, `status`, `ms`, `reason`) before the
   caller sees a status code. Plan 171's room-log line is the precedent.
+  A route that needs a card may only **succeed** after an approval. A
+  handler that never asked, or that went ahead after a no, is answered
+  `500` instead of `ok`.
 - **Built so far**: `GET /status`, `GET /ledger`, `GET /queue`,
   `POST /queue`, `DELETE /queue/{id}` (asks first), `GET /audit`.
 - **Not routes yet**: session lifecycle and navigation. Every app action
@@ -433,6 +439,12 @@ through the active session. These are the real options; **none is chosen**.
 - **Orchestrators keep their guards.** `allow_remote_session_control` and
   the pairing model apply to manager-delegated work exactly as to any other
   request. Nothing in this plan widens them.
+- **No migration for the two new boxes.** `delegation_queue` and
+  `manager_audit` are additive: no existing box changes shape, nothing
+  reads them before they exist, and opening creates them.
+- **Writes take turns.** Two enqueues in flight at once never share an id,
+  and audit appends keep the trail's cap exact. A write that fails is
+  reported to its caller and still frees the turn.
 
 ## DoD
 

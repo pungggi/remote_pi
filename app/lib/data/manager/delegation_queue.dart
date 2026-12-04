@@ -38,6 +38,10 @@ class DelegationQueue extends Service {
   /// included, they stay on disk). An id is never reused.
   int _maxSeq = 0;
 
+  /// Writes take turns. Two enqueues in flight at once must not pick the
+  /// same id, and a transition must read the row a previous write left.
+  Future<void> _writes = Future<void>.value();
+
   DelegationQueue(this._boxes) {
     _box = _boxes.delegationQueueBox();
   }
@@ -77,27 +81,32 @@ class DelegationQueue extends Service {
     DelegationContext context = const DelegationContext(),
     double confidence = 0,
     bool decidedByBrain = false,
-  }) async {
-    final chosen = id ?? await nextId();
-    await load();
-    if (_box.containsKey(chosen)) {
-      throw StateError('delegation $chosen already exists');
-    }
-    final entry = DelegationEntry(
-      id: chosen,
-      text: text,
-      queuedAt: queuedAt,
-      targetEpk: targetEpk,
-      targetRoomId: targetRoomId,
-      context: context,
-      confidence: confidence,
-      decidedByBrain: decidedByBrain,
-    );
-    await _put(entry);
-    return entry;
+  }) {
+    return _inTurn(() async {
+      final chosen = id ?? await nextId();
+      await load();
+      if (_box.containsKey(chosen)) {
+        throw StateError('delegation $chosen already exists');
+      }
+      final entry = DelegationEntry(
+        id: chosen,
+        text: text,
+        queuedAt: queuedAt,
+        targetEpk: targetEpk,
+        targetRoomId: targetRoomId,
+        context: context,
+        confidence: confidence,
+        decidedByBrain: decidedByBrain,
+      );
+      await _put(entry);
+      return entry;
+    });
   }
 
   /// The next free id: `q<N>`, N = highest number ever used + 1.
+  ///
+  /// A preview. The id is only allocated inside [enqueue], where writes
+  /// take turns, so two callers asking at once are not a problem.
   Future<String> nextId() async {
     await load();
     return 'q${_maxSeq + 1}';
@@ -126,19 +135,21 @@ class DelegationQueue extends Service {
     double confidence = 1,
     bool decidedByBrain = false,
     DelegationContext? context,
-  }) async {
-    final current = byId(id);
-    if (current == null) return false;
-    final updated = current.withTarget(
-      epk: epk,
-      roomId: roomId,
-      confidence: confidence,
-      decidedByBrain: decidedByBrain,
-      context: context,
-    );
-    if (identical(updated, current)) return false;
-    await _put(updated);
-    return true;
+  }) {
+    return _inTurn(() async {
+      final current = byId(id);
+      if (current == null) return false;
+      final updated = current.withTarget(
+        epk: epk,
+        roomId: roomId,
+        confidence: confidence,
+        decidedByBrain: decidedByBrain,
+        context: context,
+      );
+      if (identical(updated, current)) return false;
+      await _put(updated);
+      return true;
+    });
   }
 
   DelegationEntry? byId(String id) {
@@ -176,12 +187,23 @@ class DelegationQueue extends Service {
         .toList();
   }
 
-  Future<void> _transition(String id, DelegationState next) async {
-    final current = byId(id);
-    if (current == null) return;
-    final updated = current.transition(next);
-    if (identical(updated, current)) return;
-    await _put(updated);
+  /// Runs [action] after every write already in line, and lets the ones
+  /// behind wait for it. A failed write is reported to its own caller and
+  /// still frees the turn: one bad row must never block the queue.
+  Future<T> _inTurn<T>(Future<T> Function() action) {
+    final result = _writes.then((_) => action());
+    _writes = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<void> _transition(String id, DelegationState next) {
+    return _inTurn(() async {
+      final current = byId(id);
+      if (current == null) return;
+      final updated = current.transition(next);
+      if (identical(updated, current)) return;
+      await _put(updated);
+    });
   }
 
   Future<void> _put(DelegationEntry entry) async {

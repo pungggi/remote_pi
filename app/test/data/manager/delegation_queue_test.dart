@@ -145,6 +145,33 @@ void main() {
     afterRestart.dispose();
   });
 
+  test(
+      'writes take turns: two enqueues in flight at once never share an id',
+      () async {
+    final q = newQueue();
+    // Twenty calls in one event-loop turn. Without the turn, every call
+    // would read the same highest id before the first write landed, and
+    // nineteen of the user's sentences would silently overwrite each other.
+    final entries = await Future.wait([
+      for (var i = 0; i < 20; i++) q.enqueue(text: 'row $i', queuedAt: _t0),
+    ]);
+    expect(entries.map((e) => e.id).toSet(), hasLength(20));
+    expect(q.entries, hasLength(20));
+    expect(
+      {for (final e in q.entries) e.text},
+      {for (var i = 0; i < 20; i++) 'row $i'},
+    );
+    expect(await q.nextId(), 'q21');
+
+    // A failing write must not block the ones behind it.
+    await expectLater(
+      q.enqueue(id: 'q1', text: 'clash', queuedAt: _t0),
+      throwsStateError,
+    );
+    expect((await q.enqueue(text: 'after the failure', queuedAt: _t0)).id, 'q21');
+    q.dispose();
+  });
+
   test('an explicit id that is already on disk is refused, never overwritten',
       () async {
     final q = newQueue();

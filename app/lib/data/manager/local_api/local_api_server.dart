@@ -226,6 +226,7 @@ class LocalApiServer extends Service {
     required ApiAuditLog audit,
     required ApiTokenStore tokens,
     this.confirmationTimeout = const Duration(minutes: 2),
+    this.discardLimitBytes = kDefaultDiscardLimitBytes,
     @visibleForTesting List<ApiRoute> additionalRoutes = const [],
   }) : _auditLog = audit,
        _tokens = tokens,
@@ -238,6 +239,15 @@ class LocalApiServer extends Service {
   /// megabyte is far past any instruction and stops a runaway caller from
   /// filling the phone's memory.
   static const int maxBodyBytes = 256 * 1024;
+
+  /// Default for [discardLimitBytes].
+  static const int kDefaultDiscardLimitBytes = 16 * 1024 * 1024;
+
+  /// Past the cap the server keeps reading and discarding, so a caller
+  /// that made a mistake can finish writing and still read its 413. At
+  /// this many bytes it gives up and drops the connection instead: a
+  /// local app must not be able to stream at it forever.
+  final int discardLimitBytes;
 
   final ApiAuditLog _auditLog;
   final ApiTokenStore _tokens;
@@ -320,12 +330,14 @@ class LocalApiServer extends Service {
     var status = 500;
     var decision = ApiDecision.ran;
     String? reason;
+    String? allow;
     Object? body = _errorBody('internal');
     try {
       final outcome = await _process(request, method, path, segments);
       status = outcome.status;
       decision = outcome.decision;
       reason = outcome.reason;
+      allow = outcome.allow;
       body = outcome.body;
     } catch (e, stackTrace) {
       debugPrint('[manager-api] $method $path failed: $e\n$stackTrace');
@@ -341,6 +353,10 @@ class LocalApiServer extends Service {
     );
     try {
       final response = request.response;
+      final allowed = allow;
+      if (allowed != null) {
+        response.headers.set(HttpHeaders.allowHeader, allowed);
+      }
       response.statusCode = status;
       response.headers.contentType = ContentType.json;
       response.write(jsonEncode(body));
@@ -409,8 +425,11 @@ class LocalApiServer extends Service {
           if (_params(r.path, segments) != null) r.method,
       ];
       if (allowed.isEmpty) return _Outcome.refused(404, 'unknown_route');
-      request.response.headers.set(HttpHeaders.allowHeader, allowed.join(', '));
-      return _Outcome.refused(405, 'method_not_allowed');
+      return _Outcome.refused(
+        405,
+        'method_not_allowed',
+        allow: allowed.join(', '),
+      );
     }
 
     final route = match.route;
@@ -431,15 +450,6 @@ class LocalApiServer extends Service {
         return gate;
       }),
     );
-    // A handler that forgot the gate must not get a SUCCESS through. A
-    // refusal before the gate is fine: nothing was changed, so there was
-    // nothing to ask about.
-    final skipped = route.risk == ApiRisk.requiresConfirmation &&
-        gate == ConfirmationOutcome.notRequired &&
-        response.status < 300;
-    if (skipped) {
-      return _Outcome(500, _errorBody('confirmation_skipped'), ApiDecision.ran);
-    }
     final decision = switch (gate) {
       ConfirmationOutcome.approved => ApiDecision.confirmed,
       ConfirmationOutcome.denied => ApiDecision.denied,
@@ -449,6 +459,20 @@ class LocalApiServer extends Service {
           ? ApiDecision.ran
           : ApiDecision.refused,
     };
+    // A needs-confirmation route may only SUCCEED after an approval. A
+    // refusal before the gate is fine: nothing was changed, so there was
+    // nothing to ask about.
+    final needsCard = route.risk == ApiRisk.requiresConfirmation;
+    if (needsCard &&
+        response.status < 300 &&
+        gate != ConfirmationOutcome.approved) {
+      // The handler broke its contract: it never asked, or it went ahead
+      // after a no. The caller must not be told "ok".
+      final code = gate == ConfirmationOutcome.notRequired
+          ? 'confirmation_skipped'
+          : 'confirmation_ignored';
+      return _Outcome(500, _errorBody(code), decision);
+    }
     // A handler that refused the request names why in its body. A denied
     // or timed-out card already says so in its decision.
     final error = decision == ApiDecision.refused &&
@@ -510,14 +534,13 @@ class LocalApiServer extends Service {
       method == 'PATCH' ||
       method == 'DELETE';
 
-  /// Past the cap the server keeps reading and discarding, so a caller
-  /// that made a mistake can finish writing and still read its 413. At
-  /// this ceiling it gives up and the caller gets a closed connection
-  /// instead: a local app must not be able to stream at it forever.
-  static const int discardLimitBytes = 16 * 1024 * 1024;
-
-  /// The request body, or null when it exceeds [maxBodyBytes].
-  static Future<Uint8List?> _readBody(HttpRequest request) async {
+  /// The request body; null when it exceeds [maxBodyBytes], or when the
+  /// caller went past [discardLimitBytes] and was cut off.
+  ///
+  /// Past the cap the body is read and thrown away rather than abandoned:
+  /// a caller that is still writing could never finish otherwise, and
+  /// would never get to read its 413.
+  Future<Uint8List?> _readBody(HttpRequest request) async {
     final builder = BytesBuilder(copy: false);
     var total = 0;
     await for (final chunk in request) {
@@ -590,10 +613,26 @@ class _Outcome {
   final String decision;
   final String? reason;
 
-  const _Outcome(this.status, this.body, this.decision, [this.reason]);
+  /// The Allow header, on a 405. Carried here so the response and the
+  /// audit line come from the same place.
+  final String? allow;
 
-  factory _Outcome.refused(int status, String reason) =>
-      _Outcome(status, _errorBody(reason), ApiDecision.refused, reason);
+  const _Outcome(
+    this.status,
+    this.body,
+    this.decision, [
+    this.reason,
+    this.allow,
+  ]);
+
+  factory _Outcome.refused(int status, String reason, {String? allow}) =>
+      _Outcome(
+        status,
+        _errorBody(reason),
+        ApiDecision.refused,
+        reason,
+        allow,
+      );
 }
 
 Map<String, Object?> _errorBody(String code) => {'ok': false, 'error': code};
