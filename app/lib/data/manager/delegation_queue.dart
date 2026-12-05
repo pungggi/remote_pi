@@ -112,13 +112,32 @@ class DelegationQueue extends Service {
     return 'q${_maxSeq + 1}';
   }
 
-  /// Forward-only by construction: see DelegationEntry.transition. A
-  /// disallowed transition is a no-op, so a late "delivered" for an entry
-  /// that was already removed cannot resurrect it.
-  Future<void> markSent(String id) => _transition(id, DelegationState.sent);
+  /// Handed to the socket. [wireId] is the user message's id on the wire,
+  /// kept so delivery can be confirmed from the echo or from the room's
+  /// transcript, however late either shows up.
+  Future<void> markSent(String id, {String? wireId}) =>
+      _transition(id, DelegationState.sent, wireId: wireId);
 
   Future<void> markDelivered(String id) =>
       _transition(id, DelegationState.delivered);
+
+  /// The Pi refused the message. Nothing ran. Only a retry moves the row
+  /// on, never a timer.
+  Future<void> markFailed(String id) =>
+      _transition(id, DelegationState.failed);
+
+  /// Queue a refused row again. False when there is no such row or it is
+  /// not in the failed state: nothing else may go back to queued.
+  Future<bool> retry(String id) {
+    return _inTurn(() async {
+      final current = byId(id);
+      if (current == null || current.state != DelegationState.failed) {
+        return false;
+      }
+      await _put(current.transition(DelegationState.queued));
+      return true;
+    });
+  }
 
   /// Terminal. By the user, or by an orchestrator's dismissal.
   Future<void> remove(String id) =>
@@ -174,6 +193,10 @@ class DelegationQueue extends Service {
   List<DelegationEntry> get inFlight =>
       _cache.where((e) => e.state == DelegationState.sent).toList();
 
+  /// Rows the Pi refused. They wait for a retry or for removal.
+  List<DelegationEntry> get failed =>
+      _cache.where((e) => e.state == DelegationState.failed).toList();
+
   /// Rows still waiting after [Duration]. A flag for the UI, never a
   /// reason to drop anything.
   List<DelegationEntry> stale(DateTime now, {Duration? after}) {
@@ -196,11 +219,13 @@ class DelegationQueue extends Service {
     return result;
   }
 
-  Future<void> _transition(String id, DelegationState next) {
+  Future<void> _transition(String id, DelegationState next, {String? wireId}) {
     return _inTurn(() async {
       final current = byId(id);
       if (current == null) return;
-      final updated = current.transition(next);
+      // Disallowed transitions are no-ops: a late "delivered" for an
+      // entry that was already removed cannot resurrect it.
+      final updated = current.transition(next, wireId: wireId);
       if (identical(updated, current)) return;
       await _put(updated);
     });

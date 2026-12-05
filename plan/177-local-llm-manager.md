@@ -4,8 +4,8 @@ Status: planned 2026-12-04, decisions closed the same day in a grill session.
 The session log stays out of the repo; every decision is in the table below
 and in [`00-decisions.md`](00-decisions.md).
 
-**Progress (2026-12-04): slice 2 steps 2.1 to 2.4 are built and tested, not
-yet reachable from the UI. Delivery (2.3) waits on one open decision.**
+**Progress (2026-12-05): slice 2 steps 2.1 to 2.4 are built and tested,
+including delivery (2.3, option C). Not yet reachable from the UI.**
 **Slice 1 (spike) has not run.** Every number about model size and speed is
 an estimate until it does.
 
@@ -58,7 +58,9 @@ upgrade layer, never a dependency.
   every `ActionsRepository` call go to the active peer and room. Even Home
   switches the connection before it acts on another session
   (`HomeViewModel` calls `_conn.switchTo(peer)`, then dispatches). There is
-  no path to a session the user is not looking at.
+  no path to a session the user is not looking at, except one: delivery of
+  a queued message has its own narrow way in (below). Typed app actions
+  still have none.
 - **The app has no listening socket.** `dart:io` `HttpServer` had never been
   used here. Cleartext to every host is already permitted by
   [`network_security_config.xml`](../app/android/app/src/main/res/xml/network_security_config.xml),
@@ -94,8 +96,9 @@ upgrade layer, never a dependency.
    all-core work on a 4400 mAh battery. Short brain outputs are a design
    requirement, not a preference.
 6. **The brain cannot act on the app from the side.** Session lifecycle and
-   navigation hit the single-active-session limit above. They stay out of
-   the API until that is settled.
+   navigation hit the single-active-session limit above. Delivery solved
+   it for messages only. They stay out of the API until typed actions
+   have an answer of their own.
 
 ## Design
 
@@ -160,11 +163,14 @@ A durable Hive box in the `rp_v2` namespace, one row per delegation.
 | `targetEpk`, `targetRoomId` | Resolved orchestrator. `null` only on a row the user saved for later, until a pick is made. |
 | `queuedAt` | Drives the staleness flag and tells the orchestrator how old this is |
 | `context` | Repo path and branch at enqueue time |
-| `state` | `queued`, `sent`, `delivered`, `removed` |
+| `state` | `queued`, `sent`, `delivered`, `failed`, `removed` |
+| `wireId` | The user message's id on the wire, once sent. Ties the row to the room's transcript. |
 | `confidence`, `decidedByBrain` | Which step routed it, and how surely. For tuning. |
 
-- **States move forward only.** `queued → sent → delivered`, or any state
-  to `removed`. Nothing returns to `queued` silently.
+- **States follow a fixed lifecycle.** `queued → sent → delivered`,
+  `sent → failed` when the Pi refuses, `failed → queued` only by an
+  explicit retry, and any state to `removed`. Nothing goes back from
+  `sent` to `queued`: a row is sent at most once.
 - **An ambiguous sentence is not a delegation.** When the rules cannot name
   exactly one room, the words go back un-routed to the brain or the user.
   Only a sentence with a named destination, or one the user explicitly
@@ -187,14 +193,41 @@ A durable Hive box in the `rp_v2` namespace, one row per delegation.
 list while it is busy. It stays exactly as it is. The UI labels the two
 differently ("waiting for relay" versus "queued in session").
 
+### Delivery (owner's decision, 2026-12-05: option C)
+
+A queued row is handed to its orchestrator over the app's existing socket,
+addressed to the row's room, without moving the user's active session.
+
+- **Only the connected device's rooms.** A socket is bound to one paired
+  device. A row for another device waits until that device is the
+  connected one, and the ledger says so (`waiting_for_device`).
+- **Only to a room a real agent holds.** A keeper mirror serves history;
+  nobody there would do the work.
+- **As a follow-up.** A plain message to a busy session is steered into
+  the running turn. Background work must queue behind it, never interrupt
+  it.
+- **At most once, from the phone.** The echo confirms a row. A missing
+  echo never causes a second send, because a duplicate would start the
+  work twice.
+- **The transcript is the record.** The echo can arrive long after the send
+  (a follow-up is echoed when the running turn ends) or not at all (the
+  app was closed). A row is also confirmed when its `wireId` shows up in
+  the room's own history.
+- **How the room is reached.** The transport used to drop every inbound
+  frame from a room other than the active one, before verifying it. It now
+  keeps exactly one awaited frame per such room, filtered by the message
+  id before the signature round trip, verified like any other, and handed
+  to the waiter instead of the active session.
+
 ### The task ledger
 
 - **Derived on every read, never stored.** "What is in flight" is computed
   from the queue rows and the live rooms. A stored copy would drift (the
   plan 149 lesson).
-- **Five phases, each true.** `waiting_untargeted`, `waiting_offline`,
-  `ready_to_send`, `in_flight`, `delivered`. A queued row whose target is
-  online is "ready to send", not "in flight": nothing has been delivered.
+- **Seven phases, each true.** `waiting_untargeted`, `waiting_offline`,
+  `waiting_for_device`, `ready_to_send`, `in_flight`, `failed`,
+  `delivered`. A queued row whose target is online is "ready to send",
+  not "in flight": nothing has been delivered.
 - **No prose in the data layer.** The API returns phases; the UI renders
   them with its own localized strings (2.5).
 
@@ -219,6 +252,8 @@ differently ("waiting for relay" versus "queued in session").
   `500` instead of `ok`.
 - **Built so far**: `GET /status`, `GET /ledger`, `GET /queue`,
   `POST /queue`, `DELETE /queue/{id}` (asks first), `GET /audit`.
+  `GET /status` names the connected device (`connected_peer`), so the
+  brain can tell a room waiting for another device from an offline one.
 - **Not routes yet**: session lifecycle and navigation. Every app action
   goes through the active session (see State of the code). They are added
   together with the answer to the open decision below.
@@ -248,18 +283,24 @@ differently ("waiting for relay" versus "queued in session").
 ```text
 app/
   lib/data/manager/
-    delegation_entry.dart        # one row: immutable text, forward-only state
-    delegation_queue.dart        # durable box, short ids, retarget
+    delegation_entry.dart        # one row: immutable text, fixed lifecycle, wire id
+    delegation_queue.dart        # durable box, short ids, retarget, retry
     s1_router.dart               # pure route(text, inventory); never guesses
-    task_ledger.dart             # derived, five phases, no prose
-    manager_inventory.dart       # routable rooms from ConnectionManager + PairingStorage
+    task_ledger.dart             # derived, seven phases, no prose
+    manager_inventory.dart       # routable rooms, and the connected device
     manager_service.dart         # submit / enqueue / ledger: the front desk's promises
+    delegation_delivery.dart     # option C: hands rows to their room, at most once
     local_api/api_token.dart     # bearer token: generate, compare, store, rotate
     local_api/api_audit.dart     # durable trail, one line per request
     local_api/local_api_server.dart  # loopback HttpServer, whitelist, card gate
+  lib/data/transport/channel.dart            # RoomWire, IRoomChannel capabilities
+  lib/data/transport/ws_transport.dart       # send with a room; one awaited frame per other room
+  lib/data/transport/peer_channel.dart       # forwards the capability, or says it cannot
+  lib/data/transport/connection_manager.dart # roomChannel
   lib/data/local/boxes.dart      # two durable boxes: delegation_queue, manager_audit
   lib/config/dependencies.dart   # registered, none resolved until 2.5
   test/data/manager/…            # one test file per module; the API over a real socket
+  test/transport/ws_transport_room_test.dart  # the transport against a fake relay
   lib/ui/manager/                # 2.5, not started
 pi-extension/
   src/protocol/types.ts, codec.ts  # queue dismissal message (with delivery)
@@ -310,9 +351,8 @@ Depends on nothing. Delivers: manager room, S1 rules, delegation queue,
 ledger, localhost API, audit, verbatim delegation. Useful with Termux
 uninstalled.
 
-**Progress 2026-12-04.** 2.1, 2.2 and 2.4 are built and tested. 2.3 is
-built except delivery, which waits on the open decision below. 2.5 and 2.6
-are not started.
+**Progress 2026-12-05.** 2.1 to 2.4 are built and tested, delivery
+included. 2.5 and 2.6 are not started.
 
 ### 2.1 — The queue and its box
 
@@ -340,18 +380,24 @@ belongs to 2.6.
 
 ### 2.3 — The state machine, the ledger, and delivery
 
-- `DelegationQueue`: `enqueue`, `markSent`, `markDelivered`, `remove`,
-  `retarget`, short ids that are never reused.
+- `DelegationQueue`: `enqueue`, `markSent` (keeps the wire id),
+  `markDelivered`, `markFailed`, `retry`, `remove`, `retarget`, short ids
+  that are never reused.
 - `TaskLedger`: derived view over queue rows plus live rooms, so "what is
   in flight" never needs a model.
 - `ManagerService`: `submit` stores a delegation verbatim, answers status
   and queue requests from the ledger, and returns session and navigation
   decisions to the caller.
-- **Delivery: not built.** Sending a queued row to its room goes through
-  the app's active session today. See the open decision below.
+- `DelegationDelivery`: hands waiting rows to their room over the active
+  connection (option C). The rules are under Design, "Delivery".
+- **Transport**: `RoomWire` and `IRoomChannel` (`sendToRoom`,
+  `awaitRoomFrame`, `cancelRoomFrame`), and `ConnectionManager.roomChannel`.
 
-**Acceptance**: offline enqueue and restart survival **met**; exactly-once
-in-order delivery on reconnect **pending** the decision.
+**Acceptance**: offline enqueue and restart survival **met**. In order per
+room, at most once from the phone, confirmed by the echo or by the room's
+transcript **met** (the transport exercised over a real socket against a
+fake relay). Reaching other devices, and a refusal answered by the relay,
+**open**.
 
 ### 2.4 — Localhost API
 
@@ -402,27 +448,38 @@ unchanged; a stale delegation arrives with its note and the orchestrator
 states what it dropped; a brain-issued non-whitelisted action raises the
 card and does not run on refusal.
 
-## Open decision: delivering to a session the user is not looking at
+## Decision: delivering to a session the user is not looking at
 
-The grill decided "delivery on reconnect": when the orchestrator comes
-online, the front desk sends its queued rows. The code cannot do that yet,
-and the reason is structural, not a missing function. Every send goes
-through the active session. These are the real options; **none is chosen**.
+**Owner's decision, 2026-12-05: option C**, a send-only path to the room
+itself. It is built (see "Delivery" under Design). The grill's "delivery on
+reconnect" stands: when the orchestrator's room is live on the connected
+device, the front desk sends its queued rows.
 
-| Option | How | Cost |
+The options that were on the table, and why C won:
+
+| Option | How | Why not |
 |---|---|---|
 | **A. Switch, send, switch back** | Reuse the active-session path twice, as Home already does once | The user's connection and view jump. Races with what the user is doing. Flicker on Home. |
 | **B. Deliver when the room is opened** | The dispatch card's deep link flushes that room's rows through the normal path | Not automatic. The offline story becomes "kept until you open the room", which is weaker than what was decided. |
-| **C. A send-only path to a non-active room** | The transport already multiplexes peers over one socket; add a way to send to `(peer, room)` without moving the active session | New transport and transcript work to design and test. The row must still land in that room's box. |
+| **C. A send-only path to a non-active room** | Send to `(device, room)` without moving the active session | Chosen. It is the only option that keeps the decision as made. |
 
-- **Recommendation to discuss: C.** It is the only option that keeps the
-  decision as made. B is the cheap fallback if C proves too invasive.
-- **The brain does not remove the need.** A mesh message from the brain
-  arrives as another agent's message, not as the user's turn in the room's
-  transcript.
-- The same limit is why session lifecycle and navigation are not API
-  routes yet. Whichever option wins should answer both.
+What C does not do, stated rather than hidden:
 
+- **It reaches one device.** A socket is bound to one paired device. A row
+  for another device waits until that device is the connected one. Reaching
+  every paired device from the side would need a second, short-lived
+  connection per send: handshake, battery, reconnect logic. That is a
+  follow-up, to be planned only if more than one PC is real for the owner.
+- **A send is at most once, not exactly once.** The phone never repeats a
+  row it sent. If the echo is lost and the room's history is never loaded,
+  the row stays `in_flight`. Confirming from the room's journal (plan 145)
+  without opening the room would close that gap.
+- **It carries the text and nothing else.** The wire's user message has no
+  metadata field, so the "this waited N hours" note for the orchestrator
+  needs a protocol addition on both sides (slice 3, arrival handling).
+- **It does not answer typed app actions.** Session lifecycle and
+  navigation still have no way to act on a session the user is not
+  looking at. That needs its own decision.
 ## Security notes
 
 - **Loopback only.** `InternetAddress.loopbackIPv4`. A test asserts the
@@ -436,6 +493,10 @@ through the active session. These are the real options; **none is chosen**.
 - **A refusal before the card is fine.** A handler may say no before
   asking (an unknown id never raises a card). Only a success that skipped
   the card is treated as a bug.
+- **A frame from another room is verified like any other.** The transport
+  keeps one awaited frame per room, and only after the usual signature
+  check. A forged one is dropped, and a good one ratchets exactly as
+  before (tested over a real socket).
 - **Orchestrators keep their guards.** `allow_remote_session_control` and
   the pairing model apply to manager-delegated work exactly as to any other
   request. Nothing in this plan widens them.
@@ -450,8 +511,8 @@ through the active session. These are the real options; **none is chosen**.
 
 - [ ] **Slice 1**: numbers and a verdict in `pi-extension/docs/manager-brain.md`.
 - [ ] **Slice 2**: with Termux absent, a typed request routes by rules,
-      enqueues verbatim, and delivers on reconnect. (Routing and enqueue
-      are done; app actions and delivery are not.)
+      enqueues verbatim, and delivers on reconnect. (Routing, enqueue and
+      delivery are done; running app actions from the side is not.)
 - [x] **Slice 2**: the localhost API refuses without the token, refuses
       unknown routes, cards non-whitelisted ops, and audits all four.
 - [ ] **Slice 2**: the manager room shows cards and the strip; the overlay
@@ -467,8 +528,12 @@ through the active session. These are the real options; **none is chosen**.
 
 ## Next plans
 
-- **Delivery**: choose A, B or C above. Then exactly-once in-order
-  delivery on reconnect, and the session and navigation routes.
+- **Delivery follow-ups**: reach other paired devices from the side (a
+  short-lived connection per send), confirm from the room's journal (plan
+  145) without opening the room, and act on a refusal answered by the
+  relay.
+- **Typed app actions from the side**: session lifecycle and navigation
+  still need their own answer to the single-active-session limit.
 - **Slice 2 dismissal wire shape**: a new mesh message or a manager-room
   control frame, riding the plan 145 ledger.
 - **Orchestrator-side arrival policy**: how a stale delegation's context

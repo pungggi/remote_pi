@@ -60,6 +60,7 @@ Numeração `00-` é proposital: este arquivo carrega antes dos planos numerados
 - **Conversations stay in the orchestrator's room.** The manager room shows dispatch cards with deep links; it does not mirror the delegated conversation. The overlay is an entry point to the room, not a second chat. Reason: one live source of truth per conversation (plans 11/13/140/145).
 - **Order: spike, front desk, brain.** A 1–2 day Termux benchmark on the Fold 4 comes first. Reason: on-device inference speed is the riskiest assumption and is cheap to test; the front desk ships value even if the model disappoints; the brain needs plan 173's Stages A and B on the device.
 - **Personal-first.** A guided Termux bootstrap or a dedicated inference service is deferred until the manager becomes a public feature.
+- **Delivery uses a send-only path to the room itself (option C; owner, 2026-12-05).** A queued delegation is sent to `(device, room)` on the existing socket without moving the user's active session, as a follow-up, so it queues behind a running turn instead of steering into it. Reason: it is the only option that keeps "delivery on reconnect" as decided. Switching the connection (A) moves what the user is looking at, and delivering only when the room is opened (B) weakens the offline story. Known limit, stated rather than hidden: one socket is bound to one paired device, so a row for another device waits until that device is the connected one.
 
 ## Cockpit — motor de agente (fechado 2026-08-12 — plano 58)
 

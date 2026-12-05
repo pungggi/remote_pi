@@ -7,8 +7,9 @@
 /// * [DelegationEntry.text] is set once, in the constructor. There is no
 ///   setter and no copyWith for it. Nothing on the phone may rewrite what
 ///   the user said.
-/// * [DelegationEntry.state] only moves forward
-///   (queued → sent → delivered, or removed). See [DelegationState].
+/// * [DelegationEntry.state] follows a fixed lifecycle
+///   (queued → sent → delivered, sent → failed → queued by an explicit
+///   retry, any → removed). See [DelegationState].
 ///
 /// This is NOT the Pi-side follow-up queue (QueuedMsg in SyncService),
 /// which is a live session's own list while it is busy. That queue is
@@ -16,12 +17,16 @@
 /// survives restarts and dead networks.
 library;
 
-/// Forward-only lifecycle of a DelegationEntry.
+/// Lifecycle of a DelegationEntry.
 ///
-/// removed is terminal and reachable from any other state. There is no way
-/// back to queued: a delegation that was sent is never re-queued silently,
-/// because a duplicate would start the work twice.
-enum DelegationState { queued, sent, delivered, removed }
+/// * queued → sent → delivered: the happy path.
+/// * sent → failed: the Pi said no. Nothing ran.
+/// * failed → queued: an explicit retry, never an automatic one.
+/// * any → removed: terminal.
+///
+/// There is no way back from sent to queued: a delegation that was sent is
+/// never re-queued silently, because a duplicate would start the work twice.
+enum DelegationState { queued, sent, delivered, removed, failed }
 
 /// Snapshot of what the front desk knew when the user spoke. Sent with the
 /// verbatim text so the orchestrator can judge what still applies after a
@@ -82,6 +87,11 @@ class DelegationEntry {
   final DelegationContext context;
   final DelegationState state;
 
+  /// Id of the user message on the wire, once sent. It ties the queue row
+  /// to the room's transcript: the echo and the stored history carry the
+  /// same id, so delivery can be confirmed long after the fact.
+  final String? wireId;
+
   /// Confidence at enqueue, kept for the card and for tuning.
   final double confidence;
 
@@ -97,16 +107,17 @@ class DelegationEntry {
     this.targetRoomId,
     this.context = const DelegationContext(),
     this.state = DelegationState.queued,
+    this.wireId,
     this.confidence = 0,
     this.decidedByBrain = false,
   });
 
   bool get hasTarget => targetEpk != null && targetRoomId != null;
 
-  /// Forward-only transition. Returns the same instance for a transition
-  /// the state machine does not allow (including any move out of
-  /// removed), so a late or duplicated event can never regress a row.
-  DelegationEntry transition(DelegationState next) {
+  /// A transition the state machine does not allow (including any move
+  /// out of removed) returns the same instance, so a late or duplicated
+  /// event can never regress a row.
+  DelegationEntry transition(DelegationState next, {String? wireId}) {
     if (!_canTransition(state, next)) return this;
     return DelegationEntry(
       id: id,
@@ -116,6 +127,7 @@ class DelegationEntry {
       queuedAt: queuedAt,
       context: context,
       state: next,
+      wireId: wireId ?? this.wireId,
       confidence: confidence,
       decidedByBrain: decidedByBrain,
     );
@@ -128,7 +140,10 @@ class DelegationEntry {
       case DelegationState.queued:
         return to == DelegationState.sent;
       case DelegationState.sent:
-        return to == DelegationState.delivered;
+        return to == DelegationState.delivered || to == DelegationState.failed;
+      case DelegationState.failed:
+        // Only by an explicit retry: a refusal is never retried on its own.
+        return to == DelegationState.queued;
       case DelegationState.delivered:
       case DelegationState.removed:
         return false;
@@ -162,6 +177,7 @@ class DelegationEntry {
       queuedAt: queuedAt,
       context: context ?? this.context,
       state: state,
+      wireId: wireId,
       confidence: confidence,
       decidedByBrain: decidedByBrain,
     );
@@ -175,6 +191,7 @@ class DelegationEntry {
     'queued_at': queuedAt.millisecondsSinceEpoch,
     'context': context.toJson(),
     'state': state.name,
+    if (wireId != null) 'wire_id': wireId,
     'confidence': confidence,
     'decided_by_brain': decidedByBrain,
   };
@@ -198,6 +215,7 @@ class DelegationEntry {
       ),
       confidence: (j['confidence'] as num?)?.toDouble() ?? 0,
       decidedByBrain: j['decided_by_brain'] == true,
+      wireId: j['wire_id'] as String?,
     );
   }
 
@@ -211,6 +229,7 @@ class DelegationEntry {
       other.queuedAt == queuedAt &&
       other.context == context &&
       other.state == state &&
+      other.wireId == wireId &&
       other.confidence == confidence &&
       other.decidedByBrain == decidedByBrain;
 
@@ -223,6 +242,7 @@ class DelegationEntry {
     queuedAt,
     context,
     state,
+    wireId,
     confidence,
     decidedByBrain,
   );

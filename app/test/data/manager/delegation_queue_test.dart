@@ -114,6 +114,67 @@ void main() {
     expect(identical(sent.withTarget(epk: 'pc', roomId: 'relay'), sent), isTrue);
   });
 
+  test('a refusal is a dead end until somebody retries it', () {
+    final q = DelegationEntry(id: 'q1', text: 'x', queuedAt: _t0);
+    final sent = q.transition(DelegationState.sent, wireId: 'dlv_1');
+    final failed = sent.transition(DelegationState.failed);
+
+    expect(failed.state, DelegationState.failed);
+    expect(failed.wireId, 'dlv_1', reason: 'the refused wire id is history');
+    expect(
+      identical(failed.transition(DelegationState.sent), failed),
+      isTrue,
+      reason: 'not straight back out',
+    );
+    expect(failed.transition(DelegationState.queued).state, DelegationState.queued);
+    expect(failed.transition(DelegationState.removed).state, DelegationState.removed);
+    // A wire id is attached by the send and by nothing else.
+    expect(q.transition(DelegationState.sent).wireId, isNull);
+    // It survives the box round trip.
+    expect(DelegationEntry.fromJson(sent.toJson()), sent);
+  });
+
+  test('markSent keeps the wire id; a refusal keeps it too', () async {
+    final q = newQueue();
+    final e = await q.enqueue(text: 'x', queuedAt: _t0);
+    await q.markSent(e.id, wireId: 'dlv_1');
+    expect(q.byId(e.id)?.wireId, 'dlv_1');
+    expect(q.inFlight.map((x) => x.id), ['q1']);
+
+    await q.markFailed(e.id);
+    expect(q.byId(e.id)?.state, DelegationState.failed);
+    expect(q.byId(e.id)?.wireId, 'dlv_1');
+    expect(q.failed.map((x) => x.id), ['q1']);
+    expect(q.inFlight, isEmpty);
+    q.dispose();
+  });
+
+  test('retry only moves a failed row back to queued', () async {
+    final q = newQueue();
+    final e = await q.enqueue(text: 'x', queuedAt: _t0);
+    expect(await q.retry(e.id), isFalse, reason: 'queued is not failed');
+
+    await q.markSent(e.id, wireId: 'dlv_1');
+    expect(await q.retry(e.id), isFalse, reason: 'sent is not failed');
+
+    await q.markFailed(e.id);
+    expect(await q.retry(e.id), isTrue);
+    expect(q.byId(e.id)?.state, DelegationState.queued);
+    expect(
+      q.byId(e.id)?.wireId,
+      'dlv_1',
+      reason: 'kept as history; the next send writes a new one',
+    );
+
+    // …and the row can go all the way again.
+    await q.markSent(e.id, wireId: 'dlv_2');
+    expect(q.byId(e.id)?.wireId, 'dlv_2');
+    await q.markDelivered(e.id);
+    expect(q.byId(e.id)?.state, DelegationState.delivered);
+    expect(await q.retry(e.id), isFalse);
+    q.dispose();
+  });
+
   test('an entry survives a simulated restart', () async {
     final q1 = newQueue();
     await q1.enqueue(

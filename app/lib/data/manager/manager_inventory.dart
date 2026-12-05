@@ -20,6 +20,11 @@ abstract class InventorySource {
 
   /// Fires when a room may have appeared, gone dark or come back.
   Stream<void> get changes;
+
+  /// The device the app's one live connection is bound to, or null when
+  /// offline. One socket reaches only that device's rooms, so the ledger
+  /// and delivery both need to know it (plan 177).
+  String? get connectedPeerEpk => null;
 }
 
 /// Pure core of the inventory, so the rules below are testable without a
@@ -111,6 +116,12 @@ class PeerInventorySource extends Service implements InventorySource {
 
   @override
   Stream<void> get changes => _changes.stream;
+
+  @override
+  String? get connectedPeerEpk {
+    if (_conn.status is! StatusOnline) return null;
+    return _conn.activePeer?.remoteEpk;
+  }
 
   void _notify() {
     if (_changes.hasListener) _changes.add(null);

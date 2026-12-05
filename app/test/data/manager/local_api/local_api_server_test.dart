@@ -33,6 +33,9 @@ class _Inventory implements InventorySource {
   final _changes = StreamController<void>.broadcast();
 
   @override
+  String? get connectedPeerEpk => null;
+
+  @override
   Future<List<RouteTarget>> current() async => targets;
 
   @override
@@ -212,6 +215,8 @@ void main() {
       expect(reply.status, 200);
       final body = _body(reply);
       expect(body['ok'], isTrue);
+      // The one device the socket can send to; null when offline.
+      expect(body['connected_peer'], isNull);
       final counts = Map<String, dynamic>.from(body['counts'] as Map);
       expect(counts['ready_to_send'], 1);
       expect(counts['waiting_offline'], 1);

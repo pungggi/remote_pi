@@ -12,27 +12,38 @@ import 'package:app/data/manager/s1_router.dart';
 
 /// Where a delegation stands, from "nothing happening" to "done".
 enum LedgerPhase {
-  /// Has a target, and no real agent is holding that room.
-  waitingOffline,
-
   /// No step has picked an orchestrator yet.
   waitingUntargeted,
 
-  /// Queued, and a real agent holds the target room. Nothing sent yet.
+  /// Has a target, and no real agent is holding that room.
+  waitingOffline,
+
+  /// The room is live, but on another device than the one the app's single
+  /// connection is bound to. It is sent as soon as that device is the
+  /// connected one.
+  waitingForDevice,
+
+  /// Queued, and a real agent holds the target room on the connected
+  /// device. Delivery sends it next.
   readyToSend,
 
-  /// Sent, not yet confirmed by the delivery ledger.
+  /// Sent, not yet confirmed by the Pi.
   inFlight,
 
-  /// Confirmed delivered.
+  /// The Pi refused the message. Nothing ran. Waits for a retry or removal.
+  failed,
+
+  /// Confirmed: the Pi accepted it.
   delivered;
 
   /// Name on the wire and in the API.
   String get wireName => switch (this) {
-    LedgerPhase.waitingOffline => 'waiting_offline',
     LedgerPhase.waitingUntargeted => 'waiting_untargeted',
+    LedgerPhase.waitingOffline => 'waiting_offline',
+    LedgerPhase.waitingForDevice => 'waiting_for_device',
     LedgerPhase.readyToSend => 'ready_to_send',
     LedgerPhase.inFlight => 'in_flight',
+    LedgerPhase.failed => 'failed',
     LedgerPhase.delivered => 'delivered',
   };
 }
@@ -46,7 +57,7 @@ class LedgerRow {
   final LedgerPhase phase;
 
   /// True once the row is older than the staleness threshold and still
-  /// not delivered. A flag, never a reason to drop it.
+  /// not sent. A flag, never a reason to drop it.
   final bool stale;
 
   const LedgerRow({
@@ -76,13 +87,18 @@ class LedgerRow {
 /// Build the ledger for the current instant.
 ///
 /// [inventory] is the same live list the router used, so "is the target
-/// online" and "where would this route" can never disagree. Removed rows
-/// are not in the ledger: the queue keeps them on disk for history only.
+/// online" and "where would this route" can never disagree.
+/// [connectedPeerEpk] is the device the app's one live connection is bound
+/// to, or null when offline or unknown. One socket reaches only that
+/// device's rooms (plan 177), so a live room elsewhere is not "ready".
+/// Removed rows are not in the ledger: the queue keeps them on disk for
+/// history only.
 List<LedgerRow> buildLedger(
   Iterable<DelegationEntry> entries,
   List<RouteTarget> inventory, {
   required DateTime now,
   Duration? staleAfter,
+  String? connectedPeerEpk,
 }) {
   final live = <String>{
     for (final t in inventory)
@@ -97,10 +113,14 @@ List<LedgerRow> buildLedger(
       phase = LedgerPhase.delivered;
     } else if (e.state == DelegationState.sent) {
       phase = LedgerPhase.inFlight;
+    } else if (e.state == DelegationState.failed) {
+      phase = LedgerPhase.failed;
     } else if (key == null) {
       phase = LedgerPhase.waitingUntargeted;
     } else if (!live.contains(key)) {
       phase = LedgerPhase.waitingOffline;
+    } else if (connectedPeerEpk != null && e.targetEpk != connectedPeerEpk) {
+      phase = LedgerPhase.waitingForDevice;
     } else {
       phase = LedgerPhase.readyToSend;
     }

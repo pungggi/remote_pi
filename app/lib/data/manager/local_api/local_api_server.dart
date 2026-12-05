@@ -660,6 +660,8 @@ Future<Map<String, Object?>> _status(ManagerService manager) async {
     if (row.stale) stale++;
   }
   return {
+    // The one device the app's socket can send to; null when offline.
+    'connected_peer': manager.connectedPeerEpk,
     'targets': [for (final t in targets) t.toJson()],
     'counts': {...counts, 'stale': stale},
   };

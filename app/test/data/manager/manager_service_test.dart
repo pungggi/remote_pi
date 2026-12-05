@@ -37,6 +37,11 @@ const _cockpit = RouteTarget(epk: 'pc', roomId: 'cockpit', label: 'cockpit');
 
 class _Inventory implements InventorySource {
   List<RouteTarget> targets = const [_relayDark, _app, _cockpit];
+
+  /// The device the connection is bound to. Null by default, so "live"
+  /// is taken at face value as before delivery existed.
+  @override
+  String? connectedPeerEpk;
   final _changes = StreamController<void>.broadcast();
 
   @override
@@ -142,6 +147,22 @@ void main() {
     final b = await manager.saveForLater('later');
     final c = await manager.enqueue(text: 'c', targetEpk: 'pc', targetRoomId: 'app');
     expect([a.delegation?.id, b.id, c.id], ['q1', 'q2', 'q3']);
+  });
+
+  test('the ledger names the one device the socket can send to', () async {
+    inventory.targets = const [_relayLive, _app, _cockpit];
+    inventory.connectedPeerEpk = 'laptop';
+    await manager.submit('tell relay to ship it');
+
+    // relay is live, but on pc: not ready, and not offline either.
+    expect(
+      (await manager.ledger()).single.phase,
+      LedgerPhase.waitingForDevice,
+    );
+    expect(manager.connectedPeerEpk, 'laptop');
+
+    inventory.connectedPeerEpk = 'pc';
+    expect((await manager.ledger()).single.phase, LedgerPhase.readyToSend);
   });
 
   test('status is answered from the ledger and adds no row', () async {

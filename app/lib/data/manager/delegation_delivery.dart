@@ -1,0 +1,387 @@
+/// Plan 177 — delivers queued delegations to rooms the user is not looking
+/// at (owner's decision, 2026-12-05: option C).
+///
+/// DelegationDelivery hands each waiting row to its orchestrator over the
+/// app's existing socket, addressed to the row's room, without moving the
+/// user's active session. Five rules, each with a reason:
+///
+/// * **Only the connected device's rooms.** A socket is bound to one paired
+///   device. A row for another device waits until that device is the
+///   connected one; the ledger says so (`waiting_for_device`).
+/// * **Only to a room a real agent holds.** A keeper mirror serves history;
+///   nobody there would do the work.
+/// * **As a follow-up.** A plain message to a busy session is steered into
+///   the running turn. Background work must queue behind it, never
+///   interrupt it.
+/// * **At most once, from the phone.** A row is sent exactly one time. The
+///   echo confirms it. A missing echo never causes a second send, because a
+///   duplicate would start the work twice.
+/// * **The transcript is the record.** The echo can arrive long after the
+///   send (a follow-up is echoed when the running turn ends) or not at all
+///   (the app was closed). The row is also confirmed when its wire id shows
+///   up in the room's own history.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:app/data/local/boxes.dart';
+import 'package:app/data/manager/delegation_entry.dart';
+import 'package:app/data/manager/delegation_queue.dart';
+import 'package:app/data/transport/channel.dart';
+import 'package:app/data/transport/connection_manager.dart';
+import 'package:app/domain/contracts/service.dart';
+import 'package:app/protocol/codec.dart';
+import 'package:app/protocol/protocol.dart';
+import 'package:app/protocol/uuid7.dart';
+import 'package:flutter/foundation.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+
+/// What delivery needs from the app's connection.
+abstract class DeliveryLink {
+  /// The device the live connection is bound to; null when offline.
+  String? get connectedPeerEpk;
+
+  /// Fires when that may have changed, or when a room went live or dark.
+  Stream<void> get changes;
+
+  /// Whether a real agent holds (epk, roomId) right now.
+  bool isRealLive(String epk, String roomId);
+
+  /// The way into another room on the connected device; null when offline.
+  IRoomChannel? get roomChannel;
+}
+
+/// Reads the link off ConnectionManager: its device, its live rooms and
+/// the active channel's room capability.
+class ConnectionDeliveryLink extends Service implements DeliveryLink {
+  ConnectionDeliveryLink(this._conn) {
+    _changes = StreamController<void>.broadcast();
+    _subs.add(_conn.statusStream.listen((_) => _notify()));
+    _subs.add(_conn.roomsStream.listen((_) => _notify()));
+    _subs.add(_conn.presenceStream.listen((_) => _notify()));
+  }
+
+  final ConnectionManager _conn;
+  late final StreamController<void> _changes;
+  final List<StreamSubscription<void>> _subs = [];
+
+  @override
+  String? get connectedPeerEpk {
+    if (_conn.status is! StatusOnline) return null;
+    return _conn.activePeer?.remoteEpk;
+  }
+
+  @override
+  Stream<void> get changes => _changes.stream;
+
+  @override
+  bool isRealLive(String epk, String roomId) => _conn.isRoomRealLive(epk, roomId);
+
+  @override
+  IRoomChannel? get roomChannel => _conn.roomChannel;
+
+  void _notify() {
+    if (_changes.hasListener) _changes.add(null);
+  }
+
+  @override
+  void dispose() {
+    for (final sub in _subs) {
+      sub.cancel();
+    }
+    _changes.close();
+    super.dispose();
+  }
+}
+
+class DelegationDelivery extends Service {
+  DelegationDelivery({
+    required DelegationQueue queue,
+    required DeliveryLink link,
+    required LocalBoxes boxes,
+    this.echoTimeout = const Duration(minutes: 30),
+  })  : _queue = queue,
+        _link = link,
+        _boxes = boxes {
+    // Reads do not load the queue on their own, and a row may be waiting
+    // already, so the first pass starts here.
+    _queueSub = queue.changes.listen((_) => _kick());
+    _linkSub = link.changes.listen((_) => _kick());
+    _kick();
+  }
+
+  final DelegationQueue _queue;
+  final DeliveryLink _link;
+  final LocalBoxes _boxes;
+
+  /// How long one wait for an echo lasts. Long on purpose: a follow-up to
+  /// a busy session is echoed only when the running turn ends.
+  final Duration echoTimeout;
+
+  late final StreamSubscription<List<DelegationEntry>> _queueSub;
+  late final StreamSubscription<void> _linkSub;
+
+  bool _again = false;
+  bool _disposed = false;
+
+  /// The pass in flight, if any. One at a time: two passes could hand the
+  /// same row to the socket twice.
+  Future<void>? _pass;
+
+  /// Echo waits in flight, by entry id, with the channel each one waits
+  /// on. One per row AND connection: a wait bound to a closed socket is
+  /// left to end on its own, and must not block the wait that replaces it.
+  final Map<String, ({Future<void> task, IRoomChannel channel})>
+      _confirming = {};
+
+  /// Transcript watchers for sent rows, by entry id.
+  final Map<String, ({ValueListenable<dynamic> listenable, VoidCallback listener})>
+      _watching = {};
+
+  /// Runs delivery passes until there is nothing left to do, and waits
+  /// for them. In the app the queue and the connection start passes on
+  /// their own; tests want them on demand.
+  @visibleForTesting
+  Future<void> runNow() async {
+    _kick();
+    while (_pass != null) {
+      await _pass;
+    }
+  }
+
+  void _kick() {
+    if (_pass != null) {
+      _again = true;
+      return;
+    }
+    _pass = _run().whenComplete(() {
+      _pass = null;
+      if (_again && !_disposed) {
+        _again = false;
+        _kick();
+      }
+    });
+  }
+
+  Future<void> _run() async {
+    try {
+      await _rearmSentRows();
+      var guard = 0;
+      while (!_disposed && guard++ < 500) {
+        final entry = _nextDeliverable();
+        if (entry == null) break;
+        // Order per room matters, so the loop stops at the first row that
+        // has to stay queued rather than skipping ahead through its room.
+        if (!await _handOver(entry)) break;
+      }
+    } catch (e) {
+      debugPrint('[delivery] pass stopped: $e');
+    }
+  }
+
+  /// The first waiting row that can leave right now.
+  DelegationEntry? _nextDeliverable() {
+    final peer = _link.connectedPeerEpk;
+    if (peer == null || _link.roomChannel == null) return null;
+    for (final entry in _queue.entries) {
+      if (entry.state != DelegationState.queued || !entry.hasTarget) continue;
+      final room = entry.targetRoomId;
+      if (entry.targetEpk != peer || room == null) continue;
+      if (!_link.isRealLive(peer, room)) continue;
+      return entry;
+    }
+    return null;
+  }
+
+  /// Sends one row. True once it has left the phone (the next row may
+  /// follow); false when it has to stay queued.
+  Future<bool> _handOver(DelegationEntry entry) async {
+    final channel = _link.roomChannel;
+    final peer = _link.connectedPeerEpk;
+    final room = entry.targetRoomId;
+    if (channel == null || peer == null || room == null) return false;
+    if (entry.targetEpk != peer || !_link.isRealLive(peer, room)) return false;
+    // The row may have been dropped while it waited its turn.
+    if (_queue.byId(entry.id)?.state != DelegationState.queued) return false;
+
+    final wireId = 'dlv_${uuid7()}';
+    // Wait first, send second: whatever happens in between, the echo has
+    // a place to go.
+    final echo = channel.awaitRoomFrame(room, wireId, echoTimeout);
+    try {
+      await channel.sendToRoom(
+        room,
+        UserMessage(
+          id: wireId,
+          text: entry.text,
+          streamingBehavior: UserMessageStreamingBehavior.followUp,
+        ),
+      );
+    } catch (e) {
+      // Still queued. The next change (the room back, a reconnect) tries
+      // again; a send that did not leave the phone is safe to repeat.
+      channel.cancelRoomFrame(wireId);
+      debugPrint('[delivery] ${entry.id} not sent: $e');
+      return false;
+    }
+    await _queue.markSent(entry.id, wireId: wireId);
+    if (!_disposed) {
+      _track(entry.id, channel, _settle(entry.id, peer, room, wireId, echo));
+    }
+    return true;
+  }
+
+  /// Waits for the echo of a sent row on the current connection. Used after
+  /// a reconnect, with the wire id the row remembers. No-op while a wait
+  /// for that row is already open on this same connection.
+  void _confirm(String id, String peer, String room, String wireId) {
+    final channel = _link.roomChannel;
+    if (channel == null || _link.connectedPeerEpk != peer) return;
+    if (_confirming[id]?.channel == channel) return;
+    _track(
+      id,
+      channel,
+      _settle(
+        id,
+        peer,
+        room,
+        wireId,
+        channel.awaitRoomFrame(room, wireId, echoTimeout),
+      ),
+    );
+  }
+
+  /// Keeps one wait per row and connection, and forgets it when it ends.
+  void _track(String id, IRoomChannel channel, Future<void> task) {
+    _confirming[id] = (task: task, channel: channel);
+    unawaited(
+      task.whenComplete(() {
+        // A newer wait for the same row is not this one's to remove.
+        if (identical(_confirming[id]?.task, task)) _confirming.remove(id);
+      }),
+    );
+  }
+
+  Future<void> _settle(
+    String id,
+    String peer,
+    String room,
+    String wireId,
+    Future<Uint8List?> echo,
+  ) async {
+    try {
+      await _watchTranscript(id, peer, room, wireId);
+      var waits = 0;
+      while (!_disposed && waits++ < 3) {
+        final frame = await echo;
+        // Timed out, the connection closed under the wait, or delivery was
+        // disposed. The row stays "sent, not yet confirmed"; the transcript
+        // decides later.
+        if (frame == null || _disposed) return;
+        final message = _decode(frame);
+        if (message is UserInput && message.id == wireId) {
+          await _queue.markDelivered(id);
+          return;
+        }
+        if (message is ErrorMessage && message.inReplyTo == wireId) {
+          await _queue.markFailed(id);
+          return;
+        }
+        // Another frame that happens to mention the id: keep waiting.
+        final channel = _link.roomChannel;
+        if (channel == null || _link.connectedPeerEpk != peer) return;
+        echo = channel.awaitRoomFrame(room, wireId, echoTimeout);
+      }
+    } catch (e) {
+      debugPrint('[delivery] $id: confirmation stopped: $e');
+    }
+  }
+
+  /// Rows that were already sent when this pass starts: after a restart or
+  /// a reconnect nothing is waiting for their echo any more. Watch each
+  /// one's transcript, and wait for its echo again on the current
+  /// connection.
+  Future<void> _rearmSentRows() async {
+    for (final entry in _queue.entries) {
+      if (entry.state != DelegationState.sent) continue;
+      final wireId = entry.wireId;
+      final peer = entry.targetEpk;
+      final room = entry.targetRoomId;
+      if (wireId == null || peer == null || room == null) continue;
+      await _watchTranscript(entry.id, peer, room, wireId);
+      _confirm(entry.id, peer, room, wireId);
+    }
+    _pruneWatchers();
+  }
+
+  /// Watches the room's own transcript for the sent message. Once its wire
+  /// id is in that history, the row is delivered, whatever became of the
+  /// echo.
+  Future<void> _watchTranscript(
+    String id,
+    String epk,
+    String roomId,
+    String wireId,
+  ) async {
+    if (_disposed || _watching.containsKey(id)) return;
+    Box<dynamic> box;
+    try {
+      box = await _boxes.msgsBox(epk, roomId);
+    } catch (e) {
+      debugPrint('[delivery] $id: cannot read the transcript of $roomId: $e');
+      return;
+    }
+    if (_disposed || _watching.containsKey(id)) return;
+
+    void check() {
+      for (final value in box.values) {
+        if (value is! Map || value['id'] != wireId) continue;
+        if (value['role'] == 'user') unawaited(_queue.markDelivered(id));
+        return;
+      }
+    }
+
+    final listenable = box.listenable();
+    listenable.addListener(check);
+    _watching[id] = (listenable: listenable, listener: check);
+    // The history may hold the message already.
+    check();
+  }
+
+  /// Stops watching rows that are no longer sent.
+  void _pruneWatchers() {
+    final stillSent = <String>{
+      for (final e in _queue.entries)
+        if (e.state == DelegationState.sent) e.id,
+    };
+    for (final id in _watching.keys.toList()) {
+      if (stillSent.contains(id)) continue;
+      final watcher = _watching.remove(id);
+      if (watcher == null) continue;
+      watcher.listenable.removeListener(watcher.listener);
+    }
+  }
+
+  ServerMessage? _decode(Uint8List frame) {
+    try {
+      return decodeServer(utf8.decode(frame));
+    } catch (e) {
+      debugPrint('[delivery] undecodable frame: $e');
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _queueSub.cancel();
+    _linkSub.cancel();
+    for (final id in _watching.keys.toList()) {
+      final watcher = _watching.remove(id);
+      if (watcher == null) continue;
+      watcher.listenable.removeListener(watcher.listener);
+    }
+    super.dispose();
+  }
+}

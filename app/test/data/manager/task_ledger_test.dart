@@ -78,6 +78,42 @@ void main() {
         LedgerPhase.delivered,
       );
     });
+
+    test('a live room on ANOTHER device than the connected one waits for it',
+        () {
+      // One socket reaches one device. Calling the row "ready" would promise
+      // a send that cannot happen yet.
+      expect(
+        buildLedger([_entry(DelegationState.queued)], _relayLive,
+                now: _t0, connectedPeerEpk: 'laptop')
+            .single
+            .phase,
+        LedgerPhase.waitingForDevice,
+      );
+      expect(
+        buildLedger([_entry(DelegationState.queued)], _relayLive,
+                now: _t0, connectedPeerEpk: 'pc')
+            .single
+            .phase,
+        LedgerPhase.readyToSend,
+      );
+      // Connection unknown: "live" is taken at face value.
+      expect(
+        _phase(DelegationState.queued, inventory: _relayLive),
+        LedgerPhase.readyToSend,
+      );
+    });
+
+    test('a refused row is failed, and never stale', () {
+      final row = buildLedger(
+        [_entry(DelegationState.failed)],
+        _relayLive,
+        now: _t0.add(const Duration(days: 3)),
+      ).single;
+      expect(row.phase, LedgerPhase.failed);
+      expect(row.stale, isFalse);
+      expect(row.toJson()['phase'], 'failed');
+    });
   });
 
   test('a removed row is history, not a ledger row', () {

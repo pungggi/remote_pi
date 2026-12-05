@@ -26,7 +26,8 @@ class PeerChannelError implements Exception {
   String toString() => 'PeerChannelError: $message';
 }
 
-class PlainPeerChannel implements IChannel, IControlLink, ITransportSecurityInfo {
+class PlainPeerChannel
+    implements IChannel, IControlLink, ITransportSecurityInfo, IRoomChannel {
   final PeerTransport _transport;
 
   final _controller = StreamController<ServerMessage>.broadcast();
@@ -87,8 +88,37 @@ class PlainPeerChannel implements IChannel, IControlLink, ITransportSecurityInfo
 
   @override
   Future<void> send(ClientMessage msg) async {
-    final bytes = Uint8List.fromList(utf8.encode(encodeClient(msg).trimRight()));
-    await _transport.send(bytes);
+    await _transport.send(_encode(msg));
+  }
+
+  /// One JSON line per frame, without the trailing newline.
+  static Uint8List _encode(ClientMessage msg) =>
+      Uint8List.fromList(utf8.encode(encodeClient(msg).trimRight()));
+
+  // ---- IRoomChannel (plan 177) — forwarded to the transport when it is a
+  //      RoomWire (production: WsTransport). In-memory test transports are
+  //      not: reaching another room is then impossible, and that is said
+  //      instead of silently sending to the active room.
+  @override
+  Future<void> sendToRoom(String roomId, ClientMessage msg) =>
+      _roomWire().sendToRoom(roomId, _encode(msg));
+
+  @override
+  Future<Uint8List?> awaitRoomFrame(
+    String roomId,
+    String marker,
+    Duration timeout,
+  ) => _roomWire().awaitRoomFrame(roomId, marker, timeout);
+
+  @override
+  void cancelRoomFrame(String marker) => _roomWire().cancelRoomFrame(marker);
+
+  RoomWire _roomWire() {
+    final t = _transport;
+    if (t is RoomWire) return t as RoomWire;
+    throw UnsupportedError(
+      'this transport cannot reach a room other than the active one',
+    );
   }
 
   @override

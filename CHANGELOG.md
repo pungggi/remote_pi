@@ -395,10 +395,15 @@ entries that mix app, relay or extension work stay under [Unreleased].
     delegation, and drops one only after an in-app confirmation. Every
     request is audited before it is answered. It is registered but not
     started: nothing can call it before the brain exists.
-  - Not in this change: delivering a queued row to a session the user is
-    not looking at (the app sends through its one active session; the
-    options are listed in plan 177), the manager room, embeddings, and the
-    brain itself.
+  - Delivery to a room the user is not looking at (option C). A queued
+    row is sent to its room over the existing connection, without moving
+    the active session, as a follow-up so it queues behind a running turn
+    instead of steering into it. It reaches the connected device's rooms
+    only, and each row at most once. The Pi's echo, or the room's own
+    history, confirms it.
+  - Not in this change: reaching a device other than the connected one,
+    running app actions from the side, the manager room, embeddings, and
+    the brain itself.
 - **Android (Termux) as a session host, stage A3 (plan/173)**: a phone can
   now be set up as an always-on host with one command. Before, the Termux
   setup was nine manual steps and nothing restarted the supervisor when it

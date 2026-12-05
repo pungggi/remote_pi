@@ -35,10 +35,15 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     started: nothing can call it before the brain exists.
   - Two new durable boxes, `delegation_queue` and `manager_audit`. Both are
     additive: nothing existing changes shape, and opening creates them.
-  - Not in this change: delivering a queued row to a session the user is
-    not looking at (the app sends through its one active session; the
-    options are listed in plan 177), the manager room, embeddings, and the
-    brain itself.
+  - Delivery to a room the user is not looking at (option C). A queued
+    row is sent to its room over the existing connection, without moving
+    the active session, as a follow-up so it queues behind a running turn
+    instead of steering into it. It reaches the connected device's rooms
+    only, and each row at most once. The Pi's echo, or the room's own
+    history, confirms it.
+  - Not in this change: reaching a device other than the connected one,
+    running app actions from the side, the manager room, embeddings, and
+    the brain itself.
 
 ## [1.6.6] - 2026-11-26
 

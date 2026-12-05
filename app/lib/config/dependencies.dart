@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:app/config/utils/injector.dart';
 import 'package:app/data/actions/actions_repository.dart';
+import 'package:app/data/manager/delegation_delivery.dart';
 import 'package:app/data/manager/delegation_queue.dart';
 import 'package:app/data/manager/local_api/api_audit.dart';
 import 'package:app/data/manager/local_api/api_token.dart';
@@ -273,6 +274,21 @@ Future<void> setupDependencies() async {
       manager: _injector.get<ManagerService>(),
       audit: ApiAuditLog(_injector.get<LocalBoxes>()),
       tokens: ApiTokenStore.secure(),
+    ),
+  );
+  // Plan/177 — delivery (owner's option C). Hands queued rows to their
+  // room over the active connection, without moving the active session.
+  // The link reads the connected device, its live rooms and the room
+  // capability off ConnectionManager. Like the rest, nothing resolves it
+  // until the manager room ships (slice 2.5).
+  _injector.addService<ConnectionDeliveryLink>(
+    () => ConnectionDeliveryLink(_injector.get<ConnectionManager>()),
+  );
+  _injector.addService<DelegationDelivery>(
+    () => DelegationDelivery(
+      queue: _injector.get<DelegationQueue>(),
+      link: _injector.get<ConnectionDeliveryLink>(),
+      boxes: _injector.get<LocalBoxes>(),
     ),
   );
 

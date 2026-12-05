@@ -98,13 +98,21 @@ class ManagerService extends Service {
 
   DateTime get now => _now();
 
+  /// The device the app's live connection is bound to; null when offline.
+  String? get connectedPeerEpk => _inventory.connectedPeerEpk;
+
   /// Every orchestrator the front desk can route to right now.
   Future<List<RouteTarget>> inventory() => _inventory.current();
 
   /// The ledger for this instant: recomputed, never cached here.
   Future<List<LedgerRow>> ledger() async {
     final targets = await _inventory.current();
-    return buildLedger(_queue.entries, targets, now: _now());
+    return buildLedger(
+      _queue.entries,
+      targets,
+      now: _now(),
+      connectedPeerEpk: _inventory.connectedPeerEpk,
+    );
   }
 
   /// Take the user's words, exactly as typed, and do what the rules say.
