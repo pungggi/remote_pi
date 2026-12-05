@@ -1424,9 +1424,14 @@ eco, outra sob `sync_<ts>`.
 - **Sobrevive a restart.** O histórico é reconstruído do arquivo de sessão
   depois de um restart, então a ligação vive em um arquivo próprio da
   extensão: `~/.pi/piper/message-origins.jsonl`, uma linha por mensagem, só
-  ids e tempos, sem texto. A chave é o **arquivo da sessão**, que é o que
-  permanece igual quando um transcript é retomado. O `session_started_at`
-  não serve de chave: um restart o re-carimba no mesmo transcript.
+  id da sessão, tempo e id do app, sem texto. A chave é o **id da sessão**,
+  conhecido desde o `session_start`. Não o arquivo da sessão: o SDK avisa
+  as extensões sobre a linha ANTES de gravar o arquivo, então, para a
+  primeira linha de uma sessão nova, ainda não há arquivo (0.10.8 perdia
+  esse link). O nome do arquivo carrega esse id (`<ts>_<id>.jsonl`), por
+  isso as linhas que a 0.10.8 gravou com o caminho do arquivo continuam
+  valendo. O `session_started_at` não serve de chave: um restart o
+  re-carimba no mesmo transcript.
 - O arquivo de sessão do SDK é apenas lido. A extensão nunca o escreve.
 
 ### Compatibilidade
