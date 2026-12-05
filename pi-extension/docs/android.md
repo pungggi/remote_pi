@@ -284,7 +284,10 @@ detached tmux session named after the relay room
 `RUN_COMMAND` intent failed in the spike, and tmux gives a terminal that no
 window has to be attached to. Attach on the phone with `tmux attach -t
 <room>`. The session ends when `pi` exits, like a terminal tab whose program
-returns. A folder outside `projects.roots` is refused exactly as on a PC.
+returns, with one exception: a program that exits with an error prints its
+exit code and keeps its pane open for ten minutes, so the reason can still be
+read after attaching. A quit exits with 0 and closes the session at once. A
+folder outside `projects.roots` is refused exactly as on a PC.
 
 The device daemon that launches tmux carries its own identity
 (`REMOTE_PI_DIRECT_CONFIG`, room `device`). The launcher removes both from the
@@ -311,6 +314,20 @@ via=tmux ok`. A failed start logs the launcher's message. The line is in the
 log of the session that handled the request, which is not always the room it
 is about. `tile_room=` names the room the request's name stood for, when that
 is not the folder's room.
+
+**When a start is refused.** Before it opens a terminal, the daemon asks the
+local broker which Pi is live in that folder. It refuses the start when that
+Pi's room carries the same stored session id as the tile: the conversation is
+already open, and a second Pi on one conversation file would corrupt it. It
+refuses as well when either id is unknown, because a `pi --continue` could
+reopen the conversation that is running. The app then shows "This
+conversation is already open on the device (name). Open that session
+instead." Switch to that session's tile, or attach to its terminal.
+
+A stored id whose transcript is gone is pruned from `rooms.json` at that
+moment. So is a second room that was written over a live session's id. The
+next start then continues the folder's latest conversation. Both leave a line:
+`registry-pruned` and `start-session refused`.
 
 ## Manual steps (fallback for `phone-setup`)
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile, utimes } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -11,6 +11,7 @@ import {
   readMessages,
   refreshIndex,
   resolveCurrentSessionFile,
+  sessionFileExists,
   sessionsRoot,
   streamPageBefore,
   type FileIndex,
@@ -37,6 +38,46 @@ describe("file_index path helpers", () => {
     try {
       process.env.PI_CODING_AGENT_DIR = "/tmp/agent-x";
       expect(sessionsRoot()).toBe(join("/tmp/agent-x", "sessions"));
+    } finally {
+      if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prev;
+    }
+  });
+
+  // Issue #142 — the registry prune asks this before dropping a stored id.
+  it("sessionFileExists: <ts>_<id>.jsonl or <id>.jsonl under the folder; nothing else", async () => {
+    const prev = process.env.PI_CODING_AGENT_DIR;
+    const agent = await tmpDir();
+    try {
+      process.env.PI_CODING_AGENT_DIR = agent;
+      const dir = join(sessionsRoot(), encodeCwd("/proj/demo"));
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "2026-11-27T10-00_abc.jsonl"), "");
+      await writeFile(join(dir, "def.jsonl"), "");
+      // A registry sidecar is not a conversation.
+      await writeFile(join(dir, "abc.files.jsonl"), "");
+
+      expect(sessionFileExists("/proj/demo", "abc")).toBe(true);
+      expect(sessionFileExists("/proj/demo", "def")).toBe(true);
+      expect(sessionFileExists("/proj/demo", "files")).toBe(false);
+      expect(sessionFileExists("/proj/demo", "nope")).toBe(false);
+      // Another folder's transcripts do not count.
+      expect(sessionFileExists("/proj/other", "abc")).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prev;
+      await rm(agent, { recursive: true, force: true });
+    }
+  });
+
+  it("sessionFileExists: a missing or unreadable folder is 'no', never a throw", () => {
+    const prev = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = join(tmpdir(), "pi-fix-does-not-exist");
+      expect(sessionFileExists("/nowhere", "abc")).toBe(false);
+      // A FILE where the sessions root should be.
+      process.env.PI_CODING_AGENT_DIR = __filename;
+      expect(sessionFileExists("/nowhere", "abc")).toBe(false);
     } finally {
       if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prev;
