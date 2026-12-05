@@ -110,6 +110,29 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
 
+## [0.10.8] - 2026-12-05
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **History keeps the app's message id: `origin_id` on `user_input`**
+  (plan/178, extension half; the app half is under [Unreleased]). The Pi
+  echoes a message when it accepts it, with the app's id. The row the SDK
+  persisted a moment later carried only its own timestamp, and history
+  named it by that time (`sync_<ts>`). A phone that missed the echo could
+  never learn from history whether its message had arrived, and a
+  delegation sent from the side stayed in flight forever.
+  - **Now**: every accepted app message is linked to the row the SDK
+    persists for it, by its text and never by a fallback that could hand a
+    row to the wrong message. The link outlives a restart in
+    `~/.pi/piper/message-origins.jsonl` (ids and times, no text), keyed by
+    the session file, and `session_history` carries it as `origin_id`.
+  - **Compat**: ids are unchanged, so nothing built on `sync_<ts>` moves,
+    and an app that predates plan/178 ignores the field.
+  - **A dropped relay keeps the links** that still wait for their row.
+    Only a new session clears them.
 ## [0.10.7] - 2026-12-01
 
 Release of the extension only (`pi-extension`). The app keeps its own
