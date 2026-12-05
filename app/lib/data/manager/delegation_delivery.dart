@@ -16,14 +16,15 @@
 /// * **At most once, from the phone.** A row is sent exactly one time. The
 ///   echo confirms it. A missing echo never causes a second send, because a
 ///   duplicate would start the work twice.
-/// * **The wait stays open.** The echo can arrive long after the send (a
-///   follow-up is echoed when the running turn ends). A timed-out wait is
-///   opened again for as long as the row is unconfirmed, so the echo has a
-///   place to go whenever this app runs and is connected to that device.
-///   An echo that arrives while the app is closed is lost for good: the Pi
-///   keeps the app's message id only in its queue of waiting turns, not in
-///   its stored history. Such a row stays "sent, not yet confirmed" until
-///   the echo arrives while its room is the open one.
+/// * **The wait stays open.** The Pi echoes a message the moment it
+///   accepts it, a follow-up behind a running turn too. So the wait is not
+///   long because the echo is late; it is opened again after a timeout so
+///   that an echo is never lost to a socket that drops at that moment.
+///   An echo that arrives while the app is closed, or bound to another
+///   device, is lost for good: the Pi keeps the app's message id only in
+///   its queue of waiting turns, not in its stored history. Such a row
+///   stays "sent, not yet confirmed" until the echo arrives while its room
+///   is the open one. Plan 178 closes that.
 library;
 
 import 'dart:async';
@@ -119,8 +120,9 @@ class DelegationDelivery extends Service {
   final DeliveryLink _link;
   final LocalBoxes _boxes;
 
-  /// How long one wait for an echo lasts. Long on purpose: a follow-up to
-  /// a busy session is echoed only when the running turn ends.
+  /// How long one wait for an echo lasts. The echo comes as soon as the Pi
+  /// accepts the message, so this only bounds how long a dead wait sits
+  /// before it is opened again.
   final Duration echoTimeout;
 
   late final StreamSubscription<List<DelegationEntry>> _queueSub;
@@ -284,10 +286,10 @@ class DelegationDelivery extends Service {
         // connected now. The next pass re-arms the row on the new one.
         if (channel == null || _link.connectedPeerEpk != peer) return;
         if (frame == null) {
-          // A timed-out wait is not the end. A busy session echoes a
-          // follow-up only when its running turn ends, hours later
-          // sometimes. Open the wait again, so the echo always has a place
-          // to go while this app runs, as long as the row still needs it.
+          // A timed-out wait is not the end. The echo is sent at once,
+          // so what this guards against is a socket that dropped while
+          // nothing was watching. Open the wait again, as long as the row
+          // still needs it.
           if (_queue.byId(id)?.state != DelegationState.sent) return;
           echo = channel.awaitRoomFrame(room, wireId, echoTimeout);
           continue;
