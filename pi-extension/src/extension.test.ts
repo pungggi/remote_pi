@@ -3432,6 +3432,56 @@ describe("multi-channel broadcast (W2D)", () => {
       expect.objectContaining({ type: "user_input", text: "oi" }),
     ]));
   });
+
+  test("plan/178: history names the app message behind a row (origin_id)", async () => {
+    await _pairForTest("ownerA__1234567890");
+    _setSessionStartedAtForTest(1699999999000);
+    const peer = "ownerA__1234567890";
+    const say = (inner: Record<string, unknown>) =>
+      relayRef.current!.emit("message", JSON.stringify({
+        peer,
+        ct: Buffer.from(JSON.stringify(inner)).toString("base64"),
+      }));
+    const onMsgEnd = captureEventHandler("message_end");
+
+    // The app's message is accepted, and echoed with its id.
+    say({
+      type: "user_message", id: "msg-origin-1", text: "write the tests",
+      streaming_behavior: "followUp",
+    });
+    await new Promise<void>((r) => setImmediate(r));
+
+    // A row typed in the terminal is persisted first, then the app's own.
+    onMsgEnd({
+      type: "message_end",
+      message: { role: "user", content: "list the files", timestamp: 1700000000000 },
+    });
+    onMsgEnd({
+      type: "message_end",
+      message: { role: "user", content: "write the tests", timestamp: 1700000001000 },
+    });
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    say({ type: "session_sync", id: "sync-origin-1", limit: 50 });
+    await new Promise<void>((r) => setImmediate(r));
+
+    const sent = relayRef.current!.send.mock.calls.slice(sendsBefore)
+      .map((c) => c[0] as string).map(decodeSentCt);
+    const history = sent.find((d) => d.inner.type === "session_history");
+    expect(history).toBeDefined();
+    const events = (history!.inner as unknown as { events: Array<Record<string, unknown>> }).events;
+    const typed = events.find((e) => e["text"] === "list the files");
+    const ours = events.find((e) => e["text"] === "write the tests");
+
+    // The terminal row took no id, so the app's row still got its own.
+    expect(typed).toBeDefined();
+    expect(typed).not.toHaveProperty("origin_id");
+    expect(ours).toMatchObject({
+      type: "user_input",
+      id: "sync_1700000001000",
+      origin_id: "msg-origin-1",
+    });
+  });
 });
 
 describe("user_input mirroring", () => {

@@ -44,6 +44,7 @@ import { SettingsManager, convertToPng } from "@earendil-works/pi-coding-agent";
 import { type Ed25519Keypair } from "./pairing/crypto.js";
 import { buildQRUri, qrSession, renderQRAscii, clampPairTtlMs, TOKEN_TTL_MS } from "./pairing/qr.js";
 import { piperHomeDir, readRoomsRegistry, upsertRoom, upsertRoomMeta, type RoomsRegistryEntry } from "./session/rooms_registry.js";
+import { createOriginState, lookupOrigin, rememberOrigin, takeOrigin, trackOrigin } from "./session/message_origins.js";
 import {
   applyRefWithPrecedence,
   ghPrViewRef,
@@ -939,6 +940,10 @@ function _republishRoomMeta(): void {
 
 
 function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
+  // Plan/178 — this is the one place every accepted app message passes
+  // through, with its id. Note it, so that the row the SDK persists for it
+  // can be given that id when history is served.
+  trackOrigin(ext.messageOrigins, msg.id, msg.text);
   // Plan/127 — echo the inbound streaming_behavior (steer | followUp) so
   // every owner renders the matching bubble. `forceSteer` (queued-message
   // drain) coerces to steer for back-compat.
@@ -1169,6 +1174,15 @@ function _isBusyForQueueDrain(): boolean {
   return ext.currentTurnId !== null || ext.myRoomMeta?.working === true;
 }
 
+/** Plan/178 — the SDK persisted a user row. When it is one the app sent,
+ *  link its timestamp to the app's id, in memory and in the file. */
+function _linkOriginToRow(m: { timestamp?: unknown; content?: unknown }): void {
+  const id = takeOrigin(ext.messageOrigins, stringifyContent(m.content));
+  if (id === null) return;
+  const ref = resolveCurrentSessionFile(process.cwd());
+  rememberOrigin(ext.messageOrigins, ref?.path ?? null, _tsOf(m as BufferMsg), id, piperHomeDir());
+}
+
 function _normalizeSteerText(text: string): string {
   return text.trim();
 }
@@ -1321,6 +1335,12 @@ export function _getCachedPublicKeyForTest(): string | null {
 
 export function _setMessageBufferForTest(msgs: unknown[]): void {
   ext.messageBuffer = msgs as BufferMsg[];
+}
+
+/** Plan/178 — test-only: forget every link between app messages and rows
+ *  that this process holds, as a restart would. The durable file is kept. */
+export function _forgetOriginsForTest(): void {
+  ext.messageOrigins = createOriginState();
 }
 
 /** Test-only accessor: returns a defensive copy of the buffer. */
@@ -2327,6 +2347,9 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
   ext.pendingReceivedImagePreviews.length = 0;
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/178 — another session, or none: forget the pending links and the
+  // map. The map is read back from the file when history is next served.
+  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -2390,6 +2413,9 @@ function _onRelayClose(closedRelay: RelayClient): void {
   ext.currentTurnId = null;
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/178 — another session, or none: forget the pending links and the
+  // map. The map is read back from the file when history is next served.
+  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -3474,6 +3500,9 @@ export function onMessageEnd(event: MessageEndEvent): void {
     // turn boundary.
     _bumpStatsUserMsgs();
     _maybeSuggestRefFromText(_contentText(m.content));
+    // Plan/178 — before the row reaches the buffer, so history can name
+    // the app message behind it.
+    _linkOriginToRow(m);
   }
   if (m.role === "assistant") {
     // Plan/149 — scan assistant rows too: the agent pastes PR links far more
@@ -6774,6 +6803,9 @@ function _resetSessionForNew(inReplyTo: string): void {
   ext.historyIndex = null; // new session rotates to a new `.jsonl`; drop the cache
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/178 — another session, or none: forget the pending links and the
+  // map. The map is read back from the file when history is next served.
+  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems({ broadcast: true });
   ext.sessionStartedAt = Date.now();
@@ -6855,6 +6887,12 @@ export function _mapAgentMessagesToEvents(
         text: stringifyContent(m.content),
       };
       if (images.length > 0) ev.images = images;
+      // Plan/178 — the app message this row came from, when it came from
+      // one. A phone that missed the echo learns from history that its
+      // message arrived.
+      const ref = resolveCurrentSessionFile(process.cwd());
+      const originId = lookupOrigin(ext.messageOrigins, ref?.path ?? null, ts, piperHomeDir());
+      if (originId) ev.origin_id = originId;
       events.push(ev);
     } else if (m.role === "assistant") {
       const content = Array.isArray(m.content) ? m.content : [];

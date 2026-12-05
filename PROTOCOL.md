@@ -1388,6 +1388,56 @@ ignorados, nada quebra. App velha: ignora as chaves novas.
 
 ---
 
+## Histórico guarda o id da mensagem do app (`origin_id`) — 2026-12-05 (plan/178)
+
+O Pi ecoa uma `user_message` no aceite, com o id do app. A linha que o SDK
+persiste logo depois só carrega o próprio timestamp, e o histórico a nomeia
+por esse tempo (`sync_<ts>`). Nada ligava os dois. Um app que perdeu o eco
+não conseguia saber pelo histórico se a mensagem tinha chegado, e uma
+re-sincronização gravava a mesma mensagem duas vezes: uma linha sob o id do
+eco, outra sob `sync_<ts>`.
+
+### Wire
+
+`session_history` → evento `user_input` ganha um campo **opcional**:
+
+```jsonc
+{ "ts": 1712345678901, "type": "user_input",
+  "id": "sync_1712345678901", "origin_id": "msg-1", "text": "…" }
+```
+
+- `origin_id` é o id que o app mandou na `user_message`, o mesmo que o eco
+  carrega.
+- **Os ids não mudam.** `id` continua `sync_<ts>` e o `in_reply_to` do
+  assistente continua apontando para ele (planos 128 e 145 intocados).
+- Ausente para linha digitada no terminal ou vinda por RPC, e em todo Pi
+  anterior ao plan/178. Só é anexado quando conhecido, então o caminho só
+  texto segue byte-idêntico.
+
+### Semântica (emissor — pi-extension)
+
+- **Ligar por texto, nunca por fallback.** Cada mensagem do app aceita é
+  anotada com seu texto, no eco. Quando o SDK persiste uma linha de usuário
+  com esse texto, a ligação é feita, da mais antiga para a mais nova. Uma
+  linha digitada no terminal nunca leva o id de um follow-up que ainda
+  espera a vez: um id errado aqui confirmaria uma mensagem que não rodou.
+- **Sobrevive a restart.** O histórico é reconstruído do arquivo de sessão
+  depois de um restart, então a ligação vive em um arquivo próprio da
+  extensão: `~/.pi/piper/message-origins.jsonl`, uma linha por mensagem, só
+  ids e tempos, sem texto. A chave é o **arquivo da sessão**, que é o que
+  permanece igual quando um transcript é retomado. O `session_started_at`
+  não serve de chave: um restart o re-carimba no mesmo transcript.
+- O arquivo de sessão do SDK é apenas lido. A extensão nunca o escreve.
+
+### Compatibilidade
+
+| pi-extension | app | Resultado |
+|---|---|---|
+| antiga | nova | Sem `origin_id`. Exatamente o comportamento de hoje. |
+| nova | antiga | Campo desconhecido, ignorado. Linhas do histórico inalteradas. |
+| nova | nova | Uma re-sincronização confirma a linha, com ou sem o eco. |
+
+---
 ## Implementações de referência
 
 - **Relay** (Rust, axum): [`relay/src/`](relay/src/)
