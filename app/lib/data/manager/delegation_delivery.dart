@@ -158,6 +158,12 @@ class DelegationDelivery extends Service {
   /// History asks in flight, by entry id, with the channel each one is on.
   final Map<String, ({Future<void> task, IRoomChannel channel})> _asking = {};
 
+  /// One timer per sent row, opening a pass when its grace period ends.
+  /// Nothing else is guaranteed to start a pass then: passes run on queue
+  /// and connection changes, and an app that just restarted with a stale
+  /// row can sit idle past the grace period with nobody asking.
+  final Map<String, Timer> _grace = {};
+
   /// Newest events asked for. A row's message sits near the top of its
   /// room unless the room has moved on a long way since it was sent.
   static const int _historyLimit = 24;
@@ -402,7 +408,19 @@ class DelegationDelivery extends Service {
     if (_link.activeRoomId == room) return;
     if (_asking[id]?.channel == channel) return;
     final now = DateTime.now();
-    if (now.difference(_knownSince[id] ?? now) < historyAfter) return;
+    // The echo has its chance first. If the grace ends with the row still
+    // unconfirmed, a pass must open by itself.
+    final waited = now.difference(_knownSince[id] ?? now);
+    if (waited < historyAfter) {
+      _grace.putIfAbsent(
+        id,
+        () => Timer(historyAfter - waited, () {
+          _grace.remove(id);
+          _kick();
+        }),
+      );
+      return;
+    }
     final last = _asked[id];
     if (last != null && now.difference(last) < historyEvery) return;
     final task = _settleFromHistory(id, room, wireId, channel);
@@ -517,6 +535,10 @@ class DelegationDelivery extends Service {
     }
     _knownSince.removeWhere((id, _) => !stillSent.contains(id));
     _asked.removeWhere((id, _) => !stillSent.contains(id));
+    for (final id in _grace.keys.toList()) {
+      if (stillSent.contains(id)) continue;
+      _grace.remove(id)?.cancel();
+    }
   }
 
   ServerMessage? _decode(Uint8List frame) {
@@ -538,6 +560,10 @@ class DelegationDelivery extends Service {
       if (watcher == null) continue;
       watcher.listenable.removeListener(watcher.listener);
     }
+    for (final timer in _grace.values) {
+      timer.cancel();
+    }
+    _grace.clear();
     super.dispose();
   }
 }
