@@ -11,7 +11,7 @@
  *        preferred; downgrade strip (sig2 removed) drops after v2 ratchet
  *   #25-3 reconnect replay — dedup lives with the policy, not the channel
  */
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { generateEd25519Keypair } from "../pairing/crypto.js";
 import {
@@ -24,7 +24,12 @@ import {
   verifyInnerSig,
   verifyInnerSigV2,
 } from "../transport/inner_sig.js";
-import { PlainPeerChannel } from "../transport/peer_channel.js";
+import {
+  NO_REPLY_MS,
+  PlainPeerChannel,
+  formatFrameEvent,
+  type FrameTraceEvent,
+} from "../transport/peer_channel.js";
 import type { ClientMessage, ServerMessage } from "../protocol/types.js";
 
 class MockRelay extends EventEmitter {
@@ -339,5 +344,305 @@ describe("PlainPeerChannel + InnerSigPolicy (dual-sign)", () => {
     expect("sig" in outer).toBe(false);
     expect("sig2" in outer).toBe(false);
     expect("ts" in outer).toBe(false);
+  });
+});
+
+/** Issue #144 — channel with an ingress/egress trace that collects events. */
+function makeTracedChannel(policy?: ReturnType<typeof makePolicy>) {
+  const relay = new MockRelay();
+  const got: ClientMessage[] = [];
+  const events: FrameTraceEvent[] = [];
+  const channel = new PlainPeerChannel(
+    relay as never,
+    ownerPk,
+    "main",
+    (m) => got.push(m),
+    undefined,
+    policy ?? undefined,
+    (e) => events.push(e),
+  );
+  return { relay, got, events, channel };
+}
+
+// Issue #144 — the device daemon sat "dark" (registered, alive, idle) while
+// the app's requests went unanswered, and nothing on the phone said whether
+// a request arrived, was dropped before a handler, was answered, or got no
+// reply. Every one of those outcomes must leave a named line.
+describe("PlainPeerChannel frame trace (issue #144)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("a request that is answered leaves `in` then `reply`, with nothing awaited", () => {
+    const { relay, events, channel } = makeTracedChannel(makePolicy());
+    const bytes = ctOf({ type: "ping", id: "p-1" }).length;
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "p-1" }, piAId));
+    expect(events).toEqual([{ kind: "in", type: "ping", id: "p-1", bytes }]);
+    vi.advanceTimersByTime(7);
+    channel.send({ type: "pong", in_reply_to: "p-1" } as ServerMessage);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({
+      kind: "reply",
+      type: "ping",
+      id: "p-1",
+      reply: "pong",
+      sent: true,
+      ms: 7,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("an unanswered request is named after the window, not before", () => {
+    const { relay, events } = makeTracedChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerPk, { type: "open_terminal_request", id: "act_1" }, piAId));
+    expect(events.map((e) => e.kind)).toEqual(["in"]);
+    vi.advanceTimersByTime(NO_REPLY_MS - 1);
+    expect(events.map((e) => e.kind)).toEqual(["in"]);
+    vi.advanceTimersByTime(1);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({
+      kind: "no-reply",
+      type: "open_terminal_request",
+      id: "act_1",
+      ms: NO_REPLY_MS,
+    });
+  });
+
+  test("a reply the relay cannot take is reported as not sent", () => {
+    const { relay, events, channel } = makeTracedChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "p-2" }, piAId));
+    relay.send.mockImplementation(() => {
+      throw new Error("relay: not connected");
+    });
+    channel.send({ type: "pong", in_reply_to: "p-2" } as ServerMessage);
+    expect(events.at(-1)).toMatchObject({ kind: "reply", id: "p-2", sent: false });
+    // Still handed off exactly once, and no longer awaited.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("only requests whose answer carries in_reply_to are awaited", () => {
+    const { relay, events } = makeTracedChannel(makePolicy());
+    // A user message is answered by a stream, a queued item by a state push,
+    // a UI response by nothing: arrival only, no timer. So is any request
+    // type that is not on the list: a new one must never yield a false
+    // `no-reply` until someone adds it deliberately.
+    const arrivalOnly = [
+      "user_message",
+      "queued_message_set",
+      "extension_ui_response",
+      "future_request",
+      "pair_request",
+      "approve_tool",
+    ];
+    for (const [i, type] of arrivalOnly.entries()) {
+      relay.emit("message", dualFrame(ownerPk, { type, id: `n-${i}`, text: "x" }, piAId));
+    }
+    expect(events.filter((e) => e.kind === "in")).toHaveLength(arrivalOnly.length);
+    expect(vi.getTimerCount()).toBe(0);
+    // Every `*_request` and the named control frames are.
+    for (const [i, type] of ["ping", "session_sync", "daemon_control", "agent_file_fetch", "start_session_request"].entries()) {
+      relay.emit("message", dualFrame(ownerPk, { type, id: `r-${i}`, file_id: "f" }, piAId));
+    }
+    expect(vi.getTimerCount()).toBe(5);
+  });
+
+  test("every silent drop before a handler is named with its reason", () => {
+    const { relay, events, channel } = makeTracedChannel(makePolicy());
+    const kinds = () => events.map((e) => (e.kind === "drop" ? `${e.kind}:${e.reason}:${e.detail ?? ""}` : e.kind));
+
+    // Stale timestamp → the signature policy, with the verdict's reason.
+    const stale = NOW - MAX_AGE_MS - 60_000;
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "stale" }, piAId, stale));
+    // Signed for another Pi of the same owner.
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "cross" }, piBId));
+    expect(kinds()).toEqual(["drop:policy:stale", "drop:policy:mismatch"]);
+
+    // A valid frame, then its verbatim replay: `in`, then `drop:replay` with
+    // type and id — the plaintext could be read at that point.
+    const ok = dualFrame(ownerPk, { type: "ping", id: "same" }, piAId);
+    relay.emit("message", ok);
+    relay.emit("message", ok);
+    expect(kinds().slice(2)).toEqual(["in", "drop:replay:"]);
+    expect(events.at(-1)).toMatchObject({ type: "ping", id: "same" });
+
+    // The peer proved v2; a v1-only frame from it is a stripped frame.
+    relay.emit("message", v1Frame(ownerPk, { type: "ping", id: "stripped" }));
+    expect(kinds().at(-1)).toBe("drop:downgrade:");
+
+    // Unsigned, now that the signing ratchet is on.
+    relay.emit("message", unsignedFrame(ownerPk, { type: "ping", id: "bare" }));
+    expect(kinds().at(-1)).toBe("drop:unsigned:");
+
+    // Not JSON, and JSON without a type.
+    channel.deliverVerified(Buffer.from("not json").toString("base64"));
+    channel.deliverVerified(ctOf({ nope: 1 }));
+    expect(kinds().slice(-2)).toEqual(["drop:undecodable:not-json", "drop:undecodable:no-type"]);
+    expect(events.at(-1)).toMatchObject({ bytes: ctOf({ nope: 1 }).length });
+  });
+
+  test("frames for another peer and relay control lines leave no event", () => {
+    const { relay, events } = makeTracedChannel(makePolicy());
+    relay.emit("message", JSON.stringify({ type: "ping", id: "srv-1" })); // relay keepalive
+    relay.emit("message", JSON.stringify({ peer: piBId, ct: ctOf({ type: "ping", id: "x" }) }));
+    relay.emit("message", "not json at all");
+    expect(events).toEqual([]);
+  });
+
+  test("without a trace nothing is recorded, timed or allocated", () => {
+    const { relay, got } = makeChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerPk, { type: "open_terminal_request", id: "act_9" }, piAId));
+    expect(got).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("a throwing trace never breaks delivery or the reply", () => {
+    const relay = new MockRelay();
+    const got: ClientMessage[] = [];
+    const channel = new PlainPeerChannel(
+      relay as never,
+      ownerPk,
+      "main",
+      (m) => got.push(m),
+      undefined,
+      makePolicy(),
+      () => {
+        throw new Error("log disk full");
+      },
+    );
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "p-3" }, piAId));
+    expect(got).toHaveLength(1);
+    channel.send({ type: "pong", in_reply_to: "p-3" } as ServerMessage);
+    expect(relay.send).toHaveBeenCalledTimes(1);
+  });
+
+  test("the awaited set is bounded: the oldest request is forgotten without a line", () => {
+    const { relay, events } = makeTracedChannel(makePolicy());
+    for (let i = 0; i < 513; i++) {
+      relay.emit("message", dualFrame(ownerPk, { type: "ping", id: `flood-${i}` }, piAId));
+    }
+    vi.advanceTimersByTime(NO_REPLY_MS);
+    const unanswered = events.filter((e) => e.kind === "no-reply");
+    expect(unanswered).toHaveLength(512);
+    expect(unanswered.some((e) => e.kind === "no-reply" && e.id === "flood-0")).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // Review of this PR: the host replaces the channel when the relay
+  // reconnects. A reply to a request that arrived on the old channel may leave
+  // through the new one; per-channel state would report it as "no reply".
+  test("awaited requests belong to the PEER: a reply through a newer channel still settles them", () => {
+    const policy = makePolicy();
+    const older = makeTracedChannel(policy);
+    const newer = makeTracedChannel(policy);
+    older.relay.emit("message", dualFrame(ownerPk, { type: "open_terminal_request", id: "across" }, piAId));
+    older.channel.detach(); // the host swapped the channel
+    vi.advanceTimersByTime(12);
+
+    newer.channel.send({ type: "open_terminal_result", in_reply_to: "across", ok: true } as ServerMessage);
+
+    expect(newer.events).toEqual([
+      {
+        kind: "reply",
+        type: "open_terminal_request",
+        id: "across",
+        reply: "open_terminal_result",
+        sent: true,
+        ms: 12,
+      },
+    ]);
+    vi.advanceTimersByTime(NO_REPLY_MS);
+    expect([...older.events, ...newer.events].filter((e) => e.kind === "no-reply")).toEqual([]);
+  });
+
+  test("a different peer's reply with the same id settles nothing", () => {
+    const { relay, events, channel } = makeTracedChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "same-id" }, piAId));
+    // A channel to ANOTHER peer (a different remote id) sends a reply with
+    // the same id: not ours to settle.
+    const strangerEvents: FrameTraceEvent[] = [];
+    const stranger = new PlainPeerChannel(
+      new MockRelay() as never,
+      piBId,
+      "main",
+      () => undefined,
+      undefined,
+      makePolicy(),
+      (e) => strangerEvents.push(e),
+    );
+    stranger.send({ type: "pong", in_reply_to: "same-id" } as ServerMessage);
+    expect(strangerEvents).toEqual([]);
+
+    channel.send({ type: "pong", in_reply_to: "same-id" } as ServerMessage);
+    expect(events.map((e) => e.kind)).toEqual(["in", "reply"]);
+  });
+
+  // Review of this PR: the router drops a frame when no Pi is bound. Logging
+  // that from the router left the request awaited, and a false `no-reply`
+  // followed a minute later.
+  test("noteDrop ends the wait and logs a router drop; no `no-reply` follows", () => {
+    const { relay, events, channel } = makeTracedChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerPk, { type: "git_status_request", id: "act_r" }, piAId));
+    expect(vi.getTimerCount()).toBe(1);
+
+    channel.noteDrop("act_r", "no-pi-bound");
+
+    expect(events).toEqual([
+      { kind: "in", type: "git_status_request", id: "act_r", bytes: ctOf({ type: "git_status_request", id: "act_r" }).length },
+      { kind: "drop", reason: "router", detail: "no-pi-bound", type: "git_status_request", id: "act_r" },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(NO_REPLY_MS);
+    expect(events.filter((e) => e.kind === "no-reply")).toEqual([]);
+    // Twice for one id, an unknown id, or no id: no-op.
+    channel.noteDrop("act_r", "again");
+    channel.noteDrop("never-arrived", "x");
+    channel.noteDrop(undefined, "x");
+    expect(events).toHaveLength(2);
+  });
+
+  test("noteDrop without a trace is a no-op", () => {
+    const { relay, channel } = makeChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerPk, { type: "ping", id: "p-quiet" }, piAId));
+    expect(() => channel.noteDrop("p-quiet", "no-pi-bound")).not.toThrow();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("formatFrameEvent pins the event names the docs grep for", () => {
+    // One request, followed by its id across the log.
+    expect(formatFrameEvent({ kind: "in", type: "open_terminal_request", id: "act_1", bytes: 410 }, "5f3c9a10"))
+      .toEqual({
+        event: "frame-in",
+        detail: "type=open_terminal_request id=act_1 from=5f3c9a10 bytes=410",
+      });
+    expect(formatFrameEvent({ kind: "drop", reason: "policy", detail: "stale", bytes: 410 }, "5f3c9a10"))
+      .toEqual({ event: "frame-drop", detail: "reason=policy (stale) from=5f3c9a10 bytes=410" });
+    expect(formatFrameEvent({ kind: "drop", reason: "replay", type: "ping", id: "act_1", bytes: 410 }, "5f3c9a10"))
+      .toEqual({
+        event: "frame-drop",
+        detail: "reason=replay type=ping id=act_1 from=5f3c9a10 bytes=410",
+      });
+    // A router drop has the id but no longer the frame: no size.
+    expect(formatFrameEvent({ kind: "drop", reason: "router", detail: "no-pi-bound", type: "ping", id: "act_1" }, "5f3c9a10"))
+      .toEqual({ event: "frame-drop", detail: "reason=router (no-pi-bound) type=ping id=act_1 from=5f3c9a10" });
+    expect(
+      formatFrameEvent({ kind: "reply", type: "open_terminal_request", id: "act_1", reply: "open_terminal_result", sent: true, ms: 812 }, "5f3c9a10"),
+    ).toEqual({
+      event: "frame-reply",
+      detail: "type=open_terminal_request id=act_1 as=open_terminal_result to=5f3c9a10 sent ms=812",
+    });
+    expect(
+      formatFrameEvent({ kind: "reply", type: "ping", id: "act_1", reply: "pong", sent: false, ms: 3 }, "5f3c9a10").detail,
+    ).toBe("type=ping id=act_1 as=pong to=5f3c9a10 UNSENT relay-down ms=3");
+    expect(formatFrameEvent({ kind: "no-reply", type: "start_session_request", id: "act_2", ms: NO_REPLY_MS }, "5f3c9a10"))
+      .toEqual({
+        event: "frame-no-reply",
+        detail: `type=start_session_request id=act_2 from=5f3c9a10 ms=${NO_REPLY_MS}`,
+      });
+    // A frame without an id still reads cleanly.
+    expect(formatFrameEvent({ kind: "in", type: "user_input", bytes: 12 }, "5f3c9a10").detail)
+      .toBe("type=user_input from=5f3c9a10 bytes=12");
   });
 });

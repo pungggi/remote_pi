@@ -16,6 +16,24 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Every client frame leaves a line on the Pi side (issue #144)**. The
+  device daemon could sit "dark": registered at the relay, alive and idle,
+  while "Start session" and "Open terminal" ran into their timeout. The
+  supervisor's keeper logged the requests it saw. The daemon that had to
+  answer them logged nothing, so nobody could tell a request that never
+  arrived from one that was dropped before a handler or left unanswered.
+  - pi-extension: the room's `ext-<room>.log` (`ext-device.log` on a phone)
+    records four events per client frame. `frame-in`: it reached the
+    handlers. `frame-drop`: discarded before any handler, with the reason
+    (signature policy, stripped signature, unsigned, undecodable, replay,
+    or no Pi bound). `frame-reply`: the answer left for the relay, or could
+    not because the relay socket was down. `frame-no-reply`: an awaited
+    request got no answer within a minute. A request id joins the lines.
+    Lines carry type, id, peer prefix and size, never content.
+  - relay: `REMOTEPI_TRACE_FORWARD=1` logs one line per forwarded frame with
+    the connections that received it. A `/meta` suffix marks a connection
+    that announced room meta, which tells the daemon from the keeper's
+    mirror. Off by default, because it logs every frame.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
