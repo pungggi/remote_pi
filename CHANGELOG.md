@@ -374,6 +374,38 @@ entries that mix app, relay or extension work stay under [Unreleased].
 
 ### Added
 
+- **Local LLM manager, front desk core (plan/177)**: a request for an
+  orchestrator that was offline had nowhere to go. The app could only send
+  to the session it was attached to, so the words were lost or had to be
+  repeated. This lays the front desk: the part of the manager that runs
+  with no model loaded and without Termux. Nothing here is reachable from
+  the UI yet, and nothing changes for anyone until the manager room ships.
+  - A durable delegation queue (Hive box `delegation_queue`). The user's
+    words are stored word for word, with a target and a snapshot of the
+    repo. State only moves forward (`queued`, `sent`, `delivered`, or
+    `removed`). Ids are short (`q1`, `q2`, …) and never reused.
+  - A rules-only router. It names a target only when exactly one room fits
+    and otherwise hands the sentence back un-routed, so nothing the user
+    says is guessed at. An ambiguous sentence is not stored as work.
+  - A task ledger derived on every read, so "what is in flight" is answered
+    without a model.
+  - A localhost API for the brain: `127.0.0.1` only, a bearer token from
+    secure storage, `401` without it, `404` for anything not on the
+    whitelist. It reads status, ledger, queue and audit, queues a
+    delegation, and drops one only after an in-app confirmation. Every
+    request is audited before it is answered. A body over 256 KiB is
+    refused with a `413` the caller can still read; one that never stops
+    sending is cut off after ten seconds. It is registered but not
+    started: nothing can call it before the brain exists.
+  - Delivery to a room the user is not looking at (option C). A queued
+    row is sent to its room over the existing connection, without moving
+    the active session, as a follow-up so it queues behind a running turn
+    instead of steering into it. It reaches the connected device's rooms
+    only, and each row at most once. The Pi's echo confirms it; a wait
+    that runs out is opened again, so a late echo still lands.
+  - Not in this change: reaching a device other than the connected one,
+    running app actions from the side, the manager room, embeddings, and
+    the brain itself.
 - **Android (Termux) as a session host, stage A3 (plan/173)**: a phone can
   now be set up as an always-on host with one command. Before, the Termux
   setup was nine manual steps and nothing restarted the supervisor when it
