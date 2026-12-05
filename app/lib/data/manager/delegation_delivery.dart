@@ -391,6 +391,9 @@ class DelegationDelivery extends Service {
   /// The history of that room names the message under its app id (plan
   /// 178, `origin_id`). The reply comes to this wait alone: it is not the
   /// app's own sync, and the transcript is not touched.
+  ///
+  /// The cooldown counts an ask that left the phone, answered or not. One
+  /// that failed to send does not: the next pass may try again.
   void _askHistory(String id, String peer, String room, String wireId) {
     final channel = _link.roomChannel;
     if (channel == null || _link.connectedPeerEpk != peer) return;
@@ -402,7 +405,6 @@ class DelegationDelivery extends Service {
     if (now.difference(_knownSince[id] ?? now) < historyAfter) return;
     final last = _asked[id];
     if (last != null && now.difference(last) < historyEvery) return;
-    _asked[id] = now;
     final task = _settleFromHistory(id, room, wireId, channel);
     _asking[id] = (task: task, channel: channel);
     unawaited(
@@ -425,12 +427,27 @@ class DelegationDelivery extends Service {
     // Wait first, send second, as for the echo.
     var reply = channel.awaitRoomFrame(room, askId, historyTimeout);
     try {
-      await channel.sendToRoom(room, SessionSync(id: askId, limit: _historyLimit));
+      try {
+        await channel.sendToRoom(
+          room,
+          SessionSync(id: askId, limit: _historyLimit),
+        );
+      } catch (e) {
+        // Never left the phone. The wait is not left hanging, and the row
+        // has not used up its cooldown: the next pass may ask again.
+        channel.cancelRoomFrame(askId);
+        debugPrint('[delivery] $id: history ask not sent: $e');
+        return;
+      }
+      // Asked for real. From here the cooldown applies, answered or not.
+      _asked[id] = DateTime.now();
       while (!_disposed && frames++ < _historyMaxFrames) {
         final frame = await reply;
         if (_disposed || frame == null) return;
         final message = _decode(frame);
-        if (message is! SessionHistory) return;
+        // An answer to something else, or a refusal naming this ask: not a
+        // page to read.
+        if (message is! SessionHistory || message.inReplyTo != askId) return;
         for (final event in message.events) {
           if (event is UserInputEvt && event.originId == wireId) {
             await _queue.markDelivered(id);

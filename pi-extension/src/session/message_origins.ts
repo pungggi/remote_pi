@@ -85,18 +85,25 @@ export function originsFilePath(homeDir: string): string {
 }
 
 /** Makes [state.byTs] hold what the file knows about [sessionFile]. Once
- *  per file. A missing or unreadable file counts as empty: the ids are a
- *  convenience, and must never stop history being served. */
+ *  per file once it could be read. A file that does not exist yet counts
+ *  as empty. A file that could not be read for any other reason is left
+ *  for the next lookup: a transient fault must not cost this process the
+ *  ids of the whole session. Either way history is still served: the ids
+ *  are a convenience, never a precondition. */
 function _ensureLoaded(state: OriginState, sessionFile: string, filePath: string): void {
   if (state.loadedFor === sessionFile) return;
-  state.byTs = new Map();
-  state.loadedFor = sessionFile;
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf8");
-  } catch {
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") {
+      state.byTs = new Map();
+      state.loadedFor = sessionFile;
+    }
     return;
   }
+  state.byTs = new Map();
+  state.loadedFor = sessionFile;
   for (const line of raw.split("\n")) {
     if (!line) continue;
     try {

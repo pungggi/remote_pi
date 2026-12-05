@@ -68,6 +68,9 @@ class _Room implements IRoomChannel {
   final waiting = <String, Completer<Uint8List?>>{};
   bool failSends = false;
 
+  /// A socket that drops under a history ask (plan/178).
+  bool failAsks = false;
+
   @override
   Future<void> sendToRoom(String roomId, ClientMessage msg) async {
     if (failSends) throw const SocketException('socket gone');
@@ -75,6 +78,7 @@ class _Room implements IRoomChannel {
       case UserMessage():
         sent.add((room: roomId, msg: msg));
       case SessionSync():
+        if (failAsks) throw const SocketException('socket gone');
         asked.add((room: roomId, msg: msg));
       default:
         throw StateError('unexpected room message: ${msg.runtimeType}');
@@ -561,6 +565,33 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(room.asked, isEmpty);
       expect(room.asking, isFalse);
+    });
+
+    test('a failed ask leaves no wait behind and does not use the cooldown',
+        () async {
+      final room = link.room!;
+      room.failAsks = true;
+      final r = await sentAndUnanswered('lost in the post');
+      await delivery.runNow();
+
+      // Every ask so far failed to leave the phone, and each one released
+      // its wait: that is what a cancelled one shows.
+      await _until(() => room.cancelled.isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(room.asked, isEmpty, reason: 'nothing left the phone');
+      expect(room.asking, isFalse, reason: 'no wait is left hanging');
+
+      // The socket is back. The next pass asks again, at once: a failed
+      // ask did not use up the cooldown.
+      room.failAsks = false;
+      await delivery.runNow();
+      await _until(() => room.asking);
+      expect(room.asked, hasLength(1));
+      room.historyFor(
+        room.asked.last.msg.id,
+        sentJson.replaceAll('WIRE', r.wireId),
+      );
+      await _until(() => byId(r.row)?.state == DelegationState.delivered);
     });
 
     test('a row is not asked again before the cooldown', () async {

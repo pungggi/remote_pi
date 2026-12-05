@@ -298,6 +298,14 @@ export function _setMessageBufferForTest(msgs: unknown[]): void {
   ext.messageBuffer = msgs as BufferMsg[];
 }
 
+/** Plan/178 — test-only: a view of the links this process holds. */
+export function _messageOriginsForTest(): {
+  pending: number;
+  byTs: ReadonlyMap<number, string>;
+} {
+  return { pending: ext.messageOrigins.pending.length, byTs: ext.messageOrigins.byTs };
+}
+
 /** Test-only accessor: returns a defensive copy of the buffer. */
 export function _getMessageBufferForTest(): unknown[] {
   return [...ext.messageBuffer];

@@ -240,6 +240,7 @@ const {
 const {
   default: extension,
   _getState,
+  _messageOriginsForTest,
   _getRoomMetaForTest,
   _setMessageBufferForTest,
   _setSessionStartedAtForTest,
@@ -3481,6 +3482,39 @@ describe("multi-channel broadcast (W2D)", () => {
       id: "sync_1700000001000",
       origin_id: "msg-origin-1",
     });
+  });
+
+  test("plan/178: a dropped relay keeps the links waiting for their row", async () => {
+    await _pairForTest("ownerA__1234567890");
+    const peer = "ownerA__1234567890";
+    relayRef.current!.emit("message", JSON.stringify({
+      peer,
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message", id: "msg-origin-2", text: "still waiting",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(_messageOriginsForTest().pending).toBe(1);
+
+    try {
+      // The socket drops before the SDK persists the row: the very case
+      // the echo is lost in. The link has nothing to do with the socket.
+      relayRef.current!.emit("close");
+      await new Promise<void>((r) => setImmediate(r));
+      expect(_messageOriginsForTest().pending).toBe(1);
+
+      captureEventHandler("message_end")({
+        type: "message_end",
+        message: { role: "user", content: "still waiting", timestamp: 1700000002000 },
+      });
+      expect(_messageOriginsForTest().pending).toBe(0);
+      expect(_messageOriginsForTest().byTs.get(1700000002000)).toBe("msg-origin-2");
+    } finally {
+      // A closed relay schedules a reconnect; do not leave it to the next test.
+      const stop = captureHandler("remote-pi stop");
+      await stop("", makeMockCtx());
+    }
   });
 });
 

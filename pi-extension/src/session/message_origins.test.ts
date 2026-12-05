@@ -4,7 +4,7 @@
 // for it must survive a process restart, because history is rebuilt from
 // the session file after one. These tests drive the module against a real
 // temp directory: no mocks for the file.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -114,6 +114,20 @@ describe("beyond a restart", () => {
   test("a missing file is empty, not an error, and is not retried", () => {
     const state = createOriginState();
     expect(lookupOrigin(state, SESSION, 1, home)).toBeUndefined();
+    expect(state.loadedFor).toBe(SESSION);
+  });
+
+  test("a file that cannot be read is tried again, not written off", () => {
+    const path = originsFilePath(home);
+    // Something else sits where the file belongs: not missing, unreadable.
+    mkdirSync(path);
+    const state = createOriginState();
+    expect(lookupOrigin(state, SESSION, 1, home)).toBeUndefined();
+    expect(state.loadedFor, "a transient fault must not be final").toBeNull();
+
+    rmSync(path, { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ file: SESSION, ts: 1, id: "msg-1" })}\n`);
+    expect(lookupOrigin(state, SESSION, 1, home)).toBe("msg-1");
     expect(state.loadedFor).toBe(SESSION);
   });
 

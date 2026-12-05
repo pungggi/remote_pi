@@ -1337,6 +1337,14 @@ export function _setMessageBufferForTest(msgs: unknown[]): void {
   ext.messageBuffer = msgs as BufferMsg[];
 }
 
+/** Plan/178 — test-only: a view of the links this process holds. */
+export function _messageOriginsForTest(): {
+  pending: number;
+  byTs: ReadonlyMap<number, string>;
+} {
+  return { pending: ext.messageOrigins.pending.length, byTs: ext.messageOrigins.byTs };
+}
+
 /** Plan/178 — test-only: forget every link between app messages and rows
  *  that this process holds, as a restart would. The durable file is kept. */
 export function _forgetOriginsForTest(): void {
@@ -2347,9 +2355,6 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
   ext.pendingReceivedImagePreviews.length = 0;
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
-  // Plan/178 — another session, or none: forget the pending links and the
-  // map. The map is read back from the file when history is next served.
-  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -2413,9 +2418,6 @@ function _onRelayClose(closedRelay: RelayClient): void {
   ext.currentTurnId = null;
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
-  // Plan/178 — another session, or none: forget the pending links and the
-  // map. The map is read back from the file when history is next served.
-  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -6542,7 +6544,11 @@ async function _handleSessionSync(
     // paging available") rather than dangle a load-more affordance that
     // `loadMore` would no-op on (it guards on `nextBefore == null`).
     const max = _getSyncLimit();
-    const fallback = _mapAgentMessagesToEvents(ext.messageBuffer);
+    const fallback = _mapAgentMessagesToEvents(
+      ext.messageBuffer,
+      undefined,
+      resolveCurrentSessionFile(process.cwd())?.path ?? null,
+    );
     events = fallback.slice(-max);
     hasMore = false;
   }
@@ -6662,7 +6668,7 @@ async function _pageHistory(
         : [];
       const precedingUserId = streamed.precedingUserTs != null ? `sync_${streamed.precedingUserTs}` : undefined;
       return {
-        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId),
+        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId, ref?.path ?? null),
         hasMore: streamed.hasMore,
         nextBefore: streamed.nextBefore ? encodeCursor(streamed.nextBefore) : undefined,
       };
@@ -6734,7 +6740,11 @@ async function _pageHistory(
     }
   }
 
-  const events = _mapAgentMessagesToEvents(pageMsgs, precedingUserId);
+  const events = _mapAgentMessagesToEvents(
+    pageMsgs,
+    precedingUserId,
+    ref?.path ?? null,
+  );
 
   // Plan/158 — merge this session's agent_file refs into the page timeline.
   // Page span: [slots[startIdx].ts, slots[endIdx].ts) — lower bound inclusive
@@ -6854,7 +6864,11 @@ function _imagesFromContent(content: unknown): WireImage[] {
  */
 export function _mapAgentMessagesToEvents(
   messages: BufferMsg[],
-  precedingUserId?: string,
+  precedingUserId: string | undefined,
+  // Plan/178 — resolved once by the caller: looking it up is a directory
+  // listing, and a page can hold hundreds of rows. Left out, the in-memory
+  // links are all that is read (tests call it that way).
+  sessionFile: string | null = null,
 ): SessionHistoryEvent[] {
   const events: SessionHistoryEvent[] = [];
   // Plan/128 (review C2) — seed with the user id immediately before this page
@@ -6890,8 +6904,7 @@ export function _mapAgentMessagesToEvents(
       // Plan/178 — the app message this row came from, when it came from
       // one. A phone that missed the echo learns from history that its
       // message arrived.
-      const ref = resolveCurrentSessionFile(process.cwd());
-      const originId = lookupOrigin(ext.messageOrigins, ref?.path ?? null, ts, piperHomeDir());
+      const originId = lookupOrigin(ext.messageOrigins, sessionFile, ts, piperHomeDir());
       if (originId) ev.origin_id = originId;
       events.push(ev);
     } else if (m.role === "assistant") {
