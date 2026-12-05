@@ -399,8 +399,8 @@ entries that mix app, relay or extension work stay under [Unreleased].
     row is sent to its room over the existing connection, without moving
     the active session, as a follow-up so it queues behind a running turn
     instead of steering into it. It reaches the connected device's rooms
-    only, and each row at most once. The Pi's echo, or the room's own
-    history, confirms it.
+    only, and each row at most once. The Pi's echo confirms it; a wait
+    that runs out is opened again, so a late echo still lands.
   - Not in this change: reaching a device other than the connected one,
     running app actions from the side, the manager room, embeddings, and
     the brain itself.

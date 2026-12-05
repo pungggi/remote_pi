@@ -209,10 +209,16 @@ addressed to the row's room, without moving the user's active session.
 - **At most once, from the phone.** The echo confirms a row. A missing
   echo never causes a second send, because a duplicate would start the
   work twice.
-- **The transcript is the record.** The echo can arrive long after the send
-  (a follow-up is echoed when the running turn ends) or not at all (the
-  app was closed). A row is also confirmed when its `wireId` shows up in
-  the room's own history.
+- **The wait stays open.** The echo can arrive long after the send (a
+  follow-up is echoed when the running turn ends). A timed-out wait is
+  opened again while the row is unconfirmed, and any reply the Pi streams
+  for the message counts as acceptance too.
+- **What still gets lost.** An echo that arrives while the app is closed
+  is gone for good. The Pi keeps the app's message id only in its queue
+  of waiting turns (`queued_message_state`), not in its stored history,
+  which is keyed by time (`sync_<ts>`). Such a row stays `in_flight` until
+  the echo arrives while its room is the open one. Closing this needs the
+  Pi's help: see "A lost echo" below.
 - **How the room is reached.** The transport used to drop every inbound
   frame from a room other than the active one, before verifying it. It now
   keeps exactly one awaited frame per such room, filtered by the message
@@ -471,15 +477,34 @@ What C does not do, stated rather than hidden:
   connection per send: handshake, battery, reconnect logic. That is a
   follow-up, to be planned only if more than one PC is real for the owner.
 - **A send is at most once, not exactly once.** The phone never repeats a
-  row it sent. If the echo is lost and the room's history is never loaded,
-  the row stays `in_flight`. Confirming from the room's journal (plan 145)
-  without opening the room would close that gap.
+  row it sent. If the echo arrives while the app is closed, the row stays
+  `in_flight`: the Pi does not remember the app's message id beyond its
+  queue of waiting turns. Only the Pi can say whether a message arrived,
+  so closing this is a protocol change (see "A lost echo").
 - **It carries the text and nothing else.** The wire's user message has no
   metadata field, so the "this waited N hours" note for the orchestrator
   needs a protocol addition on both sides (slice 3, arrival handling).
 - **It does not answer typed app actions.** Session lifecycle and
   navigation still have no way to act on a session the user is not
   looking at. That needs its own decision.
+## A lost echo: how to close the gap
+
+The phone cannot settle this alone. Once a message has left its queue of
+waiting turns, the Pi holds no trace of the app's message id: stored
+history is keyed by time. So "did my message arrive?" has to be answered
+by the Pi. Three ways, with what each one really gives. **None is built.**
+
+| Way | How | Gives | Cost |
+|---|---|---|---|
+| **1. Ask with what exists** | Send `session_sync` to the room from the side; read the reply through the awaited-frame path | `queued_message_state` names the ids still waiting their turn: exact. History names user rows by time and text only, so "accepted" is a text match: probable, not certain | No protocol change. One history page per check. |
+| **2. A delivery check** | New request `delivery_check {ids}`. The Pi records each id it accepts and answers `queued`, `accepted` or `unknown` per id | All three answers, exactly. `unknown` means nothing ran, so the row can be sent again safely: exactly-once end to end | A protocol addition on both sides, a small durable record on the Pi, and an extension release |
+| **3. Remember the id in history** | The Pi stores the app's id when it accepts; history re-syncs carry it | Any later sync of the room confirms the row by itself. It would also let the app's transcript merge the echoed row and the re-synced row, which are two different keys today | The root fix, but it changes history ids on a path both sides depend on (plans 128 and 145). Its own plan, and testing on the device |
+
+- **Recommendation: 2.** It is the only one that turns "unknown" into an
+  answer for every case, and `unknown` is what makes a resend safe.
+- **Why not 1 alone:** it cannot tell "lost" from "accepted long ago",
+  which is exactly the case after a restart.
+- **3 is worth doing for its own sake**, but not as the fix for this.
 ## Security notes
 
 - **Loopback only.** `InternetAddress.loopbackIPv4`. A test asserts the
@@ -528,10 +553,10 @@ What C does not do, stated rather than hidden:
 
 ## Next plans
 
-- **Delivery follow-ups**: reach other paired devices from the side (a
-  short-lived connection per send), confirm from the room's journal (plan
-  145) without opening the room, and act on a refusal answered by the
-  relay.
+- **Delivery follow-ups**: settle a row whose echo arrived while the app
+  was closed ("A lost echo", way 2 recommended), reach other paired
+  devices from the side (a short-lived connection per send), and act on a
+  refusal answered by the relay.
 - **Typed app actions from the side**: session lifecycle and navigation
   still need their own answer to the single-active-session limit.
 - **Slice 2 dismissal wire shape**: a new mesh message or a manager-room

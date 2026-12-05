@@ -94,6 +94,17 @@ class _Room implements IRoomChannel {
     ),
   );
 
+  /// The wait ran out with no echo.
+  void timeOut(String marker) =>
+      waiting.remove(marker)?.complete(null);
+
+  /// The Pi started answering the message: a chunk that replies to it.
+  void replyTo(String marker) => waiting.remove(marker)?.complete(
+    _frame(
+      '{"type":"agent_chunk","in_reply_to":"$marker","delta":"ok"}',
+    ),
+  );
+
   /// The socket closed under the waits, as a real transport does.
   void close() {
     for (final completer in waiting.values.toList()) {
@@ -293,7 +304,8 @@ void main() {
     await _until(() => byId(row)?.state == DelegationState.delivered);
   });
 
-  test('the transcript confirms a row whose echo never came', () async {
+  test('an echo the app missed is caught when it arrives in the open room',
+      () async {
     link.setLive('pc', 'app');
     final row = await _row(queue, 'sent before the app died', room: 'app');
 
@@ -303,13 +315,15 @@ void main() {
     expect(wireId, isNotNull);
     expect(byId(row)?.state, DelegationState.sent);
 
-    // The app restarts. The echo was missed while it was closed.
+    // The app restarts while the Pi is still busy; the echo is still to come.
     delivery.dispose();
     delivery = DelegationDelivery(queue: queue, link: link, boxes: LocalBoxes());
     await delivery.runNow();
     expect(link.room!.sent, hasLength(1), reason: 'never sent twice');
 
-    // The user opens the room: its history lands in the transcript.
+    // The user opens the room before the echo arrives. When it then lands
+    // in the open room, the app's own sync stores it under the wire id.
+    // (A later history re-sync would NOT: the Pi keys history by time.)
     final box = await LocalBoxes().msgsBox('pc', 'app');
     await box.put(0, {
       'id': wireId,
@@ -368,6 +382,66 @@ void main() {
     expect(current.sent, isEmpty, reason: 'at most once');
     current.echo(wireId ?? '');
     await _until(() => byId(row)?.state == DelegationState.delivered);
+  });
+
+  test('a timed-out wait is opened again, so a late echo still lands',
+      () async {
+    link.setLive('pc', 'relay');
+    final row = await _row(queue, 'long turn ahead');
+    final room = link.room!;
+
+    delivery = DelegationDelivery(queue: queue, link: link, boxes: LocalBoxes());
+    await delivery.runNow();
+    final wireId = byId(row)?.wireId ?? '';
+
+    // The first wait runs out. Nothing else happens: no queue change, no
+    // connection event. The echo may still be hours away.
+    room.timeOut(wireId);
+    await _until(() => room.waiting.containsKey(wireId));
+    expect(room.sent, hasLength(1), reason: 'and the row was not sent again');
+
+    room.echo(wireId);
+    await _until(() => byId(row)?.state == DelegationState.delivered);
+  });
+
+  test('a reply streamed for the message proves it was accepted', () async {
+    link.setLive('pc', 'relay');
+    final row = await _row(queue, 'echo went missing');
+
+    delivery = DelegationDelivery(queue: queue, link: link, boxes: LocalBoxes());
+    await delivery.runNow();
+    final wireId = byId(row)?.wireId ?? '';
+
+    link.room!.replyTo(wireId);
+    await _until(() => byId(row)?.state == DelegationState.delivered);
+  });
+
+  test('once a row is confirmed another way, its wait is not reopened',
+      () async {
+    link.setLive('pc', 'app');
+    final row = await _row(queue, 'seen while the room was open', room: 'app');
+    final room = link.room!;
+
+    delivery = DelegationDelivery(queue: queue, link: link, boxes: LocalBoxes());
+    await delivery.runNow();
+    final wireId = byId(row)?.wireId ?? '';
+
+    // The echo arrived while the room was open: the app's own sync stored
+    // it under the wire id.
+    final box = await LocalBoxes().msgsBox('pc', 'app');
+    await box.put(0, {
+      'id': wireId,
+      'seq': 0,
+      'role': 'user',
+      'text': 'x',
+      'ts': 1,
+      'pending': false,
+    });
+    await _until(() => byId(row)?.state == DelegationState.delivered);
+
+    room.timeOut(wireId);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(room.waiting, isEmpty, reason: 'nothing left to wait for');
   });
 
   test('a row dropped while it waited is not sent', () async {

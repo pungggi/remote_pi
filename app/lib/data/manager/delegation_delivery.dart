@@ -16,10 +16,14 @@
 /// * **At most once, from the phone.** A row is sent exactly one time. The
 ///   echo confirms it. A missing echo never causes a second send, because a
 ///   duplicate would start the work twice.
-/// * **The transcript is the record.** The echo can arrive long after the
-///   send (a follow-up is echoed when the running turn ends) or not at all
-///   (the app was closed). The row is also confirmed when its wire id shows
-///   up in the room's own history.
+/// * **The wait stays open.** The echo can arrive long after the send (a
+///   follow-up is echoed when the running turn ends). A timed-out wait is
+///   opened again for as long as the row is unconfirmed, so the echo has a
+///   place to go whenever this app runs and is connected to that device.
+///   An echo that arrives while the app is closed is lost for good: the Pi
+///   keeps the app's message id only in its queue of waiting turns, not in
+///   its stored history. Such a row stays "sent, not yet confirmed" until
+///   the echo arrives while its room is the open one.
 library;
 
 import 'dart:async';
@@ -272,15 +276,24 @@ class DelegationDelivery extends Service {
   ) async {
     try {
       await _watchTranscript(id, peer, room, wireId);
-      var waits = 0;
-      while (!_disposed && waits++ < 3) {
+      while (!_disposed) {
         final frame = await echo;
-        // Timed out, the connection closed under the wait, or delivery was
-        // disposed. The row stays "sent, not yet confirmed"; the transcript
-        // decides later.
-        if (frame == null || _disposed) return;
+        if (_disposed) return;
+        final channel = _link.roomChannel;
+        // The connection this wait was on is gone, or another device is
+        // connected now. The next pass re-arms the row on the new one.
+        if (channel == null || _link.connectedPeerEpk != peer) return;
+        if (frame == null) {
+          // A timed-out wait is not the end. A busy session echoes a
+          // follow-up only when its running turn ends, hours later
+          // sometimes. Open the wait again, so the echo always has a place
+          // to go while this app runs, as long as the row still needs it.
+          if (_queue.byId(id)?.state != DelegationState.sent) return;
+          echo = channel.awaitRoomFrame(room, wireId, echoTimeout);
+          continue;
+        }
         final message = _decode(frame);
-        if (message is UserInput && message.id == wireId) {
+        if (_accepted(message, wireId)) {
           await _queue.markDelivered(id);
           return;
         }
@@ -288,15 +301,24 @@ class DelegationDelivery extends Service {
           await _queue.markFailed(id);
           return;
         }
-        // Another frame that happens to mention the id: keep waiting.
-        final channel = _link.roomChannel;
-        if (channel == null || _link.connectedPeerEpk != peer) return;
+        // Another frame that happens to mention the id: wait again.
         echo = channel.awaitRoomFrame(room, wireId, echoTimeout);
       }
     } catch (e) {
       debugPrint('[delivery] $id: confirmation stopped: $e');
     }
   }
+
+  /// Whether [message] proves the Pi accepted the message [wireId]: its
+  /// echo, or any reply streamed for it. The echo comes first, so a reply
+  /// only matters when the echo was lost.
+  static bool _accepted(ServerMessage? message, String wireId) =>
+      switch (message) {
+        UserInput(:final id) when id == wireId => true,
+        AgentChunk(:final inReplyTo) when inReplyTo == wireId => true,
+        AgentDone(:final inReplyTo) when inReplyTo == wireId => true,
+        _ => false,
+      };
 
   /// Rows that were already sent when this pass starts: after a restart or
   /// a reconnect nothing is waiting for their echo any more. Watch each
@@ -315,9 +337,11 @@ class DelegationDelivery extends Service {
     _pruneWatchers();
   }
 
-  /// Watches the room's own transcript for the sent message. Once its wire
-  /// id is in that history, the row is delivered, whatever became of the
-  /// echo.
+  /// Watches the room's transcript for the sent message. When the echo
+  /// arrives while that room is the open one, the app's own sync stores it
+  /// under the wire id, and this sees it. A later history re-sync does NOT
+  /// help: the Pi keys stored history by time (`sync_<ts>`), not by the
+  /// app's message id.
   Future<void> _watchTranscript(
     String id,
     String epk,
