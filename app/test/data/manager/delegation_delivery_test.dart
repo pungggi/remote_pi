@@ -3,7 +3,7 @@
 // One test per rule in delegation_delivery.dart's header:
 //   * only the connected device's rooms   * only to a room a real agent holds
 //   * as a follow-up, word for word       * at most once, from the phone
-//   * the transcript is the record
+//   * the wait stays open                 * history answers for a lost echo
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -27,7 +27,13 @@ class _Link implements DeliveryLink {
   String? peer = 'pc';
   final live = <String>{};
   _Room? room;
+
+  /// The room the user has open; null when none.
+  String? active;
   final _changes = StreamController<void>.broadcast();
+
+  @override
+  String? get activeRoomId => active;
 
   @override
   String? get connectedPeerEpk => peer;
@@ -53,15 +59,30 @@ class _Link implements DeliveryLink {
 /// A room on the connected device. Waits are completed by hand, so a late
 /// echo and a lost echo can both be acted out.
 class _Room implements IRoomChannel {
+  /// Delegations that left the phone.
   final sent = <({String room, UserMessage msg})>[];
+
+  /// History requests (plan 178), kept apart so "sent" keeps its meaning.
+  final asked = <({String room, SessionSync msg})>[];
   final cancelled = <String>[];
   final waiting = <String, Completer<Uint8List?>>{};
   bool failSends = false;
 
+  /// A socket that drops under a history ask (plan/178).
+  bool failAsks = false;
+
   @override
   Future<void> sendToRoom(String roomId, ClientMessage msg) async {
     if (failSends) throw const SocketException('socket gone');
-    sent.add((room: roomId, msg: msg as UserMessage));
+    switch (msg) {
+      case UserMessage():
+        sent.add((room: roomId, msg: msg));
+      case SessionSync():
+        if (failAsks) throw const SocketException('socket gone');
+        asked.add((room: roomId, msg: msg));
+      default:
+        throw StateError('unexpected room message: ${msg.runtimeType}');
+    }
   }
 
   @override
@@ -97,6 +118,19 @@ class _Room implements IRoomChannel {
   /// The wait ran out with no echo.
   void timeOut(String marker) =>
       waiting.remove(marker)?.complete(null);
+
+  /// Whether a history ask is waiting for its page.
+  bool get asking => waiting.keys.any((m) => m.startsWith('dlq_'));
+
+  /// The Pi answered a history ask: one page, complete unless [eos] is
+  /// false.
+  void historyFor(String askId, String eventsJson, {bool eos = true}) =>
+      waiting.remove(askId)?.complete(
+        _frame(
+          '{"type":"session_history","in_reply_to":"$askId",'
+          '"session_started_at":1,"events":$eventsJson,"eos":$eos}',
+        ),
+      );
 
   /// The Pi started answering the message: a chunk that replies to it.
   void replyTo(String marker) => waiting.remove(marker)?.complete(
@@ -442,6 +476,137 @@ void main() {
     room.timeOut(wireId);
     await Future<void>.delayed(const Duration(milliseconds: 100));
     expect(room.waiting, isEmpty, reason: 'nothing left to wait for');
+  });
+
+  group('plan/178: history answers for a lost echo', () {
+    const sentJson =
+        '[{"ts":1,"type":"user_input","id":"sync_1",'
+        '"origin_id":"WIRE","text":"lost in the post"}]';
+
+    /// A row sent with the grace period over, so the next pass asks.
+    Future<({DelegationEntry row, String wireId})> sentAndUnanswered(
+      String text,
+    ) async {
+      link.setLive('pc', 'relay');
+      final row = await _row(queue, text);
+      delivery = DelegationDelivery(
+        queue: queue,
+        link: link,
+        boxes: LocalBoxes(),
+        historyAfter: Duration.zero,
+      );
+      await delivery.runNow();
+      final wireId = byId(row)?.wireId ?? '';
+      expect(byId(row)?.state, DelegationState.sent);
+      return (row: row, wireId: wireId);
+    }
+
+    test('a history row that names the message confirms it', () async {
+      link.setLive('pc', 'relay');
+      final row = await _row(queue, 'ask the room');
+      delivery = DelegationDelivery(queue: queue, link: link, boxes: LocalBoxes());
+      await delivery.runNow();
+      final wireId = byId(row)?.wireId ?? '';
+
+      // The room was opened and synced. The row lands under the Pi's id,
+      // and names the message in origin_id.
+      final box = await LocalBoxes().msgsBox('pc', 'relay');
+      await box.put(0, {
+        'id': 'sync_1',
+        'origin_id': wireId,
+        'seq': 0,
+        'role': 'user',
+        'text': 'ask the room',
+        'ts': 1,
+        'pending': false,
+      });
+      await _until(() => byId(row)?.state == DelegationState.delivered);
+    });
+
+    test('a row whose echo was lost has its room asked, and is confirmed',
+        () async {
+      final room = link.room!;
+      final r = await sentAndUnanswered('lost in the post');
+
+      // The echo never came. The next pass asks the room itself.
+      await delivery.runNow();
+      await _until(() => room.asking);
+      final ask = room.asked.single;
+      expect(ask.room, 'relay');
+      expect(ask.msg.limit, isNotNull, reason: 'a page, not the whole room');
+
+      room.historyFor(
+        ask.msg.id,
+        sentJson.replaceAll('WIRE', r.wireId),
+      );
+      await _until(() => byId(r.row)?.state == DelegationState.delivered);
+      expect(room.sent, hasLength(1), reason: 'and was not sent again');
+    });
+
+    test('a page that does not name it leaves the row sent', () async {
+      final room = link.room!;
+      final r = await sentAndUnanswered('lost in the post');
+      await delivery.runNow();
+      await _until(() => room.asking);
+
+      // The room moved on: the newest page no longer holds the message.
+      room.historyFor(room.asked.single.msg.id, '[]');
+      await _until(() => !room.asking);
+      expect(byId(r.row)?.state, DelegationState.sent);
+      expect(room.sent, hasLength(1), reason: 'never resent on a maybe');
+    });
+
+    test('the open room is not asked: the app syncs it itself', () async {
+      final room = link.room!;
+      link.active = 'relay';
+      await sentAndUnanswered('lost in the post');
+
+      await delivery.runNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(room.asked, isEmpty);
+      expect(room.asking, isFalse);
+    });
+
+    test('a failed ask leaves no wait behind and does not use the cooldown',
+        () async {
+      final room = link.room!;
+      room.failAsks = true;
+      final r = await sentAndUnanswered('lost in the post');
+      await delivery.runNow();
+
+      // Every ask so far failed to leave the phone, and each one released
+      // its wait: that is what a cancelled one shows.
+      await _until(() => room.cancelled.isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(room.asked, isEmpty, reason: 'nothing left the phone');
+      expect(room.asking, isFalse, reason: 'no wait is left hanging');
+
+      // The socket is back. The next pass asks again, at once: a failed
+      // ask did not use up the cooldown.
+      room.failAsks = false;
+      await delivery.runNow();
+      await _until(() => room.asking);
+      expect(room.asked, hasLength(1));
+      room.historyFor(
+        room.asked.last.msg.id,
+        sentJson.replaceAll('WIRE', r.wireId),
+      );
+      await _until(() => byId(r.row)?.state == DelegationState.delivered);
+    });
+
+    test('a row is not asked again before the cooldown', () async {
+      final room = link.room!;
+      final r = await sentAndUnanswered('lost in the post');
+      await delivery.runNow();
+      await _until(() => room.asking);
+      room.historyFor(room.asked.single.msg.id, '[]');
+      await _until(() => !room.asking);
+
+      await delivery.runNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(room.asked, hasLength(1), reason: 'once per cooldown');
+      expect(byId(r.row)?.state, DelegationState.sent);
+    });
   });
 
   test('a row dropped while it waited is not sent', () async {

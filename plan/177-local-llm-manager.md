@@ -209,10 +209,11 @@ addressed to the row's room, without moving the user's active session.
 - **At most once, from the phone.** The echo confirms a row. A missing
   echo never causes a second send, because a duplicate would start the
   work twice.
-- **The wait stays open.** The echo can arrive long after the send (a
-  follow-up is echoed when the running turn ends). A timed-out wait is
-  opened again while the row is unconfirmed, and any reply the Pi streams
-  for the message counts as acceptance too.
+- **The wait stays open.** The Pi echoes a message the moment it accepts
+  it, a follow-up behind a running turn too. A timed-out wait is opened
+  again while the row is unconfirmed, so an echo is never lost to a socket
+  that drops at that moment. Any reply the Pi streams for the message
+  counts as acceptance as well.
 - **What still gets lost.** An echo that arrives while the app is closed
   is gone for good. The Pi keeps the app's message id only in its queue
   of waiting turns (`queued_message_state`), not in its stored history,
@@ -506,13 +507,16 @@ by the Pi. Three ways, with what each one really gives. **None is built.**
 |---|---|---|---|
 | **1. Ask with what exists** | Send `session_sync` to the room from the side; read the reply through the awaited-frame path | `queued_message_state` names the ids still waiting their turn: exact. History names user rows by time and text only, so "accepted" is a text match: probable, not certain | No protocol change. One history page per check. |
 | **2. A delivery check** | New request `delivery_check {ids}`. The Pi records each id it accepts and answers `queued`, `accepted` or `unknown` per id | All three answers, exactly. `unknown` means nothing ran, so the row can be sent again safely: exactly-once end to end | A protocol addition on both sides, a small durable record on the Pi, and an extension release |
-| **3. Remember the id in history** | The Pi stores the app's id when it accepts; history re-syncs carry it | Any later sync of the room confirms the row by itself. It would also let the app's transcript merge the echoed row and the re-synced row, which are two different keys today | The root fix, but it changes history ids on a path both sides depend on (plans 128 and 145). Its own plan, and testing on the device |
+| **3. Remember the id in history** | The Pi stores the app's id when it accepts; history re-syncs carry it | Any later sync of the room confirms the row by itself. It would also let the app's transcript merge the echoed row and the re-synced row, which are two different keys today | The root fix. It needs a durable record on the Pi, an extension release, and a device check |
 
-- **Recommendation: 2.** It is the only one that turns "unknown" into an
-  answer for every case, and `unknown` is what makes a resend safe.
+**Chosen: 3 (owner, 2026-12-05), built as plan 178.** Its ids turn out not
+to change: the app's id rides on the history event as one optional field.
+
+- **Why not 2:** it adds a request to answer a question the history can
+  answer once it carries the id.
 - **Why not 1 alone:** it cannot tell "lost" from "accepted long ago",
   which is exactly the case after a restart.
-- **3 is worth doing for its own sake**, but not as the fix for this.
+
 ## Security notes
 
 - **Loopback only.** `InternetAddress.loopbackIPv4`. A test asserts the
@@ -561,8 +565,8 @@ by the Pi. Three ways, with what each one really gives. **None is built.**
 
 ## Next plans
 
-- **Delivery follow-ups**: settle a row whose echo arrived while the app
-  was closed ("A lost echo", way 2 recommended), reach other paired
+- **Delivery follow-ups**: settle a row whose echo was lost (plan 178,
+  way 3), reach other paired
   devices from the side (a short-lived connection per send), and act on a
   refusal answered by the relay.
 - **Typed app actions from the side**: session lifecycle and navigation

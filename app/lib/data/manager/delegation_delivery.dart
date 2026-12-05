@@ -16,14 +16,17 @@
 /// * **At most once, from the phone.** A row is sent exactly one time. The
 ///   echo confirms it. A missing echo never causes a second send, because a
 ///   duplicate would start the work twice.
-/// * **The wait stays open.** The echo can arrive long after the send (a
-///   follow-up is echoed when the running turn ends). A timed-out wait is
-///   opened again for as long as the row is unconfirmed, so the echo has a
-///   place to go whenever this app runs and is connected to that device.
-///   An echo that arrives while the app is closed is lost for good: the Pi
-///   keeps the app's message id only in its queue of waiting turns, not in
-///   its stored history. Such a row stays "sent, not yet confirmed" until
-///   the echo arrives while its room is the open one.
+/// * **The wait stays open.** The Pi echoes a message the moment it
+///   accepts it, a follow-up behind a running turn too. So the wait is not
+///   long because the echo is late; it is opened again after a timeout so
+///   that an echo is never lost to a socket that drops at that moment.
+///   An echo that arrives while the app is closed, or bound to another
+///   device, is lost for good.
+/// * **History answers for a lost echo (plan 178).** The Pi's history
+///   names each message under its app id (`origin_id`). After a grace
+///   period a row still unconfirmed has its room asked from the side, and
+///   is confirmed from the reply. Nobody has to open the room. A page that
+///   does not name it is not an answer: the row stays sent, never resent.
 library;
 
 import 'dart:async';
@@ -54,6 +57,10 @@ abstract class DeliveryLink {
 
   /// The way into another room on the connected device; null when offline.
   IRoomChannel? get roomChannel;
+
+  /// The room the user has open on that device; null when none. Frames of
+  /// that room go to the app's own sync, never to a side wait.
+  String? get activeRoomId;
 }
 
 /// Reads the link off ConnectionManager: its device, its live rooms and
@@ -85,6 +92,9 @@ class ConnectionDeliveryLink extends Service implements DeliveryLink {
   @override
   IRoomChannel? get roomChannel => _conn.roomChannel;
 
+  @override
+  String? get activeRoomId => _conn.activeRoomId;
+
   void _notify() {
     if (_changes.hasListener) _changes.add(null);
   }
@@ -105,6 +115,9 @@ class DelegationDelivery extends Service {
     required DeliveryLink link,
     required LocalBoxes boxes,
     this.echoTimeout = const Duration(minutes: 30),
+    this.historyAfter = const Duration(seconds: 30),
+    this.historyEvery = const Duration(minutes: 5),
+    this.historyTimeout = const Duration(seconds: 20),
   })  : _queue = queue,
         _link = link,
         _boxes = boxes {
@@ -119,9 +132,39 @@ class DelegationDelivery extends Service {
   final DeliveryLink _link;
   final LocalBoxes _boxes;
 
-  /// How long one wait for an echo lasts. Long on purpose: a follow-up to
-  /// a busy session is echoed only when the running turn ends.
+  /// How long one wait for an echo lasts. The echo comes as soon as the Pi
+  /// accepts the message, so this only bounds how long a dead wait sits
+  /// before it is opened again.
   final Duration echoTimeout;
+
+  /// How long a sent row is left to its echo before its room is asked
+  /// (plan 178). The echo comes at once, so this is a grace period, not a
+  /// wait for something slow.
+  final Duration historyAfter;
+
+  /// At most one ask per row in this span. A page that does not name the
+  /// row is not an answer, and the room need not be asked for it again
+  /// right away.
+  final Duration historyEvery;
+
+  /// How long one ask waits for a page of history.
+  final Duration historyTimeout;
+
+  /// When this process first saw each row as sent, and when it last asked
+  /// its room. For sent rows only.
+  final Map<String, DateTime> _knownSince = {};
+  final Map<String, DateTime> _asked = {};
+
+  /// History asks in flight, by entry id, with the channel each one is on.
+  final Map<String, ({Future<void> task, IRoomChannel channel})> _asking = {};
+
+  /// Newest events asked for. A row's message sits near the top of its
+  /// room unless the room has moved on a long way since it was sent.
+  static const int _historyLimit = 24;
+
+  /// A page can arrive as several frames; this bounds a reply that never
+  /// says it is done.
+  static const int _historyMaxFrames = 8;
 
   late final StreamSubscription<List<DelegationEntry>> _queueSub;
   late final StreamSubscription<void> _linkSub;
@@ -230,6 +273,7 @@ class DelegationDelivery extends Service {
       return false;
     }
     await _queue.markSent(entry.id, wireId: wireId);
+    _knownSince[entry.id] = DateTime.now();
     if (!_disposed) {
       _track(entry.id, channel, _settle(entry.id, peer, room, wireId, echo));
     }
@@ -284,10 +328,10 @@ class DelegationDelivery extends Service {
         // connected now. The next pass re-arms the row on the new one.
         if (channel == null || _link.connectedPeerEpk != peer) return;
         if (frame == null) {
-          // A timed-out wait is not the end. A busy session echoes a
-          // follow-up only when its running turn ends, hours later
-          // sometimes. Open the wait again, so the echo always has a place
-          // to go while this app runs, as long as the row still needs it.
+          // A timed-out wait is not the end. The echo is sent at once,
+          // so what this guards against is a socket that dropped while
+          // nothing was watching. Open the wait again, as long as the row
+          // still needs it.
           if (_queue.byId(id)?.state != DelegationState.sent) return;
           echo = channel.awaitRoomFrame(room, wireId, echoTimeout);
           continue;
@@ -322,8 +366,8 @@ class DelegationDelivery extends Service {
 
   /// Rows that were already sent when this pass starts: after a restart or
   /// a reconnect nothing is waiting for their echo any more. Watch each
-  /// one's transcript, and wait for its echo again on the current
-  /// connection.
+  /// one's transcript, wait for its echo again on the current connection,
+  /// and ask its room once the echo has had its chance (plan/178).
   Future<void> _rearmSentRows() async {
     for (final entry in _queue.entries) {
       if (entry.state != DelegationState.sent) continue;
@@ -331,17 +375,99 @@ class DelegationDelivery extends Service {
       final peer = entry.targetEpk;
       final room = entry.targetRoomId;
       if (wireId == null || peer == null || room == null) continue;
+      _knownSince.putIfAbsent(entry.id, DateTime.now);
       await _watchTranscript(entry.id, peer, room, wireId);
       _confirm(entry.id, peer, room, wireId);
+      _askHistory(entry.id, peer, room, wireId);
     }
     _pruneWatchers();
   }
 
+  /// Asks the room itself whether it holds a sent row's message. The echo
+  /// is the normal confirmation. This is for the row whose echo never
+  /// reached this app, because the app was closed or on another device at
+  /// that moment, and for a room nobody has to open.
+  ///
+  /// The history of that room names the message under its app id (plan
+  /// 178, `origin_id`). The reply comes to this wait alone: it is not the
+  /// app's own sync, and the transcript is not touched.
+  ///
+  /// The cooldown counts an ask that left the phone, answered or not. One
+  /// that failed to send does not: the next pass may try again.
+  void _askHistory(String id, String peer, String room, String wireId) {
+    final channel = _link.roomChannel;
+    if (channel == null || _link.connectedPeerEpk != peer) return;
+    // The open room is synced by the app itself, and its frames never
+    // reach a side wait. Its transcript watcher is the path there.
+    if (_link.activeRoomId == room) return;
+    if (_asking[id]?.channel == channel) return;
+    final now = DateTime.now();
+    if (now.difference(_knownSince[id] ?? now) < historyAfter) return;
+    final last = _asked[id];
+    if (last != null && now.difference(last) < historyEvery) return;
+    final task = _settleFromHistory(id, room, wireId, channel);
+    _asking[id] = (task: task, channel: channel);
+    unawaited(
+      task.whenComplete(() {
+        if (identical(_asking[id]?.task, task)) _asking.remove(id);
+      }),
+    );
+  }
+
+  /// One ask: the newest page of the room's history, read for the row's
+  /// message under its app id.
+  Future<void> _settleFromHistory(
+    String id,
+    String room,
+    String wireId,
+    IRoomChannel channel,
+  ) async {
+    final askId = 'dlq_${uuid7()}';
+    var frames = 0;
+    // Wait first, send second, as for the echo.
+    var reply = channel.awaitRoomFrame(room, askId, historyTimeout);
+    try {
+      try {
+        await channel.sendToRoom(
+          room,
+          SessionSync(id: askId, limit: _historyLimit),
+        );
+      } catch (e) {
+        // Never left the phone. The wait is not left hanging, and the row
+        // has not used up its cooldown: the next pass may ask again.
+        channel.cancelRoomFrame(askId);
+        debugPrint('[delivery] $id: history ask not sent: $e');
+        return;
+      }
+      // Asked for real. From here the cooldown applies, answered or not.
+      _asked[id] = DateTime.now();
+      while (!_disposed && frames++ < _historyMaxFrames) {
+        final frame = await reply;
+        if (_disposed || frame == null) return;
+        final message = _decode(frame);
+        // An answer to something else, or a refusal naming this ask: not a
+        // page to read.
+        if (message is! SessionHistory || message.inReplyTo != askId) return;
+        for (final event in message.events) {
+          if (event is UserInputEvt && event.originId == wireId) {
+            await _queue.markDelivered(id);
+            return;
+          }
+        }
+        // Several frames make one page; the last one says so.
+        if (message.eos) return;
+        reply = channel.awaitRoomFrame(room, askId, historyTimeout);
+      }
+    } catch (e) {
+      debugPrint('[delivery] $id: history ask stopped: $e');
+    }
+  }
+
   /// Watches the room's transcript for the sent message. When the echo
   /// arrives while that room is the open one, the app's own sync stores it
-  /// under the wire id, and this sees it. A later history re-sync does NOT
-  /// help: the Pi keys stored history by time (`sync_<ts>`), not by the
-  /// app's message id.
+  /// under the wire id, and this sees it. A history row of the same message
+  /// keeps its own id (`sync_<ts>`) and names the message in `origin_id`
+  /// (plan/178), so that counts too.
   Future<void> _watchTranscript(
     String id,
     String epk,
@@ -360,9 +486,13 @@ class DelegationDelivery extends Service {
 
     void check() {
       for (final value in box.values) {
-        if (value is! Map || value['id'] != wireId) continue;
-        if (value['role'] == 'user') unawaited(_queue.markDelivered(id));
-        return;
+        if (value is! Map || value['role'] != 'user') continue;
+        // The echo is stored under the wire id. A history row (plan 178)
+        // keeps the Pi's id and names the message in origin_id.
+        if (value['id'] == wireId || value['origin_id'] == wireId) {
+          unawaited(_queue.markDelivered(id));
+          return;
+        }
       }
     }
 
@@ -385,6 +515,8 @@ class DelegationDelivery extends Service {
       if (watcher == null) continue;
       watcher.listenable.removeListener(watcher.listener);
     }
+    _knownSince.removeWhere((id, _) => !stillSent.contains(id));
+    _asked.removeWhere((id, _) => !stillSent.contains(id));
   }
 
   ServerMessage? _decode(Uint8List frame) {

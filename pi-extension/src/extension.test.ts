@@ -240,6 +240,7 @@ const {
 const {
   default: extension,
   _getState,
+  _messageOriginsForTest,
   _getRoomMetaForTest,
   _setMessageBufferForTest,
   _setSessionStartedAtForTest,
@@ -3431,6 +3432,89 @@ describe("multi-channel broadcast (W2D)", () => {
     expect(events).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "user_input", text: "oi" }),
     ]));
+  });
+
+  test("plan/178: history names the app message behind a row (origin_id)", async () => {
+    await _pairForTest("ownerA__1234567890");
+    _setSessionStartedAtForTest(1699999999000);
+    const peer = "ownerA__1234567890";
+    const say = (inner: Record<string, unknown>) =>
+      relayRef.current!.emit("message", JSON.stringify({
+        peer,
+        ct: Buffer.from(JSON.stringify(inner)).toString("base64"),
+      }));
+    const onMsgEnd = captureEventHandler("message_end");
+
+    // The app's message is accepted, and echoed with its id.
+    say({
+      type: "user_message", id: "msg-origin-1", text: "write the tests",
+      streaming_behavior: "followUp",
+    });
+    await new Promise<void>((r) => setImmediate(r));
+
+    // A row typed in the terminal is persisted first, then the app's own.
+    onMsgEnd({
+      type: "message_end",
+      message: { role: "user", content: "list the files", timestamp: 1700000000000 },
+    });
+    onMsgEnd({
+      type: "message_end",
+      message: { role: "user", content: "write the tests", timestamp: 1700000001000 },
+    });
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    say({ type: "session_sync", id: "sync-origin-1", limit: 50 });
+    await new Promise<void>((r) => setImmediate(r));
+
+    const sent = relayRef.current!.send.mock.calls.slice(sendsBefore)
+      .map((c) => c[0] as string).map(decodeSentCt);
+    const history = sent.find((d) => d.inner.type === "session_history");
+    expect(history).toBeDefined();
+    const events = (history!.inner as unknown as { events: Array<Record<string, unknown>> }).events;
+    const typed = events.find((e) => e["text"] === "list the files");
+    const ours = events.find((e) => e["text"] === "write the tests");
+
+    // The terminal row took no id, so the app's row still got its own.
+    expect(typed).toBeDefined();
+    expect(typed).not.toHaveProperty("origin_id");
+    expect(ours).toMatchObject({
+      type: "user_input",
+      id: "sync_1700000001000",
+      origin_id: "msg-origin-1",
+    });
+  });
+
+  test("plan/178: a dropped relay keeps the links waiting for their row", async () => {
+    await _pairForTest("ownerA__1234567890");
+    const peer = "ownerA__1234567890";
+    relayRef.current!.emit("message", JSON.stringify({
+      peer,
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message", id: "msg-origin-2", text: "still waiting",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(_messageOriginsForTest().pending).toBe(1);
+
+    try {
+      // The socket drops before the SDK persists the row: the very case
+      // the echo is lost in. The link has nothing to do with the socket.
+      relayRef.current!.emit("close");
+      await new Promise<void>((r) => setImmediate(r));
+      expect(_messageOriginsForTest().pending).toBe(1);
+
+      captureEventHandler("message_end")({
+        type: "message_end",
+        message: { role: "user", content: "still waiting", timestamp: 1700000002000 },
+      });
+      expect(_messageOriginsForTest().pending).toBe(0);
+      expect(_messageOriginsForTest().byTs.get(1700000002000)).toBe("msg-origin-2");
+    } finally {
+      // A closed relay schedules a reconnect; do not leave it to the next test.
+      const stop = captureHandler("remote-pi stop");
+      await stop("", makeMockCtx());
+    }
   });
 });
 

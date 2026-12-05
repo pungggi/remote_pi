@@ -44,6 +44,7 @@ import { SettingsManager, convertToPng } from "@earendil-works/pi-coding-agent";
 import { type Ed25519Keypair } from "./pairing/crypto.js";
 import { buildQRUri, qrSession, renderQRAscii, clampPairTtlMs, TOKEN_TTL_MS } from "./pairing/qr.js";
 import { piperHomeDir, readRoomsRegistry, upsertRoom, upsertRoomMeta, type RoomsRegistryEntry } from "./session/rooms_registry.js";
+import { createOriginState, lookupOrigin, rememberOrigin, takeOrigin, trackOrigin } from "./session/message_origins.js";
 import {
   applyRefWithPrecedence,
   ghPrViewRef,
@@ -939,6 +940,10 @@ function _republishRoomMeta(): void {
 
 
 function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
+  // Plan/178 — this is the one place every accepted app message passes
+  // through, with its id. Note it, so that the row the SDK persists for it
+  // can be given that id when history is served.
+  trackOrigin(ext.messageOrigins, msg.id, msg.text);
   // Plan/127 — echo the inbound streaming_behavior (steer | followUp) so
   // every owner renders the matching bubble. `forceSteer` (queued-message
   // drain) coerces to steer for back-compat.
@@ -1169,6 +1174,15 @@ function _isBusyForQueueDrain(): boolean {
   return ext.currentTurnId !== null || ext.myRoomMeta?.working === true;
 }
 
+/** Plan/178 — the SDK persisted a user row. When it is one the app sent,
+ *  link its timestamp to the app's id, in memory and in the file. */
+function _linkOriginToRow(m: { timestamp?: unknown; content?: unknown }): void {
+  const id = takeOrigin(ext.messageOrigins, stringifyContent(m.content));
+  if (id === null) return;
+  const ref = resolveCurrentSessionFile(process.cwd());
+  rememberOrigin(ext.messageOrigins, ref?.path ?? null, _tsOf(m as BufferMsg), id, piperHomeDir());
+}
+
 function _normalizeSteerText(text: string): string {
   return text.trim();
 }
@@ -1321,6 +1335,20 @@ export function _getCachedPublicKeyForTest(): string | null {
 
 export function _setMessageBufferForTest(msgs: unknown[]): void {
   ext.messageBuffer = msgs as BufferMsg[];
+}
+
+/** Plan/178 — test-only: a view of the links this process holds. */
+export function _messageOriginsForTest(): {
+  pending: number;
+  byTs: ReadonlyMap<number, string>;
+} {
+  return { pending: ext.messageOrigins.pending.length, byTs: ext.messageOrigins.byTs };
+}
+
+/** Plan/178 — test-only: forget every link between app messages and rows
+ *  that this process holds, as a restart would. The durable file is kept. */
+export function _forgetOriginsForTest(): void {
+  ext.messageOrigins = createOriginState();
 }
 
 /** Test-only accessor: returns a defensive copy of the buffer. */
@@ -3474,6 +3502,9 @@ export function onMessageEnd(event: MessageEndEvent): void {
     // turn boundary.
     _bumpStatsUserMsgs();
     _maybeSuggestRefFromText(_contentText(m.content));
+    // Plan/178 — before the row reaches the buffer, so history can name
+    // the app message behind it.
+    _linkOriginToRow(m);
   }
   if (m.role === "assistant") {
     // Plan/149 — scan assistant rows too: the agent pastes PR links far more
@@ -6513,7 +6544,11 @@ async function _handleSessionSync(
     // paging available") rather than dangle a load-more affordance that
     // `loadMore` would no-op on (it guards on `nextBefore == null`).
     const max = _getSyncLimit();
-    const fallback = _mapAgentMessagesToEvents(ext.messageBuffer);
+    const fallback = _mapAgentMessagesToEvents(
+      ext.messageBuffer,
+      undefined,
+      resolveCurrentSessionFile(process.cwd())?.path ?? null,
+    );
     events = fallback.slice(-max);
     hasMore = false;
   }
@@ -6633,7 +6668,7 @@ async function _pageHistory(
         : [];
       const precedingUserId = streamed.precedingUserTs != null ? `sync_${streamed.precedingUserTs}` : undefined;
       return {
-        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId),
+        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId, ref?.path ?? null),
         hasMore: streamed.hasMore,
         nextBefore: streamed.nextBefore ? encodeCursor(streamed.nextBefore) : undefined,
       };
@@ -6705,7 +6740,11 @@ async function _pageHistory(
     }
   }
 
-  const events = _mapAgentMessagesToEvents(pageMsgs, precedingUserId);
+  const events = _mapAgentMessagesToEvents(
+    pageMsgs,
+    precedingUserId,
+    ref?.path ?? null,
+  );
 
   // Plan/158 — merge this session's agent_file refs into the page timeline.
   // Page span: [slots[startIdx].ts, slots[endIdx].ts) — lower bound inclusive
@@ -6774,6 +6813,9 @@ function _resetSessionForNew(inReplyTo: string): void {
   ext.historyIndex = null; // new session rotates to a new `.jsonl`; drop the cache
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/178 — another session, or none: forget the pending links and the
+  // map. The map is read back from the file when history is next served.
+  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems({ broadcast: true });
   ext.sessionStartedAt = Date.now();
@@ -6822,7 +6864,11 @@ function _imagesFromContent(content: unknown): WireImage[] {
  */
 export function _mapAgentMessagesToEvents(
   messages: BufferMsg[],
-  precedingUserId?: string,
+  precedingUserId: string | undefined,
+  // Plan/178 — resolved once by the caller: looking it up is a directory
+  // listing, and a page can hold hundreds of rows. Left out, the in-memory
+  // links are all that is read (tests call it that way).
+  sessionFile: string | null = null,
 ): SessionHistoryEvent[] {
   const events: SessionHistoryEvent[] = [];
   // Plan/128 (review C2) — seed with the user id immediately before this page
@@ -6855,6 +6901,11 @@ export function _mapAgentMessagesToEvents(
         text: stringifyContent(m.content),
       };
       if (images.length > 0) ev.images = images;
+      // Plan/178 — the app message this row came from, when it came from
+      // one. A phone that missed the echo learns from history that its
+      // message arrived.
+      const originId = lookupOrigin(ext.messageOrigins, sessionFile, ts, piperHomeDir());
+      if (originId) ev.origin_id = originId;
       events.push(ev);
     } else if (m.role === "assistant") {
       const content = Array.isArray(m.content) ? m.content : [];

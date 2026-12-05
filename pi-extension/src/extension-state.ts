@@ -34,6 +34,7 @@ import type { AcquiredLock } from "./session/cwd_lock.js";
 import type { FileIndex } from "./session/file_index.js";
 import type { ExtensionUiBridge } from "./extension_ui_bridge.js";
 import { MeshDeliveryRegistry } from "./session/mesh_delivery.js";
+import { createOriginState, type OriginState } from "./session/message_origins.js";
 import type { Ed25519Keypair } from "./pairing/crypto.js";
 import type { JournaledFrame, QueuedMessageItem, ThinkingLevel, WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
 import type { PlanUsage } from "./plan-usage.js";
@@ -248,6 +249,8 @@ export interface ExtensionState {
   lastConsumedSteerText: string | null;
   queuedItems: AndroidQueuedItem[];
   pendingFollowUps: PendingFollowUp[];
+  /** Plan/178 — the app id behind each persisted user row. */
+  messageOrigins: OriginState;
 
   // pi api + bridges
   pi: ExtensionAPI | null;
@@ -344,6 +347,7 @@ export const ext: ExtensionState = {
   lastConsumedSteerText: null,
   queuedItems: [],
   pendingFollowUps: [],
+  messageOrigins: createOriginState(),
 
   // pi api + bridges
   pi: null,
@@ -451,6 +455,7 @@ export function resetExtensionState(): void {
     lastConsumedSteerText: null,
     queuedItems: [],
     pendingFollowUps: [],
+    messageOrigins: createOriginState(),
     pi: null,
     extensionUiBridge: null,
     stopAutoListener: null,

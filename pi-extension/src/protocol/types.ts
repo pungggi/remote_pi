@@ -402,7 +402,18 @@ export type ErrorCode = KnownErrorCode | (string & {});
 export type SessionHistoryEvent =
   // Plan/30: `images` replayed in history so a re-sync rebuilds the image
   // bubble (the bytes live in `_messageBuffer`). Omitted on text-only inputs.
-  | { ts: number; type: "user_input"; id: string; text: string; images?: WireImage[] }
+  // Plan/178: `origin_id` is the id the app sent in its `user_message`, the
+  // one the echo carries. Absent for a row typed in the terminal or sent
+  // over RPC, and on every Pi before plan/178. Attached only when known,
+  // so the text-only path stays byte-identical.
+  | {
+      ts: number;
+      type: "user_input";
+      id: string;
+      text: string;
+      images?: WireImage[];
+      origin_id?: string;
+    }
   | {
       ts: number;
       type: "tool_request";

@@ -88,6 +88,29 @@ void main() {
     return out;
   }
 
+  test('plan/178: a history user row keeps the app id it names', () async {
+    final s = await setup('epk_origin');
+    s.ch.push(
+      SessionHistory(
+        inReplyTo: 'sync1',
+        sessionStartedAt: 1000,
+        events: const [
+          UserInputEvt(ts: 7, id: 'sync_7', originId: 'msg-9', text: 'do it'),
+        ],
+        eos: true,
+      ),
+    );
+    await _settle();
+
+    // Read back through fromJson, as a restart would.
+    final rows = msgs(s.epk).where((r) => r.role == MsgRole.user).toList();
+    expect(rows, hasLength(1));
+    expect(rows.single.id, 'sync_7', reason: 'the Pi\'s id is kept');
+    expect(rows.single.originId, 'msg-9');
+    s.conn.dispose();
+    s.sync.dispose();
+  });
+
   test('SINGLE-block turn: live stream + later history sync = exactly one row',
       () async {
     final s = await setup('epk_single');
