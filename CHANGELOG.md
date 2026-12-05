@@ -407,6 +407,24 @@ entries that mix app, relay or extension work stay under [Unreleased].
   - Not in this change: reaching a device other than the connected one,
     running app actions from the side, the manager room, embeddings, and
     the brain itself.
+- **History keeps the app's message id (plan/178)**: a message sent from
+  the side is confirmed by the Pi's echo, and the echo goes out the moment
+  the Pi accepts it. If the app was closed, or on another device, at that
+  moment, the echo was lost for good and the row stayed "in flight"
+  forever: the Pi names a stored message by time (`sync_<ts>`) and forgot
+  the app's id once the message left its queue.
+  - pi-extension: every accepted app message is linked to the row the SDK
+    persists for it, by text and never by a fallback that could hand a row
+    to the wrong message. The link outlives a restart in
+    `~/.pi/piper/message-origins.jsonl`, keyed by the session file, and
+    `session_history` carries it as `origin_id` on `user_input`. Ids are
+    unchanged, so nothing built on `sync_<ts>` moves, and an old app
+    ignores the field. Inert until an extension release ships it.
+  - app: a sent row is delivered when a history row names it, through the
+    room's transcript or through one ask sent to the room from the side
+    once the echo has had thirty seconds. The open room is not asked: the
+    app syncs it itself. A page that does not name the row is not an
+    answer; the row stays in flight and is never resent.
 - **Android (Termux) as a session host, stage A3 (plan/173)**: a phone can
   now be set up as an always-on host with one command. Before, the Termux
   setup was nine manual steps and nothing restarted the supervisor when it

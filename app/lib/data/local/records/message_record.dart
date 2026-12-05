@@ -110,6 +110,11 @@ class MessageRecord {
   /// not cleared by the steer-consumed lifecycle (unlike [steering]).
   final bool followUp;
 
+  /// Plan/178 — for a user row that came from history: the id the app sent
+  /// the message under, when the Pi remembers it. Null for every other
+  /// row, and from every Pi before plan/178.
+  final String? originId;
+
   /// Plan/32 - tokens reclaimed by a compaction (compaction rows only).
   final int? tokensBefore;
 
@@ -126,6 +131,7 @@ class MessageRecord {
     this.pending = false,
     this.steering = false,
     this.followUp = false,
+    this.originId,
     this.tokensBefore,
   });
 
@@ -143,6 +149,7 @@ class MessageRecord {
     bool? pending,
     bool? steering,
     bool? followUp,
+    String? originId,
   }) => MessageRecord(
     id: id,
     seq: seq ?? this.seq,
@@ -156,6 +163,7 @@ class MessageRecord {
     pending: pending ?? this.pending,
     steering: steering ?? this.steering,
     followUp: followUp ?? this.followUp,
+    originId: originId ?? this.originId,
     tokensBefore: tokensBefore,
   );
 
@@ -172,6 +180,7 @@ class MessageRecord {
     'pending': pending,
     if (steering) 'steering': true,
     if (followUp) 'followUp': true,
+    if (originId != null) 'origin_id': originId,
     if (tokensBefore != null) 'tokens_before': tokensBefore,
   };
 
@@ -201,6 +210,7 @@ class MessageRecord {
           ? MessageFile.fromJson(fileRaw.cast<String, dynamic>())
           : null,
       ts: DateTime.fromMillisecondsSinceEpoch((j['ts'] as num).toInt()),
+      originId: j['origin_id'] as String?,
       pending: (j['pending'] as bool?) ?? false,
       steering: (j['steering'] as bool?) ?? false,
       followUp: (j['followUp'] as bool?) ?? false,

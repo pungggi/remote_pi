@@ -2202,7 +2202,7 @@ class SyncService extends Service {
     var seq = 0;
     for (final e in events) {
       switch (e) {
-        case UserInputEvt(:final id, :final text, :final image):
+        case UserInputEvt(:final id, :final text, :final image, :final originId):
           out.add(
             MessageRecord(
               id: id,
@@ -2213,6 +2213,10 @@ class SyncService extends Service {
                   ? null
                   : MessageImage(data: image.data, mime: image.mime),
               ts: DateTime.fromMillisecondsSinceEpoch(e.ts),
+              // Plan/178 — kept, so that a sent delegation can be matched to
+              // this row, and so that a later merge can tell it from the
+              // echoed copy of the same message.
+              originId: originId,
             ),
           );
         case AgentMessageEvt(:final inReplyTo, :final id, :final text):

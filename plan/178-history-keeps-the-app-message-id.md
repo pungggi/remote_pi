@@ -117,6 +117,8 @@ known, so the text-only path stays byte-identical.
   - a text-only session produces events without the key.
 - `pnpm typecheck`, `pnpm test`, `pnpm build` green.
 
+**Met.**
+
 ### 2. App, confirm from history
 
 - `originId` on `UserInputEvt` and `MessageRecord`; the delivery
@@ -126,7 +128,13 @@ known, so the text-only path stays byte-identical.
   side check; a page without it leaves the row `sent`; the row is never
   sent again.
 
+**Met.**
+
 ### 3. App, one row per message
+
+**Not in the first PR.** It changes the transcript merge for every user,
+and the lost echo is fixed without it. It gets its own PR, or joins this
+one if review asks for it.
 
 - The re-key and the index alias.
 - **Acceptance**: echo row plus re-sync leaves one user row, under the
@@ -157,7 +165,8 @@ into its own PR if review wants it smaller.
 
 ## DoD
 
-- Steps 1 to 3 merged with their tests; step 4 reported by the owner.
+- Steps 1 to 2 merged with their tests, and step 3 in a PR of its own;
+  step 4 reported by the owner.
 - `PROTOCOL.md` documents the field and the compatibility row.
 - An extension release follows (owner's call), since the Pi half is inert
   until then.

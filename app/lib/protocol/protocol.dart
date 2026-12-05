@@ -2864,6 +2864,8 @@ sealed class SessionHistoryEvent {
         id: j['id'] as String,
         text: j['text'] as String,
         image: _firstImage(j['images']),
+        // Plan/178 — optional; an old Pi never sends it.
+        originId: j['origin_id'] as String?,
       ),
       'tool_request' => ToolRequestEvt(
         ts: ts,
@@ -2916,11 +2918,17 @@ class UserInputEvt extends SessionHistoryEvent {
   /// travel, so the bubble reconstructs on cold start / reconnect).
   final WireImage? image;
 
+  /// Plan/178 — the id the app sent this message under, when the Pi
+  /// remembers it. The same id the echo carries. Absent for a row typed in
+  /// the Pi's terminal, and from every Pi before plan/178.
+  final String? originId;
+
   const UserInputEvt({
     required super.ts,
     required this.id,
     required this.text,
     this.image,
+    this.originId,
   });
 }
 
