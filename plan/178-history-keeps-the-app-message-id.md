@@ -72,11 +72,17 @@ known, so the text-only path stays byte-identical.
 - **Keep it beyond a restart.** The history buffer is rebuilt from the
   session file, so the link lives in a file of the extension's own:
   `~/.pi/piper/message-origins.jsonl`, one appended line per accepted
-  message, `{ "session": <startedAt>, "ts": <row ts>, "id": "<app id>" }`.
+  message, `{ "session": "<session id>", "ts": <row ts>, "id": "<app id>" }`.
   It is loaded for the current session where `historyIndex` is reset, and
   forgotten with it (`_resetSessionForNew`). The SDK's session file is
   read, never written. A failed append is logged and costs only the id
   after the next restart.
+- **Keyed by the session id, not the session file.** The SDK tells
+  extensions about a row *before* it writes the session file, so for the
+  first row of a new session there is no file to key by. The id is known
+  since `session_start`, and the file is named after it. Found on the
+  device on 2026-12-05; 0.10.8 lost that first link. Lines written by
+  0.10.8 with the file path still count, since the path ends in the id.
 - **Emit.** `_mapAgentMessagesToEvents` sets `origin_id` on a user event
   when the row's `ts` is in the map.
 
@@ -114,6 +120,9 @@ known, so the text-only path stays byte-identical.
     the follow-up's row gets its own;
   - after a simulated restart (map cleared, file kept) the history still
     carries the id;
+  - the first row of a new session is written before any file on disk
+    names it, and a link held only in memory is not dropped by the first
+    read of the file;
   - a text-only session produces events without the key.
 - `pnpm typecheck`, `pnpm test`, `pnpm build` green.
 
@@ -152,6 +161,16 @@ into its own PR if review wants it smaller.
    `session_history` reply carries `origin_id` on that row.
 2. Queue a delegation to a room, close the app before the echo, reopen.
    The row turns `delivered` without opening that room.
+
+**Run on 2026-12-05 (Fold3, extension 0.10.8), driven over adb.** The
+install, a prompt that did not come from an app message adding no line,
+and the file surviving a restart all held. One defect: of two app messages
+to a brand-new session, the second had a line and the **first did not**.
+The SDK writes the session file only after it tells extensions about the
+row, so the first row of a new session had no file to key the link by. The
+link stayed in memory, and the first read of the file dropped it. Fixed by
+keying the record by the session id. Step 2 still needs an app build with
+the app half.
 
 ## Security notes
 

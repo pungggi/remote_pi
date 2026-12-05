@@ -20,7 +20,14 @@ import {
 } from "./message_origins.js";
 
 let home: string;
-const SESSION = "/pi/sessions/abc.jsonl";
+
+// The id the SDK gives a session; the file is named `<ts>_<id>.jsonl`.
+const SESSION = "01a24810-416b-7782-bd52-0da37efba2d6";
+const OTHER = "01a22ed9-47ab-74b9-b757-cd5bb2b3b96a";
+const SESSION_FILE =
+  "/home/.pi/agent/sessions/--home-source-rp178-check--/2026-12-05T21-15-54-605Z_" +
+  SESSION +
+  ".jsonl";
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "rp-origins-"));
@@ -87,10 +94,53 @@ describe("beyond a restart", () => {
     expect(lookupOrigin(second, SESSION, 1700000000001, home)).toBeUndefined();
   });
 
-  test("the file is read once per session file, and only its own lines", () => {
+  test("the first row of a new session is written before any file names it", () => {
+    // What the phone showed on 2026-12-05: the SDK tells extensions about a
+    // row before it writes the session file, so for the first row of a
+    // session there is no file yet. The link must not depend on one.
+    const state = createOriginState();
+    rememberOrigin(state, SESSION, 1796506340833, "cli_first", home);
+
+    expect(readFileSync(originsFilePath(home), "utf8")).toContain('"id":"cli_first"');
+    expect(
+      lookupOrigin(createOriginState(), SESSION, 1796506340833, home),
+    ).toBe("cli_first");
+  });
+
+  test("a line written by 0.10.8, keyed by file, still counts", () => {
+    writeFileSync(
+      originsFilePath(home),
+      [
+        JSON.stringify({ file: SESSION_FILE, ts: 1, id: "msg-old" }),
+        JSON.stringify({
+          file: `/home/.pi/agent/sessions/--x--/2026-12-02T10-00-00-000Z_${OTHER}.jsonl`,
+          ts: 1,
+          id: "msg-other",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const state = createOriginState();
+    expect(lookupOrigin(state, SESSION, 1, home)).toBe("msg-old");
+    expect(lookupOrigin(state, OTHER, 1, home)).toBe("msg-other");
+  });
+
+  test("a link made with no session id is not dropped by the first read", () => {
+    const state = createOriginState();
+    rememberOrigin(state, null, 5, "msg-ram", home);
+    // A later row with a session id reads the file for the first time.
+    rememberOrigin(state, SESSION, 6, "msg-6", home);
+
+    expect(lookupOrigin(state, SESSION, 5, home), "still there after the read").toBe("msg-ram");
+    expect(lookupOrigin(state, SESSION, 6, home)).toBe("msg-6");
+    // It was never written, so another process does not have it.
+    expect(lookupOrigin(createOriginState(), SESSION, 5, home)).toBeUndefined();
+  });
+
+  test("the file is read once per session, and only its own lines", () => {
     const writer = createOriginState();
     rememberOrigin(writer, SESSION, 1, "msg-1", home);
-    rememberOrigin(writer, "/pi/sessions/other.jsonl", 2, "msg-other", home);
+    rememberOrigin(writer, OTHER, 2, "msg-other", home);
 
     const fresh = createOriginState();
     expect(fresh.loadedFor).toBeNull();
@@ -99,7 +149,7 @@ describe("beyond a restart", () => {
 
     // Written behind this process's back after it has read the file.
     writeFileSync(originsFilePath(home), readFileSync(originsFilePath(home), "utf8")
-      + JSON.stringify({ file: SESSION, ts: 3, id: "msg-late" }) + "\n");
+      + JSON.stringify({ session: SESSION, ts: 3, id: "msg-late" }) + "\n");
 
     // Already read for this session: not read again, so not seen.
     expect(lookupOrigin(fresh, SESSION, 3, home)).toBeUndefined();
@@ -107,8 +157,8 @@ describe("beyond a restart", () => {
     expect(lookupOrigin(createOriginState(), SESSION, 3, home)).toBe("msg-late");
 
     // Another session: its own lines, and only those.
-    expect(lookupOrigin(fresh, "/pi/sessions/other.jsonl", 2, home)).toBe("msg-other");
-    expect(lookupOrigin(fresh, "/pi/sessions/other.jsonl", 1, home)).toBeUndefined();
+    expect(lookupOrigin(fresh, OTHER, 2, home)).toBe("msg-other");
+    expect(lookupOrigin(fresh, OTHER, 1, home)).toBeUndefined();
   });
 
   test("a missing file is empty, not an error, and is not retried", () => {
@@ -126,7 +176,7 @@ describe("beyond a restart", () => {
     expect(state.loadedFor, "a transient fault must not be final").toBeNull();
 
     rmSync(path, { recursive: true });
-    writeFileSync(path, `${JSON.stringify({ file: SESSION, ts: 1, id: "msg-1" })}\n`);
+    writeFileSync(path, `${JSON.stringify({ session: SESSION, ts: 1, id: "msg-1" })}\n`);
     expect(lookupOrigin(state, SESSION, 1, home)).toBe("msg-1");
     expect(state.loadedFor).toBe(SESSION);
   });
@@ -134,15 +184,15 @@ describe("beyond a restart", () => {
   test("a torn last line is skipped; the lines before it still count", () => {
     const path = originsFilePath(home);
     writeFileSync(path, [
-      JSON.stringify({ file: SESSION, ts: 1, id: "msg-1" }),
-      '{"file":"' + SESSION + '","ts":2,"id":"msg-tor',
+      JSON.stringify({ session: SESSION, ts: 1, id: "msg-1" }),
+      '{"session":"' + SESSION + '","ts":2,"id":"msg-tor',
     ].join("\n") + "\n");
 
     const state = createOriginState();
     expect(lookupOrigin(state, SESSION, 1, home)).toBe("msg-1");
   });
 
-  test("the file holds ids and times, never text", () => {
+  test("the file holds ids, times and a session id, never text", () => {
     const state = createOriginState();
     rememberOrigin(state, SESSION, 1, "msg-1", home);
     trackOrigin(state, "msg-2", "these words must not be written");
@@ -153,7 +203,7 @@ describe("beyond a restart", () => {
   });
 });
 
-describe("with no session file", () => {
+describe("with no session id", () => {
   test("the link is kept in memory only, and still found", () => {
     const state = createOriginState();
     rememberOrigin(state, null, 5, "msg-1", home);

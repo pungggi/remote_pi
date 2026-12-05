@@ -1175,12 +1175,13 @@ function _isBusyForQueueDrain(): boolean {
 }
 
 /** Plan/178 — the SDK persisted a user row. When it is one the app sent,
- *  link its timestamp to the app's id, in memory and in the file. */
+ *  link its timestamp to the app's id, in memory and in the file. Keyed by
+ *  the session id: the SDK writes the session file only after this event,
+ *  so for the first row of a session there is no file to look up yet. */
 function _linkOriginToRow(m: { timestamp?: unknown; content?: unknown }): void {
   const id = takeOrigin(ext.messageOrigins, stringifyContent(m.content));
   if (id === null) return;
-  const ref = resolveCurrentSessionFile(process.cwd());
-  rememberOrigin(ext.messageOrigins, ref?.path ?? null, _tsOf(m as BufferMsg), id, piperHomeDir());
+  rememberOrigin(ext.messageOrigins, ext.piSessionId, _tsOf(m as BufferMsg), id, piperHomeDir());
 }
 
 function _normalizeSteerText(text: string): string {
@@ -6547,7 +6548,7 @@ async function _handleSessionSync(
     const fallback = _mapAgentMessagesToEvents(
       ext.messageBuffer,
       undefined,
-      resolveCurrentSessionFile(process.cwd())?.path ?? null,
+      ext.piSessionId,
     );
     events = fallback.slice(-max);
     hasMore = false;
@@ -6668,7 +6669,7 @@ async function _pageHistory(
         : [];
       const precedingUserId = streamed.precedingUserTs != null ? `sync_${streamed.precedingUserTs}` : undefined;
       return {
-        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId, ref?.path ?? null),
+        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId, ext.piSessionId),
         hasMore: streamed.hasMore,
         nextBefore: streamed.nextBefore ? encodeCursor(streamed.nextBefore) : undefined,
       };
@@ -6743,7 +6744,7 @@ async function _pageHistory(
   const events = _mapAgentMessagesToEvents(
     pageMsgs,
     precedingUserId,
-    ref?.path ?? null,
+    ext.piSessionId,
   );
 
   // Plan/158 — merge this session's agent_file refs into the page timeline.
@@ -6865,10 +6866,10 @@ function _imagesFromContent(content: unknown): WireImage[] {
 export function _mapAgentMessagesToEvents(
   messages: BufferMsg[],
   precedingUserId: string | undefined,
-  // Plan/178 — resolved once by the caller: looking it up is a directory
-  // listing, and a page can hold hundreds of rows. Left out, the in-memory
-  // links are all that is read (tests call it that way).
-  sessionFile: string | null = null,
+  // Plan/178 — the session the rows belong to. Known since session_start,
+  // unlike the session file, which the SDK writes only after the first row.
+  // Left out, the in-memory links are all that is read (tests call it so).
+  sessionId: string | null = null,
 ): SessionHistoryEvent[] {
   const events: SessionHistoryEvent[] = [];
   // Plan/128 (review C2) — seed with the user id immediately before this page
@@ -6904,7 +6905,7 @@ export function _mapAgentMessagesToEvents(
       // Plan/178 — the app message this row came from, when it came from
       // one. A phone that missed the echo learns from history that its
       // message arrived.
-      const originId = lookupOrigin(ext.messageOrigins, sessionFile, ts, piperHomeDir());
+      const originId = lookupOrigin(ext.messageOrigins, sessionId, ts, piperHomeDir());
       if (originId) ev.origin_id = originId;
       events.push(ev);
     } else if (m.role === "assistant") {
