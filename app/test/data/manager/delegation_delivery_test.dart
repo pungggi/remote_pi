@@ -594,6 +594,31 @@ void main() {
       await _until(() => byId(r.row)?.state == DelegationState.delivered);
     });
 
+    test('the grace period ends on its own: a pass opens with no other change',
+        () async {
+      final room = link.room!;
+      link.setLive('pc', 'relay');
+      final row = await _row(queue, 'ask in good time');
+      delivery = DelegationDelivery(
+        queue: queue,
+        link: link,
+        boxes: LocalBoxes(),
+        historyAfter: const Duration(milliseconds: 200),
+      );
+      await delivery.runNow();
+      expect(byId(row)?.state, DelegationState.sent);
+      expect(room.asked, isEmpty, reason: 'the echo has its chance first');
+
+      // Nothing else changes: no queue write, no connection event. An app
+      // that just restarted with a stale row can sit like this for hours.
+      await _until(() => room.asking);
+      room.historyFor(
+        room.asked.single.msg.id,
+        sentJson.replaceAll('WIRE', byId(row)?.wireId ?? ''),
+      );
+      await _until(() => byId(row)?.state == DelegationState.delivered);
+    });
+
     test('a row is not asked again before the cooldown', () async {
       final room = link.room!;
       final r = await sentAndUnanswered('lost in the post');
