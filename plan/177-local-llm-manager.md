@@ -266,9 +266,12 @@ addressed to the row's room, without moving the user's active session.
 - **Not started at boot.** Nothing can call the API before the brain
   exists, so the app opens no socket until setup starts it (slice 3).
 - **Bounded input.** A body over 256 KiB is refused (`413`). Past the cap
-  the server keeps reading and discarding up to 16 MiB, so a mistaken
-  caller can finish writing and still read its answer. Beyond that it
-  drops the connection.
+  the server reads the rest and throws it away, so a mistaken caller
+  finishes writing and reads its answer on a connection it can still use.
+  Cancelling the read instead would make dart:io drop the connection on
+  the spot, and the caller would get nothing at all. The bound is time,
+  not bytes: a caller still streaming ten seconds after the server began
+  reading is cut off, with the refusal on record in the audit log.
 
 ### UX
 
@@ -414,13 +417,18 @@ fake relay). Reaching other devices, and a refusal answered by the relay,
 **Acceptance**: no token is `401`; every built route answers; an unknown
 route is `404` and leaves an audit line; a needs-confirmation route does
 nothing until approved, and a success that skipped the card is refused;
-the server is bound to `127.0.0.1`. **Met** (exercised over a real socket).
+the server is bound to `127.0.0.1`; a body past the cap gets its `413` on
+a connection that then answers the next request, and a caller that never
+stops is cut off at the time limit. **Met** (exercised over a real socket).
 
 ### 2.5 — Manager UI
 
 - Pinned manager room, dispatch cards with deep links, the degradation
   strip (shown as "front desk only" until slice 3), the overlay entry, and
   the card that answers `ApiConfirmation`.
+- The screen waits for `ManagerService.ready` before it shows the queue.
+  When `loadError` is set, the saved rows are missing and it says so.
+  It never shows "nothing saved" to someone who has saved rows.
 
 **Acceptance**: a delegation shows a card that opens the right room; the
 strip is visible whenever the brain is offline; widget tests for both.

@@ -53,6 +53,21 @@ class _Inventory implements InventorySource {
   void changed() => _changes.add(null);
 }
 
+/// A queue whose first load fails, as it would over a broken box. It
+/// works from then on, so the service can be seen going on.
+class _BrokenQueue extends DelegationQueue {
+  _BrokenQueue(super.boxes);
+
+  bool _failNext = true;
+
+  @override
+  Future<void> load() {
+    if (!_failNext) return super.load();
+    _failNext = false;
+    throw StateError('box is closed');
+  }
+}
+
 void main() {
   late Directory tempDir;
   late _Inventory inventory;
@@ -102,6 +117,48 @@ void main() {
     expect(entry?.id, 'q1');
     // A dark room is still a target: the row waits, it is not refused.
     expect(entry?.state, DelegationState.queued);
+  });
+
+  test('a failed first load is visible, and the service goes on', () async {
+    manager.dispose();
+    manager = ManagerService(
+      queue: _BrokenQueue(LocalBoxes()),
+      inventory: inventory,
+      now: () => _now,
+    );
+
+    await manager.ready;
+    expect(manager.loadError, isA<StateError>());
+    expect(manager.queue.entries, isEmpty);
+
+    // Nothing saved is there, but new work is still taken.
+    final s = await manager.submit('tell relay to add a /health endpoint');
+    expect(s.intent, ManagerIntent.delegate);
+    expect(manager.queue.entries, hasLength(1));
+    expect(
+      manager.loadError,
+      isA<StateError>(),
+      reason: 'later work does not hide what went wrong',
+    );
+  });
+
+  test('ready waits until the saved rows are there', () async {
+    // Saved by an earlier run of the app, through a queue this service
+    // never saw.
+    final earlier = DelegationQueue(LocalBoxes());
+    await earlier.enqueue(text: 'tell relay to run the tests', queuedAt: _now);
+
+    manager.dispose();
+    manager = ManagerService(
+      queue: DelegationQueue(LocalBoxes()),
+      inventory: inventory,
+      now: () => _now,
+    );
+
+    await manager.ready;
+    expect(manager.loadError, isNull);
+    expect(manager.queue.entries.single.text, 'tell relay to run the tests');
+    expect((await manager.ledger()).single.delegation.id, 'q1');
   });
 
   test('an ambiguous sentence is handed back un-routed and nothing is stored',

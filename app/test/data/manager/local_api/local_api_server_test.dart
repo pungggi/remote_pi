@@ -95,6 +95,115 @@ Future<List<String>> _auditTrail() async {
   ];
 }
 
+
+/// Sends a POST to /queue with [bodyBytes] bytes of filler, on a plain
+/// socket: the wire is then seen as sent, with no client pooling and no
+/// retry. [announced] is the content length claimed; larger than what is
+/// sent, it is a caller that never finishes.
+Future<Socket> _postFiller(
+  int port,
+  String token,
+  int bodyBytes, {
+  int? announced,
+}) async {
+  final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+  socket.write(
+    'POST /queue HTTP/1.1\r\n'
+    'Host: 127.0.0.1\r\n'
+    'Authorization: Bearer $token\r\n'
+    'Content-Type: text/plain\r\n'
+    'Content-Length: ${announced ?? bodyBytes}\r\n\r\n',
+  );
+  socket.add(List<int>.filled(bodyBytes, 0x78));
+  await socket.flush();
+  return socket;
+}
+
+/// Collects what a socket sends, so a test can wait for whole replies
+/// one after the other without cancelling the subscription in between.
+class _Tap {
+  _Tap(Socket socket) {
+    socket.listen(
+      _bytes.addAll,
+      onError: (Object error) {
+        _ended = true;
+        _wake();
+      },
+      onDone: () {
+        _ended = true;
+        _wake();
+      },
+    );
+  }
+
+  final _bytes = <int>[];
+  bool _ended = false;
+  void Function()? _waiting;
+
+  void _wake() {
+    final waiting = _waiting;
+    _waiting = null;
+    waiting?.call();
+  }
+
+  /// What has arrived, once [ready] holds for it or the connection has
+  /// ended. Throws after [limit] when neither has happened.
+  Future<List<int>> until(
+    bool Function(List<int> bytes) ready, {
+    Duration limit = const Duration(seconds: 5),
+  }) async {
+    final watch = Stopwatch()..start();
+    while (!ready(_bytes) && !_ended) {
+      if (watch.elapsed >= limit) throw TimeoutException('socket silent', limit);
+      final here = Completer<void>();
+      _waiting = here.complete;
+      await here.future.timeout(limit - watch.elapsed, onTimeout: () {});
+    }
+    return _bytes;
+  }
+}
+
+/// How many whole HTTP/1.1 replies are in [bytes]. A reply ends at its
+/// content length or, when it is chunked, at its last chunk.
+int _replies(List<int> bytes) {
+  var count = 0;
+  var at = 0;
+  while (true) {
+    final head = _find(bytes, '\r\n\r\n', at);
+    if (head < 0) return count;
+    final headers = latin1.decode(bytes.sublist(at, head)).toLowerCase();
+    final length =
+        RegExp(r'\ncontent-length:\s*(\d+)').firstMatch('\n$headers')?.group(1);
+    final bodyStart = head + 4;
+    int? end;
+    if (length != null) {
+      final last = bodyStart + int.parse(length);
+      if (last <= bytes.length) end = last;
+    } else {
+      final last = _find(bytes, '\r\n0\r\n\r\n', head);
+      if (last >= 0) end = last + 7;
+    }
+    if (end == null) return count;
+    count++;
+    at = end;
+  }
+}
+
+int _find(List<int> bytes, String needle, int from) {
+  final wanted = latin1.encode(needle);
+  for (var i = from; i + wanted.length <= bytes.length; i++) {
+    var same = true;
+    for (var j = 0; j < wanted.length; j++) {
+      if (bytes[i + j] != wanted[j]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return i;
+  }
+  return -1;
+}
+
 void main() {
   late Directory tempDir;
   late _Inventory inventory;
@@ -304,7 +413,7 @@ void main() {
       expect(_body(array)['error'], 'invalid_json');
     });
 
-    test('a body over the cap is cut off and refused', () async {
+    test('a body over the cap is refused', () async {
       final huge = 'x' * (LocalApiServer.maxBodyBytes + 1);
       final reply = await _call(base, 'POST', '/queue', token: token, raw: huge);
       expect(reply.status, 413);
@@ -460,33 +569,86 @@ void main() {
     });
   });
 
-  group('a caller that will not stop', () {
-    test('is cut off at the ceiling, and the server keeps serving', () async {
-      final lowCeiling = LocalApiServer(
-        manager: manager,
-        audit: audit,
-        tokens: store,
-        discardLimitBytes: 32 * 1024,
-      );
-      final port = await lowCeiling.start(port: 0);
-      addTearDown(lowCeiling.stop);
-      final uri = Uri.parse('http://127.0.0.1:$port');
+  group('a caller that sends too much', () {
+    const overCap = LocalApiServer.maxBodyBytes + 1;
 
-      // Twice the ceiling. The server stops reading and answers 413; a
-      // caller still mid-write may see a closed connection instead.
-      final payload = 'x' * (64 * 1024);
-      Object outcome;
-      try {
-        outcome =
-            (await _call(uri, 'POST', '/queue', token: token, raw: payload)).status;
-      } on IOException catch (e) {
-        outcome = e.runtimeType;
-      }
-      expect(outcome, anyOf(413, SocketException, HttpException));
+    LocalApiServer impatient() => LocalApiServer(
+          manager: manager,
+          audit: audit,
+          tokens: store,
+          bodyTimeout: const Duration(milliseconds: 300),
+        );
 
-      // Nothing is stored, and the next request is answered normally.
+    test('gets a 413 it can read, and nothing is stored', () async {
+      final reply = await _call(base, 'POST', '/queue', token: token, raw: 'x' * overCap);
+
+      expect(reply.status, 413);
+      expect(_body(reply)['error'], 'body_too_large');
       expect(manager.queue.entries, isEmpty);
-      expect((await _call(uri, 'GET', '/status', token: token)).status, 200);
+      expect(
+        await _auditTrail(),
+        contains('POST /queue refused body_too_large 413'),
+      );
+    });
+
+    test('is answered on a connection it can still use', () async {
+      final socket = await _postFiller(base.port, token, overCap);
+      addTearDown(socket.destroy);
+      final tap = _Tap(socket);
+
+      final first = latin1.decode(await tap.until((b) => _replies(b) >= 1));
+      expect(first, startsWith('HTTP/1.1 413'));
+      expect(first, contains('body_too_large'));
+
+      // The same connection. It was not dropped, so the caller can go on.
+      socket.write(
+        'GET /status HTTP/1.1\r\n'
+        'Host: 127.0.0.1\r\n'
+        'Authorization: Bearer $token\r\n\r\n',
+      );
+      await socket.flush();
+      final both = latin1.decode(await tap.until((b) => _replies(b) >= 2));
+      expect(both.substring(first.length), startsWith('HTTP/1.1 200'));
+    });
+
+    test('one that never stops is cut off at the time limit', () async {
+      final server = impatient();
+      final port = await server.start(port: 0);
+      addTearDown(server.stop);
+
+      // Past the cap, and it says far more is coming. None is.
+      final socket = await _postFiller(port, token, overCap, announced: overCap * 4);
+      addTearDown(socket.destroy);
+      final watch = Stopwatch()..start();
+      await _Tap(socket).until((_) => false);
+
+      // The connection ended, and did not hang.
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      expect(
+        await _auditTrail(),
+        contains('POST /queue refused body_too_large 413'),
+      );
+      final next = await _call(
+        Uri.parse('http://127.0.0.1:$port'),
+        'GET',
+        '/status',
+        token: token,
+      );
+      expect(next.status, 200);
+    });
+
+    test('one without a token is cut off the same way', () async {
+      final server = impatient();
+      final port = await server.start(port: 0);
+      addTearDown(server.stop);
+
+      final socket = await _postFiller(port, 'not-the-token', overCap, announced: overCap * 4);
+      addTearDown(socket.destroy);
+      final watch = Stopwatch()..start();
+      await _Tap(socket).until((_) => false);
+
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      expect(await _auditTrail(), contains('POST /queue refused unauthorized 401'));
     });
   });
 

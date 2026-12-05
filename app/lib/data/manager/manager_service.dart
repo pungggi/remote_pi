@@ -65,13 +65,7 @@ class ManagerService extends Service {
   })  : _queue = queue,
         _inventory = inventory,
         _now = now ?? DateTime.now {
-    unawaited(
-      queue.load().catchError(
-        (Object error) {
-          debugPrint('[manager] could not load the delegation queue: $error');
-        },
-      ),
-    );
+    _ready = _load();
     _queueSub = queue.changes.listen((_) => unawaited(_pushLedger()));
     _inventorySub = inventory.changes.listen((_) => unawaited(_pushLedger()));
   }
@@ -79,6 +73,29 @@ class ManagerService extends Service {
   final DelegationQueue _queue;
   final InventorySource _inventory;
   final DateTime Function() _now;
+  late final Future<void> _ready;
+  Object? _loadError;
+
+  /// Waits for the saved queue to have been read once. Never fails: a
+  /// failed load shows up in [loadError] instead. Every screen that shows
+  /// the queue or the ledger waits for this, so it never shows "nothing
+  /// saved" to someone who has saved rows.
+  Future<void> get ready => _ready;
+
+  /// Why the saved rows are missing, when the first load failed. The
+  /// service goes on: new rows are still taken, sent and dropped. Only
+  /// what was saved before is not there, and a screen says so instead of
+  /// showing an empty queue.
+  Object? get loadError => _loadError;
+
+  Future<void> _load() async {
+    try {
+      await _queue.load();
+    } on Object catch (e) {
+      _loadError = e;
+      debugPrint('[manager] could not load the delegation queue: $e');
+    }
+  }
 
   final _ledgerController = StreamController<List<LedgerRow>>.broadcast();
   late final StreamSubscription<List<DelegationEntry>> _queueSub;

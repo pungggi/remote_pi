@@ -226,7 +226,7 @@ class LocalApiServer extends Service {
     required ApiAuditLog audit,
     required ApiTokenStore tokens,
     this.confirmationTimeout = const Duration(minutes: 2),
-    this.discardLimitBytes = kDefaultDiscardLimitBytes,
+    this.bodyTimeout = kDefaultBodyTimeout,
     @visibleForTesting List<ApiRoute> additionalRoutes = const [],
   }) : _auditLog = audit,
        _tokens = tokens,
@@ -240,14 +240,18 @@ class LocalApiServer extends Service {
   /// filling the phone's memory.
   static const int maxBodyBytes = 256 * 1024;
 
-  /// Default for [discardLimitBytes].
-  static const int kDefaultDiscardLimitBytes = 16 * 1024 * 1024;
+  /// Default for [bodyTimeout].
+  static const kDefaultBodyTimeout = Duration(seconds: 10);
 
-  /// Past the cap the server keeps reading and discarding, so a caller
-  /// that made a mistake can finish writing and still read its 413. At
-  /// this many bytes it gives up and drops the connection instead: a
-  /// local app must not be able to stream at it forever.
-  final int discardLimitBytes;
+  /// How long a body may take to arrive, counted from the moment the
+  /// server starts reading it.
+  ///
+  /// One rule for a caller that sends too much. Past [maxBodyBytes] the
+  /// rest is read to its end and thrown away, so a caller that made a
+  /// mistake finishes writing and reads its 413 on a connection it can
+  /// still use. A caller still streaming when this runs out is cut off
+  /// instead: a local app must not be able to stream at it forever.
+  final Duration bodyTimeout;
 
   final ApiAuditLog _auditLog;
   final ApiTokenStore _tokens;
@@ -403,16 +407,25 @@ class LocalApiServer extends Service {
     final presented = _bearer(header);
     final token = await _tokens.token();
     if (presented == null || !apiTokensMatch(presented, token)) {
-      // Refuse before reading anything the caller sent.
-      await request.drain<void>();
+      // Refuse before looking at anything the caller sent. The body is
+      // still read to its end, within [bodyTimeout], so a caller that
+      // made a mistake can finish and read its refusal.
+      await _discard(request);
       return _Outcome.refused(401, 'unauthorized');
     }
 
     var body = const <String, dynamic>{};
     if (_hasBody(method)) {
-      final bytes = await _readBody(request);
-      if (bytes == null) return _Outcome.refused(413, 'body_too_large');
-      final decoded = _decodeObject(bytes);
+      final Map<String, dynamic>? decoded;
+      switch (await _readBody(request)) {
+        case _BodyStopped():
+          // A caller that finished writing reads this. One that was cut
+          // off cannot: its connection is already gone, and the audit
+          // line is what says it was refused.
+          return _Outcome.refused(413, 'body_too_large');
+        case _BodyRead(:final bytes):
+          decoded = _decodeObject(bytes);
+      }
       if (decoded == null) return _Outcome.refused(400, 'invalid_json');
       body = decoded;
     }
@@ -483,7 +496,7 @@ class LocalApiServer extends Service {
       response.status,
       response.body,
       decision,
-      error is String ? error : null,
+      reason: error is String ? error : null,
     );
   }
 
@@ -534,21 +547,64 @@ class LocalApiServer extends Service {
       method == 'PATCH' ||
       method == 'DELETE';
 
-  /// The request body; null when it exceeds [maxBodyBytes], or when the
-  /// caller went past [discardLimitBytes] and was cut off.
+  /// The request body, or the limit that stopped the reading.
   ///
-  /// Past the cap the body is read and thrown away rather than abandoned:
-  /// a caller that is still writing could never finish otherwise, and
-  /// would never get to read its 413.
-  Future<Uint8List?> _readBody(HttpRequest request) async {
+  /// Past [maxBodyBytes] the rest is read to its end and thrown away,
+  /// not abandoned. Cancelling the body instead would make dart:io drop
+  /// the connection on the spot (cancelling marks the body "closing" in
+  /// `http_parser.dart`, and the connection is then destroyed), so the
+  /// caller would get no 413 at all. Read to the end, it gets one, on a
+  /// connection it can still use.
+  ///
+  /// [bodyTimeout] is the bound on that. A caller still streaming when
+  /// it runs out is cut off: the reading stops, dart:io drops the
+  /// connection, and no reply can follow. The audit line is the record.
+  Future<_BodyOutcome> _readBody(HttpRequest request) async {
     final builder = BytesBuilder(copy: false);
     var total = 0;
-    await for (final chunk in request) {
+    final arrived = await _readToEnd(request, (chunk) {
       total += chunk.length;
       if (total <= maxBodyBytes) builder.add(chunk);
-      if (total > discardLimitBytes) return null;
+    });
+    if (!arrived) return const _BodyStopped(_BodyLimit.stalled);
+    if (total > maxBodyBytes) return const _BodyStopped(_BodyLimit.tooLarge);
+    return _BodyRead(builder.takeBytes());
+  }
+
+  /// Throws a body away without looking at it: for a caller refused
+  /// before it sent anything worth reading.
+  Future<void> _discard(HttpRequest request) async {
+    await _readToEnd(request, (_) {});
+  }
+
+  /// Hands every chunk of the body to [take] until the body ends or
+  /// [bodyTimeout] runs out. False when it ran out: the reading has been
+  /// stopped by then, and with it the connection.
+  ///
+  /// A subscription rather than `await for`, so that a timeout can stop
+  /// the reading from outside the loop, by cancelling it.
+  Future<bool> _readToEnd(
+    HttpRequest request,
+    void Function(Uint8List chunk) take,
+  ) async {
+    final ended = Completer<void>();
+    final subscription = request.listen(
+      take,
+      onError: (Object error, StackTrace stackTrace) {
+        if (!ended.isCompleted) ended.completeError(error, stackTrace);
+      },
+      onDone: () {
+        if (!ended.isCompleted) ended.complete();
+      },
+      cancelOnError: true,
+    );
+    try {
+      await ended.future.timeout(bodyTimeout);
+      return true;
+    } on TimeoutException {
+      await subscription.cancel();
+      return false;
     }
-    return total > maxBodyBytes ? null : builder.takeBytes();
   }
 
   /// An empty body is an empty object. Anything that is not a JSON object
@@ -607,6 +663,34 @@ class _Matched {
   const _Matched(this.route, this.params);
 }
 
+/// What reading a request body ended with.
+sealed class _BodyOutcome {
+  const _BodyOutcome();
+}
+
+/// The whole body, within [LocalApiServer.maxBodyBytes].
+final class _BodyRead extends _BodyOutcome {
+  const _BodyRead(this.bytes);
+
+  final Uint8List bytes;
+}
+
+/// Reading stopped before the end, and why.
+final class _BodyStopped extends _BodyOutcome {
+  const _BodyStopped(this.limit);
+
+  final _BodyLimit limit;
+}
+
+enum _BodyLimit {
+  /// Read to the end, past [LocalApiServer.maxBodyBytes].
+  tooLarge,
+
+  /// Not read to the end: the caller was still streaming when
+  /// [LocalApiServer.bodyTimeout] ran out.
+  stalled,
+}
+
 class _Outcome {
   final int status;
   final Object? body;
@@ -620,18 +704,20 @@ class _Outcome {
   const _Outcome(
     this.status,
     this.body,
-    this.decision, [
+    this.decision, {
     this.reason,
     this.allow,
-  ]);
+  });
 
-  factory _Outcome.refused(int status, String reason, {String? allow}) =>
-      _Outcome(
+  /// A refusal with the standard error body. Not const: the body is
+  /// built here.
+  _Outcome.refused(int status, String reason, {String? allow})
+    : this(
         status,
         _errorBody(reason),
         ApiDecision.refused,
-        reason,
-        allow,
+        reason: reason,
+        allow: allow,
       );
 }
 

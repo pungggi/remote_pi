@@ -31,7 +31,9 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     secure storage, `401` without it, `404` for anything not on the
     whitelist. It reads status, ledger, queue and audit, queues a
     delegation, and drops one only after an in-app confirmation. Every
-    request is audited before it is answered. It is registered but not
+    request is audited before it is answered. A body over 256 KiB is
+    refused with a `413` the caller can still read; one that never stops
+    sending is cut off after ten seconds. It is registered but not
     started: nothing can call it before the brain exists.
   - Two new durable boxes, `delegation_queue` and `manager_audit`. Both are
     additive: nothing existing changes shape, and opening creates them.
