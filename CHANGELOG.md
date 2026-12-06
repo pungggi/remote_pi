@@ -109,15 +109,26 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
-- **pi-extension: the first message of a new session keeps its `origin_id`
-  across a restart (plan/178)**. 0.10.8 linked the Pi's stored row to the
-  app's message id by the session *file*. The SDK tells extensions about a
-  row before it writes that file, so for the first row of a brand-new
-  session there was no file yet: the link stayed in memory, and the first
-  read of the file dropped it. Found on a device on 2026-12-05, where of
-  two app messages to a new session only the second got a line in
-  `message-origins.jsonl`. The record is now keyed by the session *id*,
-  known since `session_start`. Lines written by 0.10.8 still count.
+## [0.10.9] - 2026-12-06
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **The first message of a new session keeps its `origin_id` across a
+  restart (plan/178)**. 0.10.8 linked the Pi's stored row to the app's
+  message id by the session *file*. The SDK tells extensions about a row
+  before it writes that file, so for the first row of a brand-new session
+  there was no file yet: the link stayed in memory, and the first read of
+  the file dropped it. Found on a device on 2026-12-05, where of two app
+  messages to a new session only the second got a line in
+  `message-origins.jsonl`.
+  - **Now**: the record is keyed by the session *id*, known since
+    `session_start` and the part the session file is named after. Verified
+    on the same device: the first message of a new session gets its line,
+    and its timestamp equals the row the Pi persisted.
+  - **Compat**: lines written by 0.10.8, keyed by file path, still count.
 
 ## [0.10.8] - 2026-12-05
 
