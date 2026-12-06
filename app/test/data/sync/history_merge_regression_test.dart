@@ -232,4 +232,101 @@ void main() {
     s.conn.dispose();
     s.sync.dispose();
   });
+
+  group('plan/178 step 3: one row per message', () {
+    /// The echo of a message we sent, then the history that names it under
+    /// the Pi's id. [now] is the Pi's timestamp of the row.
+    void echoedThenHistory(
+      _FakeChannel ch,
+      String syncId,
+      int now, {
+      UserMessageStreamingBehavior? as,
+      bool echo = true,
+    }) {
+      if (echo) {
+        ch.push(UserInput(id: 'u1', text: 'frage', streamingBehavior: as));
+      }
+      ch.push(
+        SessionHistory(
+          inReplyTo: syncId,
+          sessionStartedAt: 1000,
+          events: [
+            UserInputEvt(ts: now, id: 'sync_$now', originId: 'u1', text: 'frage'),
+          ],
+          eos: true,
+        ),
+      );
+    }
+
+    List<MessageRecord> users(String epk) =>
+        msgs(epk).where((r) => r.role == MsgRole.user).toList();
+
+    test('an echoed user row and the history row that names it are one row',
+        () async {
+      final s = await setup('epk_one_row');
+      echoedThenHistory(s.ch, 'sync1', DateTime.now().millisecondsSinceEpoch);
+      await _settle();
+
+      expect(users(s.epk), hasLength(1), reason: 'one message, one row');
+      expect(users(s.epk).single.id, startsWith('sync_'),
+          reason: "under the Pi's id, as every re-sync will name it");
+      expect(users(s.epk).single.originId, 'u1', reason: 'and still naming ours');
+      s.conn.dispose();
+      s.sync.dispose();
+    });
+
+    test('a consumed steer still finds the row by the app id', () async {
+      final s = await setup('epk_steer_alias');
+      echoedThenHistory(s.ch, 'sync1', DateTime.now().millisecondsSinceEpoch,
+          as: UserMessageStreamingBehavior.steer);
+      await _settle();
+      expect(users(s.epk).single.steering, isTrue,
+          reason: 'the local copy is kept: it has the flag');
+
+      s.ch.push(SteerConsumed(id: 'u1'));
+      await _settle();
+      expect(users(s.epk), hasLength(1));
+      expect(users(s.epk).single.steering, isFalse,
+          reason: 'found through the alias, not by a second row');
+      s.conn.dispose();
+      s.sync.dispose();
+    });
+
+    test('the merge is remembered across a restart', () async {
+      final s = await setup('epk_restart');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      echoedThenHistory(s.ch, 'sync1', now,
+          as: UserMessageStreamingBehavior.steer);
+      await _settle();
+      expect(users(s.epk), hasLength(1));
+
+      // The app restarts: a new service over the same box, a new connection,
+      // then the same page again, with no echo this time.
+      s.sync.dispose();
+      final ch2 = _FakeChannel();
+      final again = SyncService(s.conn, LocalBoxes());
+      s.conn.adopt(
+        ch2,
+        PeerRecord(
+          remoteEpk: s.epk,
+          sessionName: 'Pi',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
+      await _settle();
+      echoedThenHistory(ch2, 'sync2', now, echo: false);
+      await _settle();
+
+      expect(users(s.epk), hasLength(1), reason: 'still one row');
+      // The alias came back with the index: a consumed steer still finds it.
+      expect(users(s.epk).single.steering, isTrue);
+      ch2.push(SteerConsumed(id: 'u1'));
+      await _settle();
+      expect(users(s.epk).single.steering, isFalse,
+          reason: 'the alias is rebuilt when the index loads');
+      s.conn.dispose();
+      again.dispose();
+    });
+  });
 }

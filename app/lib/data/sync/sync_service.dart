@@ -1997,6 +1997,43 @@ class SyncService extends Service {
         final mapKey = _key(row.role, row.id);
         final existingSeq = _idToSeq[mapKey];
         if (existingSeq == null) {
+          // Plan/178 step 3 — a history user row that names one of ours IS
+          // that message. The local copy is the richer one (steer and
+          // follow-up flags, the echo's time, an image), so it is kept and
+          // moved under the Pi's id: the id every later re-sync names, so
+          // the row is recognised instead of appended again. Our own id
+          // stays as its alias, because a consumed steer looks the row up by
+          // it. Before this, the echoed row and the re-synced one were two
+          // bubbles of one message, and a pending send was never confirmed
+          // by history.
+          if (row.role == MsgRole.user) {
+            final originId = row.originId;
+            final oursSeq = originId == null
+                ? null
+                : _idToSeq[_key(MsgRole.user, originId)];
+            final oursRaw = oursSeq == null ? null : box.get(oursSeq);
+            final ours = oursRaw == null
+                ? null
+                : MessageRecord.fromJson(_coerce(oursRaw));
+            if (ours != null && oursSeq != null) {
+              if (ours.pending) _pendingSendTimers.remove(originId!)?.cancel();
+              _idToSeq[mapKey] = oursSeq;
+              await box.put(
+                oursSeq,
+                ours
+                    .copyWith(
+                      id: row.id,
+                      originId: originId,
+                      pending: false,
+                      // Plan/172 — a row the echo never reached takes the
+                      // Pi's time from history: one clock per transcript.
+                      ts: ours.pending ? row.ts : null,
+                    )
+                    .toJson(),
+              );
+              continue;
+            }
+          }
           // Plan/145 (verification round) — text that was live-streamed sits
           // in the box under a throwaway `agent_<uuid>` id (finalize rows are
           // per-segment; history rows are per-block with amsg ids / legacy
@@ -2371,6 +2408,13 @@ class SyncService extends Service {
         final seq = (k as num).toInt();
         final r = MessageRecord.fromJson(_coerce(box.get(k)));
         _idToSeq[_key(r.role, r.id)] = seq;
+        // Plan/178 step 3 — a row moved under the Pi's id keeps our id as an
+        // alias (see _applyHistory), so a consumed steer still finds it.
+        // Never over a real row that carries that id.
+        final originId = r.originId;
+        if (originId != null) {
+          _idToSeq.putIfAbsent(_key(MsgRole.user, originId), () => seq);
+        }
         _nextSeq = math.max(_nextSeq, seq + 1);
         // Re-arm the no-echo backstop for any pending row this session owns, so
         // a bubble persisted across an app restart / quick session-switch is

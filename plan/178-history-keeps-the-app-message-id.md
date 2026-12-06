@@ -141,15 +141,27 @@ known, so the text-only path stays byte-identical.
 
 ### 3. App, one row per message
 
-**Not in the first PR.** It changes the transcript merge for every user,
-and the lost echo is fixed without it. It gets its own PR, or joins this
-one if review asks for it.
+**Its own PR.** It changes the transcript merge for every user, and the
+lost echo was fixed without it.
 
 - The re-key and the index alias.
 - **Acceptance**: echo row plus re-sync leaves one user row, under the
   history id; `steer_consumed` and follow-up flags still find the row by
-  the app id; the index survives a restart. The two existing tests get a
-  real `sync_` id and still pass.
+  the app id, also after a restart; the index survives a restart. The
+  plan/128 test that fed an impossible event gets a real `sync_` id and
+  asserts the truth.
+
+**Met.** Each half has a test that fails without it: with the merge
+disabled four tests fail, with the alias not rebuilt exactly the restart
+test does.
+
+Two limits, stated rather than hidden:
+
+- **Twins already stored are left alone.** The merge never deletes on a
+  same-session sync (plan 128), and un-deleting history is how earlier
+  bugs were made. Collapsing them would be a separate, deliberate cleanup.
+- **A message whose history row carries no `origin_id` still twins.** That
+  is every message synced by a Pi before 0.10.9.
 
 Each step lands as its own commit, and each new test is shown to fail
 with its fix reverted. Step 3 touches the plan 128 merge and may be split

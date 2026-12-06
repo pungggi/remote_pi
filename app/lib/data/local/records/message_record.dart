@@ -139,6 +139,7 @@ class MessageRecord {
   /// time: only the Pi's echo passes it (replacing the optimistic send time),
   /// so it follows the usual `?? this` rule.
   MessageRecord copyWith({
+    String? id,
     int? seq,
     String? text,
     MessageImage? image,
@@ -151,7 +152,7 @@ class MessageRecord {
     bool? followUp,
     String? originId,
   }) => MessageRecord(
-    id: id,
+    id: id ?? this.id,
     seq: seq ?? this.seq,
     role: role,
     text: text ?? this.text,
