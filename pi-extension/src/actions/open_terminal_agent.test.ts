@@ -35,6 +35,11 @@ vi.mock("./agent_models.js", () => ({ agyModelIds: vi.fn(), listAgyModels: vi.fn
 
 import { handleOpenTerminal, AGY_TMUX_SIZE } from "./open_terminal.js";
 import { TERMUX_DAEMON_SCRUB } from "./termux.js";
+
+/** The tail every command has carried since issue #142: a failing program
+ *  keeps its pane open instead of taking the error away with it. */
+const HOLD =
+  '; rc=$?; if [ "$rc" -ne 0 ]; then echo "Exit code $rc. This pane closes in 10 minutes."; sleep 600; fi';
 import { agyModelIds } from "./agent_models.js";
 import type { ClientMessage, ServerMessage } from "../protocol/types.js";
 
@@ -106,7 +111,7 @@ describe("handleOpenTerminal with an agent (plan/173)", () => {
       "room-1",
       "-c",
       expect.stringContaining(worktreeFolderOf(PROJ)),
-      `${TERMUX_DAEMON_SCRUB}; pi`,
+      `${TERMUX_DAEMON_SCRUB}; pi${HOLD}`,
     ]);
     expect(sent[0]).toMatchObject({
       type: "open_terminal_result",
@@ -229,7 +234,7 @@ describe("handleOpenTerminal with an agent (plan/173)", () => {
       model_id: "gemini-4-neon-high",
     });
     // The display provider the app sent never reaches the command line.
-    expect(tmuxArgs?.at(-1)).toBe(`${TERMUX_DAEMON_SCRUB}; remote-pi agy --model gemini-4-neon-high`);
+    expect(tmuxArgs?.at(-1)).toBe(`${TERMUX_DAEMON_SCRUB}; remote-pi agy --model gemini-4-neon-high${HOLD}`);
     expect(tmuxArgs).toEqual(expect.arrayContaining(["-x", String(AGY_TMUX_SIZE.cols), "-y", String(AGY_TMUX_SIZE.rows)]));
     expect(sent[0]).toMatchObject({ ok: true, method: "tmux", message: expect.stringContaining("remote-pi agy") });
   });
@@ -241,7 +246,7 @@ describe("handleOpenTerminal with an agent (plan/173)", () => {
       cwd: PROJ,
       agent: "agy",
     });
-    expect(tmuxArgs?.at(-1)).toBe(`${TERMUX_DAEMON_SCRUB}; remote-pi agy`);
+    expect(tmuxArgs?.at(-1)).toBe(`${TERMUX_DAEMON_SCRUB}; remote-pi agy${HOLD}`);
   });
 
   test("Pi with a model runs `pi --model provider/id`, sized by the first attach", async () => {
@@ -252,7 +257,7 @@ describe("handleOpenTerminal with an agent (plan/173)", () => {
       provider: "zai",
       model_id: "glm-5.3-flash",
     });
-    expect(tmuxArgs?.at(-1)).toBe(`${TERMUX_DAEMON_SCRUB}; pi --model zai/glm-5.3-flash`);
+    expect(tmuxArgs?.at(-1)).toBe(`${TERMUX_DAEMON_SCRUB}; pi --model zai/glm-5.3-flash${HOLD}`);
     expect(tmuxArgs).not.toContain("-x");
     expect(agyModelIds).not.toHaveBeenCalled();
   });

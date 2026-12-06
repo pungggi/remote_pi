@@ -94,6 +94,32 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **"Start session" never opens a conversation twice, and keeps a failed
+  start readable** (issue #142, the three items left open after 0.10.7).
+  - **Refuses a second writer.** Before a terminal opens, the device daemon
+    asks the local mesh which Pi is live in that folder. The start is refused
+    when a live Pi's room carries the same stored session id as the tile.
+    It is refused as well when either id is unknown: with no stored id
+    (`pi --continue`), or a live Pi that registered none, the start could
+    reopen the conversation that is running. A live Pi with a known,
+    different id is left alone. The reply names the session that is open.
+    On 2026-11-27 the owner's `demo` tile put two Pi processes on one
+    conversation file this way.
+  - **Prunes dead and duplicate ids.** A stored id with no transcript under
+    its folder is dropped from rooms that are not live, so the next start
+    continues the folder's latest conversation instead of resuming an id
+    that points at nothing. Of two rooms sharing one id, only the live
+    session's room keeps it. A live room keeps an id without a file, because
+    Pi writes the transcript with the first message. The sweep runs on every
+    start and covers the whole registry.
+  - **Keeps a failed pane readable.** On a phone, a program that exits
+    non-zero prints its exit code and its pane stays for ten minutes, so the
+    reason can be read after `tmux attach -t <room>`. Before, the error left
+    with the pane. A normal quit still ends the tmux session at once.
+  - **Logged**: `registry-pruned` and `start-session refused` lines next to
+    the `start-session` line in `ext-<room>.log`.
+  - **Fail-open**: when the broker does not answer, the start proceeds as
+    before and the log says so.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local

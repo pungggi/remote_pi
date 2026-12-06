@@ -133,6 +133,7 @@ import { SAFE_MODEL_TOKEN } from "./protocol/types.js";
 import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWorktree, createWorktree, openTerminalTab, startModelProblem } from "./actions/open_terminal.js";
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
+import type { LivePeer } from "./actions/start_guard.js";
 import { handleDeviceInfo } from "./actions/device_info.js";
 import { listAgyModels } from "./actions/agent_models.js";
 import { buildAgentCommand } from "./actions/launch.js";
@@ -1895,6 +1896,20 @@ function _relayLog(roomId: string | null | undefined, event: string, detail = ""
   } catch {
     // Observability only — never break the relay path on an unwritable home.
   }
+}
+
+/**
+ * Issue #142 — the local roster for "Start session": every Pi live on this
+ * host with its folder and assigned name. Cross-PC peers are left out: they
+ * cannot hold a conversation file on this device. No mesh of our own yet is
+ * an empty roster, not an error.
+ */
+async function _liveLocalPeers(): Promise<LivePeer[]> {
+  if (!ext.meshNode) return [];
+  const infos = await ext.meshNode.listPeerInfos();
+  return infos
+    .filter((p) => p.pc === undefined)
+    .map(({ address, cwd, name }) => ({ address, cwd, name }));
 }
 
 function _probeBroadcast(msg: ServerMessage): void {
@@ -6385,7 +6400,13 @@ export function _routeClientMessageFrom(
     // stored Pi session (plan/152, issue #149). No new worktree, no pin.
     // Issue #149 — every start leaves one line in this session's ext log.
     case "start_session_request":
-      void handleStartSession(sender, msg, (event, detail) => _relayLog(ext.myRoomId, event, detail));
+      void handleStartSession(
+        sender,
+        msg,
+        (event, detail) => _relayLog(ext.myRoomId, event, detail),
+        // Issue #142 — the local roster, for the second-writer check.
+        { livePeers: () => _liveLocalPeers() },
+      );
       break;
     // Plan/173 — the paired device describes itself (host class, terminal
     // kind, startable agents, version) for the app's start sheet.

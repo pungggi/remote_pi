@@ -13,12 +13,23 @@ vi.mock("./cwd_policy.js", () => ({
   remoteCwdAllowed: vi.fn(() => true),
 }));
 
-vi.mock("../rooms.js", () => ({
+// `roomIdFor` is pinned; `roomIdForCwd` stays real, the second-writer check
+// compares folders with it (issue #142).
+vi.mock("../rooms.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../rooms.js")>()),
   roomIdFor: vi.fn(() => "room-1"),
 }));
 
 vi.mock("../session/rooms_registry.js", () => ({
   readRoomsRegistry: vi.fn(() => new Map()),
+  clearSessionIds: vi.fn(() => []),
+}));
+
+// Issue #142 — the guard asks whether a stored id still has a transcript. The
+// tests' ids are invented, so by default every file "exists"; a pruning test
+// says otherwise. Never the real session folder of the machine running them.
+vi.mock("../session/file_index.js", () => ({
+  sessionFileExists: vi.fn(() => true),
 }));
 
 vi.mock("./open_terminal.js", async (importOriginal) => ({
@@ -29,7 +40,8 @@ vi.mock("./open_terminal.js", async (importOriginal) => ({
 
 import { handleStartSession } from "./start_session.js";
 import { roomIdFor } from "../rooms.js";
-import { readRoomsRegistry } from "../session/rooms_registry.js";
+import { readRoomsRegistry, clearSessionIds } from "../session/rooms_registry.js";
+import { sessionFileExists } from "../session/file_index.js";
 import { openTerminalTab, roomForFolder } from "./open_terminal.js";
 import type { ClientMessage, ServerMessage } from "../protocol/types.js";
 
@@ -353,5 +365,107 @@ describe("handleStartSession visible terminal resume", () => {
       "start-session failed",
       "room=room-1 cwd=/x stored_id=no command=pi --continue error=boom",
     );
+  });
+
+  // Issue #142, second face (2026-11-27 22:51): the `demo` tile's room held
+  // the id of a conversation that was already running in Termux. The handler
+  // started a second Pi on the same conversation file.
+  test("a conversation that is already open elsewhere is refused; nothing is started", async () => {
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", STORED]));
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+    const livePeers = vi.fn(async () => [{ address: "/x@worker", cwd: "/x", name: "worker" }]);
+
+    await handleStartSession(s as any, {
+      type: "start_session_request", id: "already-open", cwd: "/x",
+    } as StartMsg, log, { livePeers });
+    await flush();
+
+    expect(livePeers).toHaveBeenCalledTimes(1);
+    expect(openTerminalTab).not.toHaveBeenCalled();
+    expect(s.sent).toEqual([{
+      type: "start_session_result",
+      in_reply_to: "already-open",
+      ok: false,
+      room_id: "room-1",
+      message: expect.stringContaining("already open"),
+    }]);
+    expect(log).toHaveBeenCalledWith(
+      "start-session refused",
+      "cwd=/x live_in_folder=1 peer=/x@worker pruned=0",
+    );
+  });
+
+  // Issue #142, first face (2026-11-27 22:42): the stored id's conversation
+  // file had been deleted. The registry kept the dead id forever.
+  test("a stored id with no transcript is pruned, and the folder's latest session is continued", async () => {
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", STORED]));
+    vi.mocked(sessionFileExists).mockReturnValue(false);
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+
+    await handleStartSession(s as any, {
+      type: "start_session_request", id: "dead-id", cwd: "/x",
+    } as StartMsg, log);
+    await flush();
+
+    expect(clearSessionIds).toHaveBeenCalledWith(["room-1"]);
+    expect(openTerminalTab).toHaveBeenCalledWith("/x", "pi --continue", { newWindow: true, sessionName: "room-1" });
+    expect(s.sent[0]).toMatchObject({
+      ok: true,
+      message: "Opened terminal — continuing the latest Pi session in this folder.",
+    });
+    expect(log).toHaveBeenCalledWith("registry-pruned", "room=room-1 reason=no-file");
+  });
+
+  test("a live session keeps an id that has no transcript yet", async () => {
+    // Opened but never messaged, then still running: no file, but not dead.
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", STORED]));
+    vi.mocked(sessionFileExists).mockReturnValue(false);
+    const log = vi.fn();
+    // roomIdFor is mocked to one value for every room, so the live Pi shares
+    // "room-1": this start is the live conversation itself.
+    const livePeers = async () => [{ address: "/x@worker", cwd: "/x", name: "worker" }];
+
+    await handleStartSession(fakeSender() as any, {
+      type: "start_session_request", id: "fresh-live", cwd: "/x",
+    } as StartMsg, log, { livePeers });
+    await flush();
+
+    expect(clearSessionIds).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalledWith("registry-pruned", expect.anything());
+  });
+
+  test("a roster lookup that fails does not block the start", async () => {
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+    const livePeers = vi.fn(async () => {
+      throw new Error("broker down");
+    });
+
+    await handleStartSession(s as any, {
+      type: "start_session_request", id: "broker-down", cwd: "/x",
+    } as StartMsg, log, { livePeers });
+    await flush();
+
+    expect(openTerminalTab).toHaveBeenCalledTimes(1);
+    expect(s.sent[0]).toMatchObject({ ok: true });
+    expect(log).toHaveBeenCalledWith("live-peers", "lookup-failed error=broker down");
+  });
+
+  test("AGY holds no Pi conversation, so it is not guarded", async () => {
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const livePeers = vi.fn(async () => [{ address: "/x@worker", cwd: "/x", name: "worker" }]);
+
+    await handleStartSession(fakeSender() as any, {
+      type: "start_session_request", id: "agy", cwd: "/x", agent: "agy",
+    } as StartMsg, () => {}, { livePeers });
+    await flush();
+
+    expect(livePeers).not.toHaveBeenCalled();
+    expect(openTerminalTab).toHaveBeenCalledTimes(1);
   });
 });
