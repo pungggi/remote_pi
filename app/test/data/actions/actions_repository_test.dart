@@ -300,49 +300,178 @@ void main() {
   });
 
   group('ActionsRepository — failure modes', () {
-    test('compact() throws "offline" when no channel adopted yet', () async {
+    // Issue #154 — a dispatch with no channel no longer throws "offline" at
+    // once: it waits for the link. The wait is shortened here to stay fast.
+    test('with no channel it waits for the link, then names the cause', () async {
+      final ch = _FakeChannel();
+      final cm = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: _FakeStorage(),
+      );
+      final repo = ActionsRepository(
+        cm,
+        offlineGrace: const Duration(milliseconds: 30),
+      );
+      // No adopt — status is StatusNoPeer.
+      await expectLater(
+        repo.compact(),
+        throwsA(
+          isA<ActionFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('Not connected'),
+          ),
+        ),
+      );
+      expect(ch.sent, isEmpty);
+      repo.dispose();
+      cm.dispose();
+    });
+
+    test('issue #154: a dispatch with no channel waits, then sends on the channel that came back', () async {
+      final ch = _FakeChannel();
+      final cm = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: _FakeStorage(),
+        emitDebounce: Duration.zero,
+      );
+      // The action timeout is SHORTER than the time spent offline: it must
+      // only start once there is a channel to send on.
+      final repo = ActionsRepository(
+        cm,
+        timeout: const Duration(milliseconds: 60),
+        offlineGrace: const Duration(seconds: 5),
+      );
+
+      final pending = repo.compact();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(ch.sent, isEmpty); // nothing went out while offline
+
+      cm.adopt(
+        ch,
+        const PeerRecord(
+          remoteEpk: 'epk_actions',
+          sessionName: 'pi',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(ch.sent, hasLength(1));
+      final sent = ch.sent.single as SessionCompact;
+      ch.push(
+        ActionOk(
+          inReplyTo: sent.id,
+          action: ActionName.sessionCompact,
+          rawAction: 'session_compact',
+        ),
+      );
+      // Resolves, although the offline time exceeded the action timeout.
+      await pending;
+      repo.dispose();
+      cm.dispose();
+    });
+
+    test('issue #154: a request is never sent to another session than the one it was made on', () async {
+      final ch = _FakeChannel();
+      final cm = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: _FakeStorage(),
+        emitDebounce: Duration.zero,
+      );
+      final repo = ActionsRepository(cm);
+
+      final pending = repo.compact();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // The user moves to another room while the link is down.
+      cm.switchRoom('elsewhere');
+      // Attach the expectation before the link returns: the failure is thrown
+      // the moment it does, and an unlistened Future would report it as
+      // an unhandled error.
+      final expectation = expectLater(
+        pending,
+        throwsA(
+          isA<ActionFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('another session'),
+          ),
+        ),
+      );
+      cm.adopt(
+        ch,
+        const PeerRecord(
+          remoteEpk: 'epk_actions',
+          sessionName: 'pi',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
+      await expectation;
+      expect(ch.sent, isEmpty);
+      repo.dispose();
+      cm.dispose();
+    });
+
+    // Found by `chat_page_appbar_test` ("A Timer is still pending"): a view
+    // model there dispatches while offline inside a try/catch and the test
+    // disposes the repository a moment later.
+    test('a repository disposed mid-wait ends the wait: "cancelled", nothing sent', () async {
       final ch = _FakeChannel();
       final cm = ConnectionManager(
         factory: (_, _) async => ch,
         storage: _FakeStorage(),
       );
       final repo = ActionsRepository(cm);
-      // No adopt — status is StatusNoPeer.
-      expect(
-        () => repo.compact(),
-        throwsA(
-          isA<ActionFailure>().having((e) => e.message, 'message', 'offline'),
-        ),
-      );
-      repo.dispose();
-      cm.dispose();
-    });
 
-    test('pending action fails with "disconnected" on channel drop', () async {
-      final s = await _setup();
-      final future = s.repo.compact();
-      await Future<void>.delayed(const Duration(milliseconds: 1));
-      await s.cm.disconnect();
-      expect(
-        () => future,
+      final pending = repo.compact();
+      final expectation = expectLater(
+        pending,
         throwsA(
           isA<ActionFailure>().having(
             (e) => e.message,
             'message',
-            'disconnected',
+            'cancelled',
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      repo.dispose();
+      // Long before the 5 s grace: the wait ended with the repository.
+      await expectation.timeout(const Duration(seconds: 1));
+      expect(ch.sent, isEmpty);
+      cm.dispose();
+    });
+
+    test('pending action fails with a readable message on channel drop', () async {
+      final s = await _setup();
+      final future = s.repo.compact();
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      await s.cm.disconnect();
+      await expectLater(
+        future,
+        throwsA(
+          isA<ActionFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('Connection lost'),
           ),
         ),
       );
       s.cm.dispose();
     });
 
-    test('pending action times out when no reply arrives', () async {
+    test('pending action times out with a flagged failure that names the peer', () async {
       final s = await _setup(timeout: const Duration(milliseconds: 30));
       final future = s.repo.compact();
-      expect(
-        () => future,
+      await expectLater(
+        future,
         throwsA(
-          isA<ActionFailure>().having((e) => e.message, 'message', 'timeout'),
+          isA<ActionFailure>()
+              .having((e) => e.message, 'message', contains('No answer'))
+              .having((e) => e.message, 'message', contains('pi'))
+              // Issue #144 — the flag a repair keys off, not the wording.
+              .having((e) => e.timedOut, 'timedOut', isTrue),
         ),
       );
       s.cm.dispose();
