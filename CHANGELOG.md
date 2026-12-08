@@ -94,19 +94,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **pi-extension: a room reports the model it runs, not the configured
-  default.** Found on a phone with app 1.6.7: the room said
-  `ornith-coder:latest`, the global default, while pi itself answered
-  `strata/qwen4-35b` to every command it ran.
-  - A headless Pi does not know its model at connect, so the extension
-    guessed the configured default. The correction at the first turn ran
-    only when nothing had been announced, and the guess made that false
-    for the life of the room.
-  - A session that was resumed, or started on another model (`--model`,
-    `PI_MODEL`), is corrected from the SDK's live model at its first turn,
-    provider included, on the normal path and on the pre-runtime path.
-  - No change for a daemon on its default, a model picked in the app, or a
-    one-turn override: the live model then equals the announced one.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
@@ -122,6 +109,28 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+## [0.10.10] - 2026-12-08
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **A room reports the model it runs, not the configured default.** Found
+  on a phone with app 1.6.7: the room said `ornith-coder:latest`, the
+  global default, while pi itself answered `strata/qwen4-35b` to every
+  command it ran.
+  - **Before**: a headless Pi does not know its model at connect, so the
+    extension guessed the configured default. The correction at the first
+    turn ran only when nothing had been announced, and the guess made that
+    false for the life of the room.
+  - **Now**: a session that was resumed, or started on another model
+    (`--model`, `PI_MODEL`), is corrected from the SDK's live model at its
+    first turn, provider included, on the normal path and on the
+    pre-runtime path.
+  - **Compat**: nothing on the wire changes. No change for a daemon on its
+    default, a model picked in the app, or a one-turn override.
+
 ## [0.10.9] - 2026-12-06
 
 Release of the extension only (`pi-extension`). The app keeps its own
