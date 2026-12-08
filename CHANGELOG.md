@@ -94,18 +94,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **pi-extension: a room shows its model from the first moment when the
-  session was started with one.** 0.10.10 corrects the model at the first
-  turn; until then a room showed the configured default, because a headless
-  Pi only learns its model from the SDK when a turn starts. The supervisor
-  knows the exact model before the process exists, and now hands it to the
-  child (`REMOTE_PI_START_MODEL`), which the extension announces at connect.
-  - The turn-start correction of 0.10.10 stays, for a session resumed on
-    another model.
-  - A child started without a model inherits nothing: a value left in the
-    supervisor's own environment is removed.
-  - **Needs the supervisor on this version too.** An old supervisor starts
-    children without the model, and they behave as 0.10.10.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
@@ -121,6 +109,27 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+## [0.10.11] - 2026-12-08
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **A room shows its model from the first moment when the session was
+  started with one.** 0.10.10 corrects the model at the first turn; until
+  then a room showed the configured default, because a headless Pi only
+  learns its model from the SDK when a turn starts. The supervisor knows
+  the exact model before the process exists, and now hands it to the child
+  (`REMOTE_PI_START_MODEL`), which the extension announces at connect.
+  - **Now**: a session the app starts with a model (plans 124 and 173) is
+    announced with that model at connect, not at its first turn.
+  - **Compat**: the turn-start correction of 0.10.10 stays, for a session
+    resumed on another model. Nothing on the wire changes.
+  - **Rollout**: the supervisor hands the model over, so it has to run this
+    version too. A supervisor that still runs an older version starts
+    children without the model, and they behave as 0.10.10.
+
 ## [0.10.10] - 2026-12-08
 
 Release of the extension only (`pi-extension`). The app keeps its own
