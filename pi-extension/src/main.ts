@@ -45,6 +45,7 @@ import { type Ed25519Keypair } from "./pairing/crypto.js";
 import { buildQRUri, qrSession, renderQRAscii, clampPairTtlMs, TOKEN_TTL_MS } from "./pairing/qr.js";
 import { piperHomeDir, readRoomsRegistry, upsertRoom, upsertRoomMeta, type RoomsRegistryEntry } from "./session/rooms_registry.js";
 import { createOriginState, lookupOrigin, rememberOrigin, takeOrigin, trackOrigin } from "./session/message_origins.js";
+import { readStartModel } from "./session/start_model.js";
 import {
   applyRefWithPrecedence,
   ghPrViewRef,
@@ -4238,9 +4239,13 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
         // Plan/156 — remember the provider id (drives the plan-usage probe).
         if (typeof live.provider === "string" && live.provider) ext.currentProvider = live.provider;
       } else {
+        // The model the supervisor started this Pi with is exact and known
+        // before the first turn (`REMOTE_PI_START_MODEL`). Prefer it to the
+        // configured default, which is only a guess; see session/start_model.ts.
+        const startModel = readStartModel();
         const sm = SettingsManager.create(cwd);
-        const provider = sm.getDefaultProvider();
-        const modelId = sm.getDefaultModel();
+        const provider = startModel?.provider ?? sm.getDefaultProvider();
+        const modelId = startModel?.id ?? sm.getDefaultModel();
         // Plan/156 — even without a live model, the configured default
         // provider tells the probe what account to read.
         ext.currentProvider = provider ?? null;

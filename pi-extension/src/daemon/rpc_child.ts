@@ -384,6 +384,37 @@ export function rpcSpawnArgs(
   ];
 }
 
+/**
+ * The environment a daemon child is spawned with: the parent's, the caller's
+ * extras, then the mandatory marker, the inline config, and the exact model
+ * the session was started with.
+ *
+ * `REMOTE_PI_START_MODEL` is the same `provider/id` that rides `--model`. A
+ * headless Pi does not learn its model from the SDK until the first turn, so
+ * without it the extension can only announce the configured default until
+ * then (see `session/start_model.ts`).
+ */
+export function rpcChildEnv(
+  opts: RpcChildOptions,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    ...opts.env,
+    // Mandatory marker: `_cmdRoot` in index.ts can use this to bail early if
+    // local config is missing (no wizard in RPC mode).
+    REMOTE_PI_DAEMON: "1",
+    // Inject the daemon config inline so the child needs no config file.
+    ...(opts.config ? { REMOTE_PI_DIRECT_CONFIG: JSON.stringify(opts.config) } : {}),
+  };
+  // The exact model the session was started with. Set only when there is
+  // one: a value inherited from the parent's environment belongs to another
+  // process and must not pass for this session's.
+  if (opts.model) env.REMOTE_PI_START_MODEL = opts.model;
+  else delete env.REMOTE_PI_START_MODEL;
+  return env;
+}
+
 export class RpcChild extends EventEmitter {
   private child: ChildProcess | null = null;
   private _state: DaemonState = "stopped";
@@ -449,15 +480,7 @@ export class RpcChild extends EventEmitter {
     // On Windows and Termux `prefixArgs` carries pi's cli.js (node is spawned
     // directly); on other POSIX systems it is empty and `command` is `pi` itself.
     const args = [...piTarget.prefixArgs, ...rpcSpawnArgs(this.opts.extensionPath, sessionName, useContinue, this.opts.model)];
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...this.opts.env,
-      // Mandatory daemon marker — `_cmdRoot` in index.ts can use this to
-      // bail early if local config is missing (no wizard in RPC mode).
-      REMOTE_PI_DAEMON: "1",
-      // Inject the daemon config inline so the child needs no config file.
-      ...(this.opts.config ? { REMOTE_PI_DIRECT_CONFIG: JSON.stringify(this.opts.config) } : {}),
-    };
+    const env: NodeJS.ProcessEnv = rpcChildEnv(this.opts);
 
     const child = spawn(piTarget.command, args, {
       cwd: this.opts.cwd,

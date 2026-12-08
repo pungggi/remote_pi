@@ -94,6 +94,18 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **pi-extension: a room shows its model from the first moment when the
+  session was started with one.** 0.10.10 corrects the model at the first
+  turn; until then a room showed the configured default, because a headless
+  Pi only learns its model from the SDK when a turn starts. The supervisor
+  knows the exact model before the process exists, and now hands it to the
+  child (`REMOTE_PI_START_MODEL`), which the extension announces at connect.
+  - The turn-start correction of 0.10.10 stays, for a session resumed on
+    another model.
+  - A child started without a model inherits nothing: a value left in the
+    supervisor's own environment is removed.
+  - **Needs the supervisor on this version too.** An old supervisor starts
+    children without the model, and they behave as 0.10.10.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
