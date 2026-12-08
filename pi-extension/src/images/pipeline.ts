@@ -702,10 +702,20 @@ function pushTabDocument(
   const filledBytes = Buffer.from(filled, "utf8");
   try {
     writeFileSync(cachePath, filledBytes, { mode: 0o600 });
-    try { chmodSync(cachePath, 0o600); } catch {}
   } catch (err) {
     const msg = fsErrorDetail(err);
     return showFileError(`could not write the TAB sheet cache file: ${msg}`, rawPath);
+  }
+  // Belt-and-braces: `mode` only applies at creation and is masked by umask,
+  // so re-assert 0600. Non-fatal (the 0700 cache dir already restricts
+  // access) — logged, never silent.
+  try {
+    chmodSync(cachePath, 0o600);
+  } catch (chmodErr) {
+    console.warn(
+      `[remote-pi] tab: could not chmod 0600 ${cachePath} (non-fatal): ` +
+        `${chmodErr instanceof Error ? chmodErr.message : String(chmodErr)}`,
+    );
   }
   let mtimeMs: number;
   try {
