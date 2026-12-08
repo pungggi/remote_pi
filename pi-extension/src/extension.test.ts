@@ -2311,6 +2311,10 @@ describe("multi-channel broadcast (W2D)", () => {
     _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
 
     harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
+    // The SDK starts the run before its first turn: agent_start is what bumps
+    // the run generation, and with it protects this run's turn id from the
+    // previous run's end-of-run timer (which clears dead ids).
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
     harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
     await new Promise<void>((r) => setImmediate(r));
     const sendsBeforeA = relayRef.current!.send.mock.calls.length;
@@ -2332,6 +2336,7 @@ describe("multi-channel broadcast (W2D)", () => {
 
     sendUserMessage.mockClear();
     harness.handler("input")({ type: "input", text: "primary 2", source: "interactive" });
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
     harness.handler("turn_start")({ type: "turn_start", turnIndex: 1, timestamp: 1 });
     await new Promise<void>((r) => setImmediate(r));
     const sendsBeforeB = relayRef.current!.send.mock.calls.length;
@@ -2911,6 +2916,113 @@ describe("multi-channel broadcast (W2D)", () => {
       id: "msg-followup-idle",
       streaming_behavior: "followUp",
     });
+  });
+
+  test("a turn typed in the terminal that ends while no app is attached does not leave the room busy", async () => {
+    // Found on a phone on 2026-12-08: a follow-up sent to an idle session never
+    // ran. The turn before it was typed in the terminal and ended while the app
+    // was closed, so its `local_` id was never cleared: only `resume_` ids were
+    // dropped at the end of a run, and app ids only with an app attached. The
+    // room then looked busy for good.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    const sendUserMessage = vi.fn();
+    _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+
+    harness.handler("input")({ type: "input", text: "typed in the terminal", source: "interactive" });
+    harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
+    harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(_getCurrentTurnIdForTest()).toMatch(/^local_/);
+
+    // The app goes away before the run ends (screen off, app closed).
+    const attached = [...ext.activePeers];
+    ext.activePeers.clear();
+    harness.handler("agent_end")({ type: "agent_end" });
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    // The run is over: nothing is busy any more.
+    expect(_getCurrentTurnIdForTest()).toBeNull();
+
+    // So a follow-up sent afterwards starts a turn now, instead of being
+    // parked for a turn end that already happened.
+    // The app is back when the follow-up arrives.
+    for (const [k, v] of attached) ext.activePeers.set(k, v);
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "ownerA__1234567890",
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message",
+        id: "msg-followup-after",
+        text: "nice",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+
+    expect(sendUserMessage).toHaveBeenCalledWith("nice", { deliverAs: "steer" });
+    expect(_getCurrentTurnIdForTest()).toBe("msg-followup-after");
+  });
+
+  test("a follow-up drained at the end of a run keeps its id until its own run starts", async () => {
+    // The drain happens inside agent_end, so the next run's id is seeded
+    // BEFORE its agent_start (which is what bumps the run generation). The
+    // end-of-run timer must clear only the id the ended run had, or it wipes
+    // the new run's id whenever it runs inside that gap.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    const sendUserMessage = vi.fn();
+    _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+
+    harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
+    harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
+    await new Promise<void>((r) => setImmediate(r));
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "ownerA__1234567890",
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message",
+        id: "msg-continuation",
+        text: "and then this",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(sendUserMessage).not.toHaveBeenCalled();
+
+    // The turn ends first, so the room is idle; then the run ends: the
+    // follow-up is drained inside agent_end, and no agent_start for the new
+    // run is fired before the end-of-run timer.
+    harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+    harness.handler("agent_end")({ type: "agent_end" });
+    expect(sendUserMessage).toHaveBeenCalledWith("and then this", undefined);
+    expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
+  });
+
+  test("a run that ends without a turn end does not leave the room working", async () => {
+    // `working` is set at turn start and cleared at turn end. A run that ends
+    // with no turn in between (aborted while compacting, which announces
+    // working=true first) would otherwise stay "working" until its next turn,
+    // and the app offers follow-ups only for a room it believes is working.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    _setPiForTest({ sendUserMessage: vi.fn(), sendMessage: () => undefined });
+
+    harness.handler("session_before_compact")({ type: "session_before_compact" });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(ext.myRoomMeta?.working).toBe(true);
+
+    const before = relayRef.current!.sendControl.mock.calls.length;
+    harness.handler("agent_end")({ type: "agent_end" });
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    expect(ext.myRoomMeta?.working).toBe(false);
+    const updates = relayRef.current!.sendControl.mock.calls.slice(before)
+      .map((c) => c[0] as { type: string; meta?: { working?: boolean } })
+      .filter((f) => f.type === "room_meta_update" && f.meta?.working === false);
+    expect(updates).toHaveLength(1);
   });
 
   test("plan/127: followUp with an image is rejected, not injected as steer", async () => {

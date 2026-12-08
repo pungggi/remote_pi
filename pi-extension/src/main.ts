@@ -3588,6 +3588,10 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   }
   flushPendingReceivedImagePreviews();
   ext.lastConsumedSteerText = null;
+  // What the ended run leaves behind. The drains below may start the NEXT
+  // run and seed its id before its agent_start fires (that is what bumps the
+  // generation), so the timer must not touch anything but this.
+  const endedTurnId = ext.currentTurnId;
   _maybeDrainQueuedItem();
   _maybeDrainFollowUp();
 
@@ -3600,11 +3604,27 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   setTimeout(() => {
     if (ext.agentRunGeneration !== endedGeneration) return;
     ext.agentRunActive = false;
-    // A peer attaching inside this 0ms window hydrated a synthetic
-    // resume_ turn id for a run that just ended — drop it before it goes
-    // stale (a stale turn id blocks queued-message drains forever).
-    if (ext.currentTurnId !== null && ext.currentTurnId.startsWith("resume_")) {
-      ext.currentTurnId = null;
+    // The run is over, so whatever id it had is dead, whatever it was called:
+    // `resume_` (hydrated for a peer attaching mid-run), `local_` (typed in
+    // the terminal), or an app message id. Until 2026-12-08 only `resume_`
+    // ids were dropped here and the others only when an app was attached at
+    // agent_end. A turn typed in the terminal and ended with the app closed
+    // kept its id for good: the room looked busy forever, and a follow-up
+    // sent later was parked for a turn end that had already happened.
+    // Only what the ended run left behind: a follow-up or queued message
+    // drained above may already have seeded the next run's id, and that
+    // run's agent_start need not have fired when this timer runs.
+    if (ext.currentTurnId !== endedTurnId) return;
+    ext.currentTurnId = null;
+    // Same truth for the working flag. turn_end normally clears it first; a
+    // run that ends with no turn in between (aborted while compacting, which
+    // announces working=true) would otherwise stay "working" until its next
+    // turn, and the app offers follow-ups only for a room it believes works.
+    if (ext.myRoomMeta?.working === true) {
+      ext.myRoomMeta = { ...ext.myRoomMeta, working: false };
+      if (ext.relay && ext.myRoomId) {
+        ext.relay.sendControl({ type: "room_meta_update", room_id: ext.myRoomId, meta: { working: false } });
+      }
     }
   }, 0);
 }

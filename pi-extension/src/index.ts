@@ -574,8 +574,12 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     setTimeout(() => {
       if (ext.agentRunGeneration !== endedGeneration) return;
       ext.agentRunActive = false;
-      if (ext.currentTurnId !== null && ext.currentTurnId.startsWith("resume_")) {
-        ext.currentTurnId = null;
+      // Same rule as main.onAgentEnd: a run that is over has no turn id,
+      // whatever it was called, and its room is not working. The relay
+      // publish is impossible here; the cache is what the next hello carries.
+      ext.currentTurnId = null;
+      if (ext.myRoomMeta?.working === true) {
+        ext.myRoomMeta = { ...ext.myRoomMeta, working: false };
       }
     }, 0);
   });

@@ -169,6 +169,26 @@ describe("thin-entry lazy boundary (plan/143)", () => {
     expect(harness.count).toBe(importsBefore);
   });
 
+  test("the end of a run clears the turn id and the working flag, with no app attached, runtime-free", async () => {
+    vi.resetModules();
+    const { default: extensionFresh } = await import("./index.js");
+    const { ext: extFresh, resetExtensionState: resetFresh } = await import("./extension-state.js");
+    resetFresh();
+    const { pi, handlers } = makePi();
+    extensionFresh(pi);
+    const importsBefore = harness.count;
+    // A turn typed in the terminal, and a compaction that announced working.
+    extFresh.currentTurnId = "local_abc";
+    extFresh.myRoomMeta = { working: true } as never;
+
+    handlers.get("agent_end")!({} as never, fakeCtx as never);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(extFresh.currentTurnId).toBeNull();
+    expect(extFresh.myRoomMeta?.working).toBe(false);
+    expect(harness.count).toBe(importsBefore);
+  });
+
   test("session_shutdown during the runtime import cancels the deferred session_start (PR #62 race)", async () => {
     // Hold the runtime import open so session_shutdown can interleave.
     let release!: () => void;

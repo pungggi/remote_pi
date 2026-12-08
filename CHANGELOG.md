@@ -94,6 +94,19 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **pi-extension: a follow-up sent to an idle session runs at once.**
+  Found on a phone on 2026-12-08: "nice", sent as a follow-up, never ran.
+  The turn before it was typed in the terminal and ended while the app was
+  closed, so its turn id was never cleared. The room looked busy for good,
+  and the follow-up was parked for a turn end that had already happened.
+  - The end of a run clears its turn id, whatever it was called, and only
+    that id: one seeded since, by a follow-up drained at that very moment,
+    is never touched.
+  - The end of a run also clears `working`, for a run that ends with no
+    turn in between (aborted while compacting). Before, the room stayed
+    "working" until its next turn, and the app offers follow-ups only for a
+    room it believes is working.
+  - Queued messages drain under the same rule.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
