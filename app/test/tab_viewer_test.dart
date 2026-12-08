@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:app/data/local/records/message_record.dart';
 import 'package:app/domain/session_state.dart';
 import 'package:app/protocol/protocol.dart';
@@ -156,6 +158,44 @@ void main() {
     });
   });
 
+  group('plan/179 — tabTempFileName', () {
+    test('two viewers opened in the same millisecond never share a path', () {
+      final now = DateTime.fromMillisecondsSinceEpoch(1730000000000);
+      final a = tabTempFileName(Object(), now);
+      final b = tabTempFileName(Object(), now);
+      expect(a, isNot(b));
+      expect(a, endsWith('-1730000000000.html'));
+      expect(b, endsWith('-1730000000000.html'));
+    });
+
+    test('same owner at different times yields different names', () {
+      final owner = Object();
+      final t0 = DateTime.fromMillisecondsSinceEpoch(1730000000000);
+      expect(
+        tabTempFileName(owner, t0),
+        isNot(tabTempFileName(owner, t0.add(const Duration(milliseconds: 1)))),
+      );
+    });
+
+    test('is a plain file name that can be written inside a temp dir', () {
+      final owner = Object();
+      final dir = Directory.systemTemp.createTempSync('tab-name-test-');
+      try {
+        final name = tabTempFileName(owner, DateTime.now());
+        // No separators: it is a single path segment, so it can only ever
+        // land directly in the directory the caller chose.
+        expect(name, isNot(contains('/')));
+        expect(name, isNot(contains(RegExp(r'\\'))));
+        final f = File('${dir.path}${Platform.pathSeparator}$name')
+          ..writeAsStringSync('<html></html>');
+        expect(f.existsSync(), isTrue);
+        f.deleteSync();
+      } finally {
+        dir.deleteSync(recursive: true);
+      }
+    });
+  });
+
   group('plan/179 — injectTabBootstrap', () {
     const csp =
         "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none';";
@@ -179,7 +219,9 @@ void main() {
         csp: csp,
       );
       final bodyIdx = page.indexOf('<body>');
-      const marker = '<style>#sheetScroller{touch-action:none;}</style>';
+      // Marker: the first injected rule (the style block is one <style> with
+      // several selectors; anchor on its stable opening).
+      const marker = '<style>#sheetScroller{touch-action:none;}';
       final styleIdx = page.indexOf(marker);
       expect(styleIdx, greaterThan(bodyIdx));
       // Still inside the body element.
@@ -194,6 +236,26 @@ void main() {
       expect(page, contains('window.TabNotify'));
       expect(page, contains("post('rendered')"));
       expect(page, contains("post('error'"));
+    });
+
+    test('hides the desktop-only file loading controls', () {
+      // The page ships an "Open JSON…" button, a file input and a drag-drop
+      // zone. None can work inside the app's WebView (no picker, no drop),
+      // and the drop overlay would otherwise swallow drags meant for pan.
+      final page = injectTabBootstrap(
+        '<html><body>'
+        '<button id="btnOpen">Open JSON…</button>'
+        '<input id="fileInput" type="file">'
+        '<div class="drop-hint">drop a file</div>'
+        '</body></html>',
+        csp: csp,
+      );
+      expect(
+        page,
+        contains('#btnOpen,#fileInput,.drop-hint,.drop-overlay{display:none !important;}'),
+      );
+      // Injected before the page's own markup is reached at </body>.
+      expect(page.indexOf('.drop-overlay{display:none'), lessThan(page.indexOf('</body>')));
     });
 
     test('host-drives-gestures flag set before the shim listeners (template >= c19b72d)', () {

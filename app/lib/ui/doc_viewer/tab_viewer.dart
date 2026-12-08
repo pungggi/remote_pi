@@ -137,13 +137,7 @@ class _TabViewerState extends State<TabViewer> {
   @override
   void dispose() {
     final f = _tempFile;
-    if (f != null) {
-      try {
-        if (f.existsSync()) f.deleteSync();
-      } catch (_) {
-        // Best-effort; OS temp dir is GC'd anyway.
-      }
-    }
+    if (f != null) _deleteTempFile(f);
     super.dispose();
   }
 
@@ -154,18 +148,11 @@ class _TabViewerState extends State<TabViewer> {
           ? injectTabBootstrap(html, csp: null)
           : injectTabBootstrap(html, csp: _sandboxCsp);
       final dir = await getTemporaryDirectory();
-      // Unique per viewer STATE, not per millisecond: two viewers opened in
-      // the same ms (double-tap on the card) must never share a temp path,
-      // or the one that closes first would delete the other's page.
-      final file = File(
-        '${dir.path}/agent-tab-${identityHashCode(this)}-${DateTime.now().millisecondsSinceEpoch}.html',
-      );
-      // Tracked BEFORE the write so a failed/partial write is still cleaned
-      // up by [dispose] (a leaked temp file on a full disk would otherwise
-      // outlive the viewer).
-      _tempFile = file;
-      await file.writeAsString(prepared);
-      await _controller.loadFile(file.path);
+      // The viewer may have been closed while the platform call was pending;
+      // then nothing may be written, since [dispose] has already run and
+      // would never delete the file.
+      if (!mounted) return;
+      await _writeAndLoad(dir, prepared);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -173,6 +160,34 @@ class _TabViewerState extends State<TabViewer> {
           _loadError = '$e';
         });
       }
+    }
+  }
+
+  /// Writes [prepared] to a per-viewer temp file and loads it. A failed or
+  /// interrupted write must not outlive the viewer: if the widget is gone by
+  /// the time the write completes, the file is deleted right here (dispose
+  /// already ran and cannot do it).
+  Future<void> _writeAndLoad(Directory dir, String prepared) async {
+    final file = File(
+      '${dir.path}${Platform.pathSeparator}${tabTempFileName(this, DateTime.now())}',
+    );
+    // Tracked BEFORE the write so a failed/partial write is still cleaned
+    // up by [dispose] (a leaked temp file on a full disk would otherwise
+    // outlive the viewer).
+    _tempFile = file;
+    await file.writeAsString(prepared);
+    if (!mounted) {
+      _deleteTempFile(file);
+      return;
+    }
+    await _controller.loadFile(file.path);
+  }
+
+  static void _deleteTempFile(File f) {
+    try {
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {
+      // Best-effort; OS temp dir is GC'd anyway.
     }
   }
 
@@ -364,6 +379,14 @@ class _ZoomBtn extends StatelessWidget {
   }
 }
 
+/// Name of the temp file a TAB viewer writes its prepared page to.
+/// Unique per viewer STATE, not per millisecond: two viewers opened in the
+/// same ms (double-tap on the card) must never share a temp path, or the one
+/// that closes first would delete the other's page. [owner] is the state that
+/// will own the file; [now] is a parameter only so the test can pin it.
+String tabTempFileName(Object owner, DateTime now) =>
+    'agent-tab-${identityHashCode(owner)}-${now.millisecondsSinceEpoch}.html';
+
 /// Prepare a filled TAB page for the app's WebView: inject the sandbox CSP
 /// `<meta>` as the first child of `<head>` (CSPs combine as an intersection,
 /// so the restrictive policy dominates anything the document ships — same
@@ -373,6 +396,11 @@ class _ZoomBtn extends StatelessWidget {
 /// - `touch-action: none` on the sheet scroller so the WebView's native
 ///   touch actions (scroll/pinch/overscroll) never fight the Flutter-side
 ///   pan/pinch bridge.
+/// - `display: none` for the page's desktop-only file loading controls
+///   (`#btnOpen` "Open JSON…", the hidden `#fileInput`, and the drag-drop
+///   zone): the app has no file picker and no desktop drop, so inside the
+///   WebView they would be dead buttons at best and a touch-hijacking
+///   overlay at worst.
 /// - `window.tabHostDrivesGestures = true` (template ≥ c19b72d): the page's
 ///   gesture handlers check this flag on every event and leave all touches
 ///   to the host Listener, so the sheet is never moved twice.
@@ -398,7 +426,8 @@ String injectTabBootstrap(String html, {String? csp}) {
     }
   }
   const bootstrap =
-      '<style>#sheetScroller{touch-action:none;}</style>'
+      '<style>#sheetScroller{touch-action:none;}'
+      '#btnOpen,#fileInput,.drop-hint,.drop-overlay{display:none !important;}</style>'
       '<script>(function(){'
       'window.tabHostDrivesGestures=true;'
       'function post(k,m){try{window.TabNotify&&window.TabNotify.postMessage(m?k+\':\'+m:k);}catch(_){}}'
