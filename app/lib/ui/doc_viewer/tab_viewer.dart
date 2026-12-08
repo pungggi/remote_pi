@@ -154,8 +154,11 @@ class _TabViewerState extends State<TabViewer> {
           ? injectTabBootstrap(html, csp: null)
           : injectTabBootstrap(html, csp: _sandboxCsp);
       final dir = await getTemporaryDirectory();
+      // Unique per viewer STATE, not per millisecond: two viewers opened in
+      // the same ms (double-tap on the card) must never share a temp path,
+      // or the one that closes first would delete the other's page.
       final file = File(
-        '${dir.path}/agent-tab-${DateTime.now().millisecondsSinceEpoch}.html',
+        '${dir.path}/agent-tab-${identityHashCode(this)}-${DateTime.now().millisecondsSinceEpoch}.html',
       );
       // Tracked BEFORE the write so a failed/partial write is still cleaned
       // up by [dispose] (a leaked temp file on a full disk would otherwise
@@ -324,10 +327,14 @@ class _TabViewerState extends State<TabViewer> {
     }
   }
 
-  /// Best-effort JS eval: the page may not be ready yet; a rejected future
-  /// is ignored rather than surfacing an error (the next tap retries).
+  /// Best-effort JS eval: the page may not be ready yet, so a rejected
+  /// future is expected during load and must not surface as an error. It is
+  /// logged rather than swallowed so device tests can see a bridge that is
+  /// permanently broken (every call failing after `rendered`).
   void _eval(String js) {
-    _controller.runJavaScript(js).catchError((Object _) {});
+    _controller.runJavaScript(js).catchError((Object e) {
+      debugPrint('[tab] JS eval failed: $e');
+    });
   }
 
   void _fit() => _eval('window.tabFit && window.tabFit();');

@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
+## [Unreleased]
+
+### Added
+
+- **Bass TAB sheets (plan/179)**: a transcription pushed as
+  `bass-tab-v1` JSON used to open as raw text, which nobody can read on a
+  phone. It now opens as a full-screen, interactive TAB sheet.
+  - **How it arrives**: the Pi extension fills its TAB viewer template with
+    the document and pushes the rendered page. The push stays
+    `kind: "html"` with a new optional `viewer: "tab"` hint.
+  - **Gestures**: one-finger drag pans, pinch zooms, and a zoom toolbar
+    (＋ / − / fit) is always available. Zooming out never goes below
+    fit-width.
+  - **Offline**: the sheet renders fully offline in the sandboxed viewer,
+    like HTML pages and Mermaid diagrams.
+  - **Chat card**: TAB pushes show a "Bass TAB" label and a music-note icon.
+  - **Save / Share**: exports `<name>.tab.html`.
+  - **Compatibility**: older apps ignore the hint and open the same page as
+    a plain HTML document, whose own zoom buttons still work.
+
+---
 ## [1.6.7] - 2026-12-08
 
 ### Added
