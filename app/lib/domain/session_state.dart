@@ -202,6 +202,9 @@ class AgentImageMsg extends ChatMessage {
 ///   declared size. The bubble fetches bytes when the user opens/saves/shares.
 class AgentFileMsg extends ChatMessage {
   final String kind; // markdown | text | pdf | html | mermaid | file
+  /// plan/179 — presentation hint, only ever "tab" (kind "html" whose bytes
+  /// are a filled bass TAB sheet). Null on everything else.
+  final String? viewer;
   final String? data; // base64 raw file bytes (null on plan/158 refs)
   final String? mime;
   final String? path; // legacy inline: repo path (viewer title)
@@ -214,6 +217,7 @@ class AgentFileMsg extends ChatMessage {
   const AgentFileMsg({
     required super.id,
     required this.kind,
+    this.viewer,
     this.data,
     this.mime,
     this.path,
@@ -230,6 +234,7 @@ class AgentFileMsg extends ChatMessage {
       other is AgentFileMsg &&
       other.id == id &&
       other.kind == kind &&
+      other.viewer == viewer &&
       other.data == data &&
       other.mime == mime &&
       other.path == path &&
@@ -244,6 +249,7 @@ class AgentFileMsg extends ChatMessage {
   int get hashCode => Object.hash(
     id,
     kind,
+    viewer,
     data,
     mime,
     path,

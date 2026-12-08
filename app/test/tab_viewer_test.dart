@@ -1,0 +1,231 @@
+import 'package:app/data/local/records/message_record.dart';
+import 'package:app/domain/session_state.dart';
+import 'package:app/protocol/protocol.dart';
+import 'package:app/ui/doc_viewer/doc_viewer_page.dart';
+import 'package:app/ui/doc_viewer/tab_viewer.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  group('plan/179 — AgentFileRef viewer hint (live push)', () {
+    test('parses viewer: "tab" from the wire', () {
+      final msg = ServerMessage.fromJson({
+        'type': 'agent_file_ref',
+        'id': 'doc_1',
+        'in_reply_to': '',
+        'file_id': 'doc_1',
+        'ts': 1730000000000,
+        'kind': 'html',
+        'viewer': 'tab',
+        'mime': 'text/html',
+        'name': 'stay-with-me.json',
+        'bytes': 51000,
+        'caption': 'the transcription',
+      });
+
+      expect(msg, isA<AgentFileRef>());
+      final ref = msg as AgentFileRef;
+      expect(ref.kind, 'html');
+      expect(ref.viewer, 'tab');
+      expect(ref.mime, 'text/html');
+      expect(ref.name, 'stay-with-me.json');
+    });
+
+    test('viewer stays null on a plain html push (older extensions)', () {
+      final msg = ServerMessage.fromJson({
+        'type': 'agent_file_ref',
+        'id': 'doc_2',
+        'in_reply_to': '',
+        'file_id': 'doc_2',
+        'kind': 'html',
+        'mime': 'text/html',
+      });
+
+      final ref = msg as AgentFileRef;
+      expect(ref.viewer, isNull);
+    });
+
+    test('an unknown viewer value decodes untouched (forward tolerant)', () {
+      final msg = ServerMessage.fromJson({
+        'type': 'agent_file_ref',
+        'id': 'doc_3',
+        'in_reply_to': '',
+        'file_id': 'doc_3',
+        'kind': 'html',
+        'viewer': 'piano',
+      });
+
+      // The hint is carried as-is; routing only matches 'tab', so anything
+      // else degrades to the plain HtmlViewer.
+      expect((msg as AgentFileRef).viewer, 'piano');
+    });
+  });
+
+  group('plan/179 — AgentFileRefEvt viewer hint (history replay)', () {
+    test('parses viewer: "tab" from a history event', () {
+      final msg = SessionHistoryEvent.fromJson({
+        'ts': 1730000000000,
+        'type': 'agent_file_ref',
+        'file_id': 'doc_4',
+        'kind': 'html',
+        'viewer': 'tab',
+        'mime': 'text/html',
+        'name': 'song.json',
+        'bytes': 123,
+        'caption': '',
+      });
+
+      expect(msg, isA<AgentFileRefEvt>());
+      final evt = msg as AgentFileRefEvt;
+      expect(evt.viewer, 'tab');
+      expect(evt.kind, 'html');
+    });
+
+    test('viewer stays null when absent', () {
+      final msg = SessionHistoryEvent.fromJson({
+        'ts': 1730000000000,
+        'type': 'agent_file_ref',
+        'file_id': 'doc_5',
+        'kind': 'pdf',
+      });
+
+      expect((msg as AgentFileRefEvt).viewer, isNull);
+    });
+  });
+
+  group('plan/179 — MessageFile viewer round-trip', () {
+    test('viewer survives toJson/fromJson', () {
+      const file = MessageFile(
+        kind: 'html',
+        viewer: 'tab',
+        mime: 'text/html',
+        fileId: 'doc_6',
+        name: 'song.json',
+        bytes: 51000,
+      );
+
+      final restored = MessageFile.fromJson(file.toJson());
+      expect(restored, file);
+      expect(restored.viewer, 'tab');
+    });
+
+    test('viewer is omitted from JSON when absent', () {
+      const file = MessageFile(kind: 'html', mime: 'text/html');
+      expect(file.toJson().containsKey('viewer'), isFalse);
+      expect(MessageFile.fromJson(file.toJson()).viewer, isNull);
+    });
+  });
+
+  group('plan/179 — AgentFileMsg domain round-trip', () {
+    test('toChatMessage carries the viewer hint', () {
+      final record = MessageRecord(
+        id: 'doc_7',
+        seq: 1,
+        role: MsgRole.assistant,
+        text: '',
+        file: MessageFile(
+          kind: 'html',
+          viewer: 'tab',
+          mime: 'text/html',
+          fileId: 'doc_7',
+          name: 'song.json',
+          bytes: 51000,
+        ),
+        ts: DateTime.fromMillisecondsSinceEpoch(1730000000000),
+      );
+
+      final msg = record.toChatMessage();
+      expect(msg, isA<AgentFileMsg>());
+      expect((msg as AgentFileMsg).viewer, 'tab');
+    });
+  });
+
+  group('plan/179 — tabSheetSaveName', () {
+    test('swaps a .json name to .tab.html', () {
+      expect(tabSheetSaveName('stay-with-me.json'), 'stay-with-me.tab.html');
+      expect(tabSheetSaveName('STAY-WITH-ME.JSON'), 'STAY-WITH-ME.tab.html');
+    });
+
+    test('appends the suffix when there is no .json tail', () {
+      expect(tabSheetSaveName('groove'), 'groove.tab.html');
+      expect(tabSheetSaveName('take.1'), 'take.1.tab.html');
+    });
+
+    test('never returns an empty name', () {
+      expect(tabSheetSaveName('.json'), 'tab-sheet.tab.html');
+      expect(tabSheetSaveName(''), 'tab-sheet.tab.html');
+    });
+  });
+
+  group('plan/179 — injectTabBootstrap', () {
+    const csp =
+        "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none';";
+
+    test('injects the CSP meta as the first child of <head>', () {
+      final page = injectTabBootstrap(
+        '<!DOCTYPE html><html><head><title>t</title></head>'
+        '<body><p>x</p></body></html>',
+        csp: csp,
+      );
+      expect(
+        page,
+        contains('<head><meta http-equiv="Content-Security-Policy" '
+            'content="$csp"><title>t</title>'),
+      );
+    });
+
+    test('injects the bootstrap before the closing body tag', () {
+      final page = injectTabBootstrap(
+        '<html><head></head><body><div id="sheetScroller"></div></body></html>',
+        csp: csp,
+      );
+      final bodyIdx = page.indexOf('<body>');
+      const marker = '<style>#sheetScroller{touch-action:none;}</style>';
+      final styleIdx = page.indexOf(marker);
+      expect(styleIdx, greaterThan(bodyIdx));
+      // Still inside the body element.
+      expect(page.indexOf('</body>'), greaterThan(styleIdx));
+    });
+
+    test('the bootstrap registers the TabNotify shim', () {
+      final page = injectTabBootstrap(
+        '<html><body></body></html>',
+        csp: csp,
+      );
+      expect(page, contains('window.TabNotify'));
+      expect(page, contains("post('rendered')"));
+      expect(page, contains("post('error'"));
+    });
+
+    test('tolerates a document without a body close tag', () {
+      final page = injectTabBootstrap(
+        '<html><body><p>fragment',
+        csp: csp,
+      );
+      expect(page, contains('window.TabNotify'));
+      // Appended right after the fragment when there is no </body>.
+      expect(page, contains('fragment<style>'));
+    });
+
+    test('a hostile caption inside the data element stays escaped', () {
+      // The extension escapes < on push; the injection must not undo it.
+      final page = injectTabBootstrap(
+        '<html><head></head><body>'
+        '<script type="application/json" id="tab-data">'
+        '{"title":"\\u003c/script\\u003e"}'
+        '</script></body></html>',
+        csp: csp,
+      );
+      expect(page, contains('\\u003c/script\\u003e'));
+      expect(page, isNot(contains('{"title":"</script>')));
+    });
+
+    test('allowNetwork (csp: null) injects only the bootstrap', () {
+      final page = injectTabBootstrap(
+        '<html><head><meta name="x"></head><body></body></html>',
+        csp: null,
+      );
+      expect(page, isNot(contains('Content-Security-Policy')));
+      expect(page, contains('window.TabNotify'));
+    });
+  });
+}

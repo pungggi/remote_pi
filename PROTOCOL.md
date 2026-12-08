@@ -646,8 +646,9 @@ vs decisão #8 do plan/30 — risco #2 do plan/114).
 ## Documentos do agente (plan/126)
 
 Generalização do plan/114 além de imagens: o **agente mostra ao usuário** um
-**documento** do disco — Markdown, texto/código, PDF, HTML com JavaScript, ou
-diagrama **Mermaid** (plan/144).
+**documento** do disco — Markdown, texto/código, PDF, HTML com JavaScript,
+diagrama **Mermaid** (plan/144) ou uma folha de **bass TAB** (`bass-tab-v1`,
+plan/179).
 O agente chama a tool `show_file({ path, caption?, kind?, allowNetwork? })`;
 a pi-extension detecta o `kind` pela extensão (override via `kind=`), valida o
 teto por tipo (**1 MiB** texto/markdown/html/mermaid, **20 MiB** PDF desde o
@@ -687,6 +688,24 @@ renderiza **offline**, sem rede. O tema segue o brightness do app (`dark` /
 `default`); pan/pinch-zoom é feito em página (pointer events + transform CSS),
 erros de parse aparecem na própria página. `securityLevel: "strict"` (padrão)
 mantém labels sanitizados.
+
+### Bass TAB (plan/179)
+
+Um `.json` cujo `format` é `bass-tab-v1` (transcrição de baixo) é detectado
+e apresentado como folha de TAB interativa. A extension **preenche seu
+_template_ vendido** (`vendor/tab-viewer/tab-viewer.template.html`, copiado do
+repositório de música por `scripts/sync-tab-template.mjs`; nunca editado à mão)
+com o documento — o `<` do JSON é escapado para `\u003c` dentro do elemento
+`<script type="application/json">` — e registra o HTML preenchido no cache:
+**o fetch devolve a página renderizada, não o JSON**.
+
+O fio continua `kind: "html"` com um campo opcional novo, **`viewer: "tab"`**
+(nunca um `kind` novo — apps velhos ignoram campos desconhecidos no decode, mas
+um `kind` desconhecido degrada a tela): apps novos abrem o `TabViewer`
+(ponte de gestos no lado Flutter → `window.tabPanBy` / `window.tabZoomBy` /
+`window.tabFit`, toolbar de zoom, badge offline); apps velhos ignoram o campo
+e abrem os MESMOS bytes no HtmlViewer comum — os botões −/+ da própria página
+e o scroll nativo continuam funcionando. Sem negociação de versão.
 
 ### Wire
 ServerMessage `agent_file` (broadcast ao vivo, **não** replayed via
@@ -735,6 +754,8 @@ empurrados nunca são abertos — embalar bytes antecipadamente é custo puro.
   "file_id": "file_<uuid>",
   "ts": 1730000000000,
   "kind": "pdf",                    // markdown | text | pdf | html | mermaid
+  "viewer": "tab",                  // plan/179, opcional, só "tab": a página
+                                    // html é uma folha de TAB (bass-tab-v1)
   "mime": "application/pdf",
   "name": "relatorio.pdf",          // basename para display/save
   "bytes": 12582912,                // tamanho declarado (progress bar)
@@ -747,8 +768,10 @@ evento `{ type: "agent_file_ref", ts, ... }` (sem `id`), mergeado na página
 certa pelo `ts` (bounds `[slots[start].ts, slots[end].ts)`, página mais antiga
 com lower bound −∞). O ledger (sidecar `<session>.files.jsonl` ao lado do
 transcript, ou `<sessionsRoot>/<cwd>/.pending.files.jsonl`) guarda apenas
-`{fileId, kind, mime, name, bytes, caption?, allowNetwork?, path, mtimeMs,
-ts}` — **sem sha256, sem bytes**.
+`{fileId, kind, mime, name, bytes, caption?, allowNetwork?, viewer?, path,
+mtimeMs, ts}` — **sem sha256, sem bytes**. Um push TAB (plan/179) registra
+`kind: "html"`, `viewer: "tab"`, `mime: "text/html"` e `absPath` = o arquivo de
+cache preenchido (`tab-<uuid>.html`).
 
 ### Wire — fetch sob demanda (app → pi-extension → app)
 
@@ -799,6 +822,16 @@ descartados (o offset esperado é o juiz). Bytes **não são persistidos**
 | nova | velha | app velho não conhece `agent_file_ref` → o frame cai no catch-and-log do decode: o card não aparece; a extension ainda reporta `shown:true` se havia owner conectado (não distingue versão do app) — limitação declarada |
 | velha | nova | app novo parseia `agent_file` inline legado normalmente (bytes direto no viewer, sem fetch) |
 | history | velha | página de `session_history` contendo um evento `agent_file_ref` falha o decode INTEIRO (o throw do evento derruba o `SessionHistory.fromJson`) → app velho perde a página inteira no re-sync e registra o erro. Custa linhas de transcript no app velho; o app novo não é afetado |
+
+Matriz extra do hint TAB (plan/179) — o `viewer` é um campo NOVO e OPCIONAL num
+frame que ambos já conhecem, então nenhuma combinação quebra:
+
+| extension | app | resultado |
+|---|---|---|
+| nova (tab) | nova | balão "Bass TAB" → TabViewer (ponte de gestos + toolbar) |
+| nova (tab) | velha | campo `viewer` ignorado → balão HTML comum; o HtmlViewer abre a página preenchida (botões −/+ e scroll da própria página funcionam) |
+| velha | nova | sem campo `viewer` → HtmlViewer como hoje |
+| history | qualquer | refs replayam com `viewer` quando presente; ausente/valor desconhecido = html comum |
 
 Notas:
 

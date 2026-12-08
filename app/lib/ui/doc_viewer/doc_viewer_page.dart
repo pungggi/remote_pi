@@ -3,11 +3,24 @@ import 'package:app/ui/doc_viewer/html_viewer.dart';
 import 'package:app/ui/doc_viewer/markdown_viewer.dart';
 import 'package:app/ui/doc_viewer/mermaid_viewer.dart';
 import 'package:app/ui/doc_viewer/pdf_viewer.dart';
+import 'package:app/ui/doc_viewer/tab_viewer.dart';
 import 'package:app/ui/doc_viewer/text_viewer.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
+
+/// plan/179 — save/share name for a TAB push: the fetched bytes are HTML
+/// even though the announced name keeps the JSON identity, so a trailing
+/// .json is swapped for .tab.html and anything else gets the suffix appended.
+/// Other apps then open the file in a browser, not a JSON editor.
+String tabSheetSaveName(String cleaned) {
+  var name = cleaned;
+  if (name.toLowerCase().endsWith('.json')) {
+    name = name.substring(0, name.length - 5);
+  }
+  return name.isEmpty ? 'tab-sheet.tab.html' : '$name.tab.html';
+}
 
 /// Plan/126 - full-screen viewer for a document the agent pushed from the repo
 /// (`show_file` tool). Routes by [kind] to the right sub-viewer (Markdown /
@@ -19,6 +32,11 @@ import 'package:share_plus/share_plus.dart';
 class DocViewerPage extends StatefulWidget {
   final Uint8List bytes;
   final String kind; // markdown | text | pdf | html | mermaid | file
+  /// plan/179 — optional presentation hint from `agent_file_ref.viewer`,
+  /// only ever "tab" (a kind "html" push whose bytes are a filled bass TAB
+  /// sheet). Routes html pushes to [TabViewer] instead of [HtmlViewer];
+  /// ignored for every other kind. Absent on legacy pushes.
+  final String? viewer;
   final String? mime;
   final String title;
   final String caption;
@@ -29,10 +47,17 @@ class DocViewerPage extends StatefulWidget {
     required this.bytes,
     required this.kind,
     required this.title,
+    this.viewer,
     this.mime,
     this.caption = '',
     this.allowNetwork = false,
   });
+
+  /// plan/179 — the tab presentation of an html push is an immersive,
+  /// self-gesturing viewer (like mermaid): the wrapper must not claim
+  /// vertical drags for the swipe-to-dismiss.
+  bool get _immersiveGestures =>
+      kind == 'mermaid' || (kind == 'html' && viewer == 'tab');
 
   @override
   State<DocViewerPage> createState() => _DocViewerPageState();
@@ -142,6 +167,12 @@ class _DocViewerPageState extends State<DocViewerPage> {
     String cleaned = base.replaceAll(RegExp(r'[^[0-9A-Za-z_.\-]]'), '_');
     if (cleaned.isEmpty) cleaned = 'document';
     cleaned = cleaned.replaceAll(RegExp(r'\.+$'), '');
+    // plan/179 — the tab push's bytes are HTML even though the announced
+    // name keeps the JSON identity ("stay-with-me.json"): save/share as a
+    // .tab.html file so other apps open it in a browser, not an editor.
+    if (widget.kind == 'html' && widget.viewer == 'tab') {
+      return tabSheetSaveName(cleaned);
+    }
     final ext = switch (widget.kind) {
       'markdown' => 'md',
       'text' => 'txt',
@@ -174,6 +205,15 @@ class _DocViewerPageState extends State<DocViewerPage> {
       case 'pdf':
         return PdfViewer(bytes: widget.bytes);
       case 'html':
+        // plan/179 — the tab presentation hint routes to the dedicated
+        // Bass TAB viewer (gesture bridge + toolbar); plain html keeps the
+        // generic WebView so an unknown viewer value degrades gracefully.
+        if (widget.viewer == 'tab') {
+          return TabViewer(
+            bytes: widget.bytes,
+            allowNetwork: widget.allowNetwork,
+          );
+        }
         return HtmlViewer(
           bytes: widget.bytes,
           allowNetwork: widget.allowNetwork,
@@ -219,8 +259,10 @@ class _DocViewerPageState extends State<DocViewerPage> {
           // threshold so vertical scrolling inside text/markdown still works.
           // Mermaid is exempt (plan/144): this vertical-drag recognizer wins
           // the gesture arena over the WebView and would kill in-viewer
-          // panning; the mermaid viewer handles its own gestures.
-          onVerticalDragEnd: widget.kind == 'mermaid'
+          // panning; the mermaid viewer handles its own gestures. Same for
+          // the tab presentation (plan/179) — the TabViewer drives pan/pinch
+          // through its own raw Listener.
+          onVerticalDragEnd: widget._immersiveGestures
               ? null
               : (details) {
                   if ((details.primaryVelocity ?? 0) > 600) {

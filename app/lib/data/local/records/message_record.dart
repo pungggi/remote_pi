@@ -13,6 +13,10 @@ enum MsgRole { user, assistant, tool, compaction }
 class MessageFile {
   final String kind; // markdown | text | pdf | html | mermaid
 
+  /// plan/179 — presentation hint, only ever "tab" (a kind "html" push whose
+  /// bytes are a filled bass TAB sheet). Null on everything else.
+  final String? viewer;
+
   /// Plan/158 — base64 raw file bytes. Null on metadata-only refs (plan/158):
   /// the bubble fetches the bytes from the Pi on demand.
   final String? data;
@@ -30,6 +34,7 @@ class MessageFile {
 
   const MessageFile({
     required this.kind,
+    this.viewer,
     this.data,
     this.mime,
     this.allowNetwork = false,
@@ -40,6 +45,7 @@ class MessageFile {
 
   Map<String, dynamic> toJson() => {
     'kind': kind,
+    if (viewer != null) 'viewer': viewer,
     if (data != null) 'data': data,
     if (mime != null) 'mime': mime,
     if (allowNetwork) 'allow_network': true,
@@ -50,6 +56,7 @@ class MessageFile {
 
   factory MessageFile.fromJson(Map<String, dynamic> j) => MessageFile(
     kind: j['kind'] as String,
+    viewer: j['viewer'] as String?,
     data: j['data'] as String?,
     mime: j['mime'] as String?,
     allowNetwork: (j['allow_network'] as bool?) ?? false,
@@ -62,6 +69,7 @@ class MessageFile {
   bool operator ==(Object other) =>
       other is MessageFile &&
       other.kind == kind &&
+      other.viewer == viewer &&
       other.data == data &&
       other.mime == mime &&
       other.allowNetwork == allowNetwork &&
@@ -70,8 +78,8 @@ class MessageFile {
       other.bytes == bytes;
 
   @override
-  int get hashCode => Object.hash(kind, data, mime, allowNetwork, fileId, name,
-      bytes);
+  int get hashCode => Object.hash(kind, viewer, data, mime, allowNetwork, fileId,
+      name, bytes);
 }
 
 class MessageRecord {
@@ -242,6 +250,7 @@ class MessageRecord {
           return AgentFileMsg(
             id: id,
             kind: agentFile.kind,
+            viewer: agentFile.viewer,
             data: agentFile.data,
             mime: agentFile.mime,
             path: imagePath,

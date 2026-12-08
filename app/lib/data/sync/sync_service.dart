@@ -1495,6 +1495,7 @@ class SyncService extends Service {
         :final fileId,
         :final ts,
         :final kind,
+        :final viewer,
         :final mime,
         :final name,
         :final bytes,
@@ -1517,6 +1518,7 @@ class SyncService extends Service {
                 text: caption ?? '',
                 file: MessageFile(
                   kind: kind,
+                  viewer: viewer,
                   data: null,
                   mime: mime,
                   allowNetwork: allowNetwork,
@@ -2356,6 +2358,7 @@ class SyncService extends Service {
         case AgentFileRefEvt(
           :final fileId,
           :final kind,
+          :final viewer,
           :final mime,
           :final name,
           :final bytes,
@@ -2374,6 +2377,7 @@ class SyncService extends Service {
               text: caption,
               file: MessageFile(
                 kind: kind,
+                viewer: viewer,
                 data: null,
                 mime: mime,
                 allowNetwork: allowNetwork,
