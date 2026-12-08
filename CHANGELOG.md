@@ -94,19 +94,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **pi-extension: a follow-up sent to an idle session runs at once.**
-  Found on a phone on 2026-12-08: "nice", sent as a follow-up, never ran.
-  The turn before it was typed in the terminal and ended while the app was
-  closed, so its turn id was never cleared. The room looked busy for good,
-  and the follow-up was parked for a turn end that had already happened.
-  - The end of a run clears its turn id, whatever it was called, and only
-    that id: one seeded since, by a follow-up drained at that very moment,
-    is never touched.
-  - The end of a run also clears `working`, for a run that ends with no
-    turn in between (aborted while compacting). Before, the room stayed
-    "working" until its next turn, and the app offers follow-ups only for a
-    room it believes is working.
-  - Queued messages drain under the same rule.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
@@ -122,6 +109,27 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+## [0.10.12] - 2026-12-08
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **A follow-up sent to an idle session runs at once.** Found on a phone on
+  2026-12-08: "nice", sent as a follow-up, never ran. The turn before it
+  was typed in the terminal and ended while the app was closed, so its
+  turn id was never cleared. The room looked busy for good, and the
+  follow-up was parked for a turn end that had already happened.
+  - **Now**: the end of a run clears its turn id, whatever it was called,
+    and only that id. Queued messages drain under the same rule.
+  - **Now**: the end of a run also clears `working`, for a run that ends
+    with no turn in between. Before, the room stayed "working" until its
+    next turn, and the app offers follow-ups only for a room it believes
+    is working.
+  - **Compat**: nothing on the wire changes. A follow-up that was already
+    parked by an old version is not recovered; that Pi has to be restarted.
+
 ## [0.10.11] - 2026-12-08
 
 Release of the extension only (`pi-extension`). The app keeps its own
