@@ -1634,8 +1634,9 @@ window.tabZoomBy = function (factor, cx, cy) {
 window.tabPanBy = function (dx, dy) { panBy(dx, dy); };
 window.tabFit = function () { setFit(); };
 
-/* --- gestures: touch (1 finger pan, 2 finger pinch + pan, double tap), and
- * a mouse fallback (drag = pan, wheel = pan, Ctrl+wheel = zoom at cursor).
+/* --- gestures: touch (1 finger pan with flick momentum, 2 finger pinch +
+ * pan, tap-to-look), and a mouse fallback (drag = pan, wheel = pan,
+ * Ctrl+wheel = zoom at cursor).
  * Touch listeners are passive:false and call preventDefault, so the page
  * itself never scrolls or browser-zooms; the sheet moves instead. --------- */
 
