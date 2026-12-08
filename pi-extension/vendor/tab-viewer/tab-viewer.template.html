@@ -283,7 +283,7 @@ body {
 
 <!-- One-line touch hint (coarse pointers only), hidden until dismissed once -->
 <div id="touchHint" class="touch-hint" hidden>
-  <span>Tippen: zoomen &amp; verschieben &middot; Doppeltipp: Übersicht</span>
+  <span>Tippen: zoomen &amp; verschieben &middot; Fit: Gesamtansicht</span>
   <button id="btnHintClose" type="button" aria-label="Hinweis schließen">&times;</button>
 </div>
 
@@ -1651,8 +1651,6 @@ function installGestures(stage) {
   let pinch = null;     // two-finger zoom in progress
   let mouseDrag = null;
   let gestureMoved = false; // the current/last gesture moved: never a tap
-  let lastClick = null;     // { x, y, time } for double-tap detection
-  let singleTapTimer = null;
   // Flick momentum: velocity in px/ms as an exponential average over the
   // last ~100 ms of the drag, sampled per touchmove.
   let vel = { x: 0, y: 0 };
@@ -1674,30 +1672,16 @@ function installGestures(stage) {
   // TabViewer) sets window.tabHostDrivesGestures = true: the page then leaves
   // every touch to the host, so the two layers never move the sheet twice.
   const hostDrives = () => window.tabHostDrivesGestures === true;
-  const cancelPendingTap = () => {
-    if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
-  };
 
   /* --- taps: click-based, because a host may swallow touchmove but still
    * deliver taps (the Piper app's HTML viewer does exactly that). A drag is
-   * never a tap: `gestureMoved` is set by the move handlers and read here. */
+   * never a tap: `gestureMoved` is set by the move handlers and read here.
+   * A tap acts at once: there is no double-tap gesture to wait for. */
   stage.addEventListener('click', (e) => {
     if (hostDrives()) return;
     if (gestureMoved) { gestureMoved = false; return; }
     const p = local(e);
-    p.time = Date.now();
-    if (lastClick && p.time - lastClick.time < 300 && dist(p, lastClick) < 40) {
-      // Double tap wins over the pending single tap: fit <-> 2x fit.
-      lastClick = null;
-      cancelPendingTap();
-      const target = 2 * fitScale();
-      if (view.scale > fitScale() * 1.5) setFit();
-      else zoomAt(target / view.scale, p.x, p.y, true);
-      return;
-    }
-    lastClick = p;
-    cancelPendingTap();
-    singleTapTimer = setTimeout(() => { singleTapTimer = null; tapToLook(p.x, p.y); }, 280);
+    tapToLook(p.x, p.y);
   });
 
   stage.addEventListener('touchstart', (e) => {
