@@ -68,9 +68,10 @@ describe("file registry sidecar (plan/158)", () => {
     const registryPath = registryPathForSession(sessionPath);
     appendRegistryEntry(registryPath, entry({ fileId: "doc_1", caption: "hello", allowNetwork: true }));
     appendRegistryEntry(registryPath, entry({ fileId: "doc_2", kind: "text", mime: "text/plain", name: "a.txt", bytes: 5 }));
+    appendRegistryEntry(registryPath, entry({ fileId: "doc_3", kind: "html", viewer: "tab" }));
 
     const all = loadRegistryEntries(registryPath);
-    expect(all).toHaveLength(2);
+    expect(all).toHaveLength(3);
     expect(all[0]).toMatchObject({
       fileId: "doc_1",
       ts: 1700000000000,
@@ -84,6 +85,24 @@ describe("file registry sidecar (plan/158)", () => {
     });
     expect(all[0]!.absPath).toContain("report.pdf");
     expect(all[1]).toMatchObject({ fileId: "doc_2", kind: "text", bytes: 5 });
+    // plan/179 — the tab presentation hint survives the sidecar roundtrip.
+    expect(all[2]).toMatchObject({ fileId: "doc_3", kind: "html", viewer: "tab" });
+  });
+
+  test("viewer field: absent on pre-179 lines, unknown values dropped (plan/179)", () => {
+    const { sessionPath } = seededTranscript();
+    const registryPath = registryPathForSession(sessionPath);
+    appendFileSync(registryPath,
+      JSON.stringify({ fileId: "doc_old", ts: 1, kind: "html", bytes: 9, absPath: "x.html", mtimeMs: 1 }) + "\n");
+    appendFileSync(registryPath,
+      JSON.stringify({ fileId: "doc_odd", ts: 2, kind: "html", bytes: 9, absPath: "y.html", mtimeMs: 2, viewer: "piano" }) + "\n");
+
+    const all = loadRegistryEntries(registryPath);
+    expect(all).toHaveLength(2);
+    expect(all[0]!.viewer).toBeUndefined();
+    // Only the known value is carried: a corrupt/synthetic line can't inject
+    // a viewer kind the app would have to route.
+    expect(all[1]!.viewer).toBeUndefined();
   });
 
   test("optional fields absent → undefined, not null/empty", () => {

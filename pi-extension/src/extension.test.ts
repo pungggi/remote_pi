@@ -2145,6 +2145,68 @@ describe("multi-channel broadcast (W2D)", () => {
     expect(docs[0]!.allow_network).toBeUndefined();
   });
 
+  test("tab push broadcasts kind html + viewer tab, bytes stay off the wire (plan/179)", async () => {
+    await _pairForTest("ownerA__1234567890");
+
+    type CapturedTool = {
+      name: string;
+      execute: (id: string, p: Record<string, unknown>) => Promise<{
+        content?: { text?: string }[];
+        details?: Record<string, unknown>;
+      }>;
+    };
+    const tools: CapturedTool[] = [];
+    const capturePi = {
+      on: () => undefined,
+      registerCommand: () => undefined,
+      registerTool(t: CapturedTool) { tools.push(t); },
+      registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: () => undefined, sendUserMessage: () => undefined,
+    } as unknown as ExtensionAPI;
+    (extension as ExtensionFactory)(capturePi);
+    const showFile = tools.find((t) => t.name === "show_file");
+    expect(showFile).toBeDefined();
+
+    const tabDoc = {
+      format: "bass-tab-v1",
+      title: "Stay With Me",
+      tuning: ["E", "A", "D", "G"],
+      measures: [{ n: 1, events: [{ type: "note", t: 0, dur: 16, string: "E", fret: 0 }] }],
+    };
+    const tabPath = join(tmpdir(), `pi-show-file-${Date.now()}.json`);
+    writeFileSync(tabPath, JSON.stringify(tabDoc));
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    const result = await showFile!.execute("tab-1", { path: tabPath });
+    rmSync(tabPath, { force: true });
+
+    // Tool result to the model: metadata only, kind "tab".
+    expect(result.details).toMatchObject({
+      shown: true, kind: "tab", mime: "text/html",
+    });
+
+    const docs = relayRef.current!.send.mock.calls.slice(sendsBefore)
+      .map((c) => c[0] as string)
+      .map(decodeSentCt)
+      .filter((d) => d.inner.type === "agent_file_ref")
+      .map((d) => d.inner as Record<string, unknown>);
+    expect(docs).toHaveLength(1);
+    const ref = docs[0]!;
+    // The wire kind stays "html" (every app decodes it); the NEW viewer hint
+    // upgrades new apps while old apps ignore the unknown field.
+    expect(ref.kind).toBe("html");
+    expect(ref.viewer).toBe("tab");
+    expect(ref.mime).toBe("text/html");
+    expect(ref.name).toBe(basename(tabPath));
+    expect(typeof ref.bytes).toBe("number");
+    expect((ref.bytes as number)).toBeGreaterThan(JSON.stringify(tabDoc).length);
+    // No bytes on the wire — neither the JSON nor the filled HTML.
+    expect(ref.data).toBeUndefined();
+    expect(JSON.stringify(docs)).not.toContain("bass-tab-v1");
+    expect(JSON.stringify(docs)).not.toContain("__TAB_DATA__");
+  });
+
   test("session_sync from owner A → session_history reply only to A", async () => {
     await _pairForTest("ownerA__1234567890");
     await _pairAdditionalForTest("ownerB__abcdefghij", "Android");

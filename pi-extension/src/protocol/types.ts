@@ -470,6 +470,10 @@ export type SessionHistoryEvent =
       bytes?: number;
       caption?: string;
       allow_network?: boolean;
+      /** plan/179 — optional presentation hint; only ever "tab" (kind "html"
+       *  whose bytes are a filled bass TAB sheet). Older apps ignore unknown
+       *  fields and render the html; new apps route to the TabViewer. */
+      viewer?: "tab";
     };
 
 export type ServerMessage =
@@ -609,6 +613,12 @@ export type ServerMessage =
       caption?: string;
       /** HTML only: when true the WebView sandbox permits remote resources. */
       allow_network?: boolean;
+      /** plan/179 — optional presentation hint, only ever "tab" (a filled
+       *  bass TAB sheet pushed as kind "html"). Old apps ignore the unknown
+       *  field and open the same bytes in the plain HtmlViewer (the page's
+       *  own controls still work); new apps open the TabViewer with the
+       *  native gesture bridge. NEVER a new decode-time kind. */
+      viewer?: "tab";
     }
   // Plan/158 — one raw chunk (≤ 1 MiB before base64) of a pushed file,
   // answering a specific `agent_file_fetch`. UNICAST to the requesting peer:

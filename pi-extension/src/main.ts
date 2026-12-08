@@ -6810,6 +6810,7 @@ async function _pageHistory(
         ...(e.bytes ? { bytes: e.bytes } : {}),
         ...(e.caption ? { caption: e.caption } : {}),
         ...(e.allowNetwork ? { allow_network: true } : {}),
+        ...(e.viewer ? { viewer: e.viewer } : {}),
       });
     }
     if (refEvents.length > 0) {

@@ -56,6 +56,84 @@ const SHOW_FILE_PDF_MAX_BYTES = 20 * 1024 * 1024;
 // (the jwl workflow) and zip/apk/office documents.
 const SHOW_FILE_BINARY_MAX_BYTES = 50 * 1024 * 1024;
 const IMAGE_CACHE_PREFIX = "pi-app-";
+// plan/179 — vendored Bass TAB viewer template (source of truth: the music
+// repo; sync with scripts/sync-tab-template.mjs — see vendor/tab-viewer/README.md).
+// Resolved relative to this module so it works identically from src/ (tsx dev)
+// and dist/ (installed package; "vendor" ships via the files array).
+const TAB_TEMPLATE_URL = new URL(
+  "../../vendor/tab-viewer/tab-viewer.template.html",
+  import.meta.url,
+);
+const TAB_TEMPLATE_PLACEHOLDER = "__TAB_DATA__";
+
+export interface BassTabDocument {
+  format: "bass-tab-v1";
+  title?: unknown;
+  measures?: unknown;
+  [key: string]: unknown;
+}
+
+type BassTabParse =
+  | { ok: true; doc: BassTabDocument }
+  | { ok: false; reason: string };
+
+/** Structural gate for a bass-tab-v1 document (plan/179). Deep per-measure
+ *  validation stays in the renderer: the bundled viewer draws broken measures
+ *  with red bars and a problem list instead of failing, which beats refusing
+ *  the push. The extension only checks what would make the push pointless or
+ *  the wire kind wrong: parseable JSON object, `format: "bass-tab-v1"`, and a
+ *  `measures` array. */
+export function parseBassTabDocument(bytes: Buffer): BassTabParse {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch (err) {
+    return { ok: false, reason: `invalid JSON: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "top level must be a JSON object" };
+  }
+  const doc = parsed as BassTabDocument;
+  if (doc.format !== "bass-tab-v1") {
+    return { ok: false, reason: `format is ${JSON.stringify(doc.format ?? null)}, expected "bass-tab-v1"` };
+  }
+  if (!Array.isArray(doc.measures)) {
+    return { ok: false, reason: "missing measures array" };
+  }
+  return { ok: true, doc };
+}
+
+/** Serialize a validated document for embedding in the template's
+ *  `<script type="application/json" id="tab-data">`. Every `<` becomes
+ *  `\u003c`: the only way raw JSON can break out of a script element is a
+ *  literal `</script` (or `<!--`) sequence inside a string, and `<` never
+ *  appears outside strings in JSON. JSON.parse decodes the escape back. */
+export function serializeTabData(doc: BassTabDocument): string {
+  return JSON.stringify(doc).replace(/</g, "\\u003c");
+}
+
+/** Fill the template. Throws when the placeholder count is wrong (a template
+ *  that drifted from the contract must fail the push, not emit a broken
+ *  document). The replacer is a function so `$`-sequences in the data are
+ *  never interpreted as replace patterns. */
+export function fillTabTemplate(template: string, tabData: string): string {
+  const occurrences = template.split(TAB_TEMPLATE_PLACEHOLDER).length - 1;
+  if (occurrences !== 1) {
+    throw new Error(`template has ${occurrences} ${TAB_TEMPLATE_PLACEHOLDER} placeholders, expected 1`);
+  }
+  return template.replace(TAB_TEMPLATE_PLACEHOLDER, () => tabData);
+}
+
+/** The vendored template, read once per process (a push costs one fill + one
+ *  cache write; the 45 KB template read is memoized). Missing template =
+ *  packaging bug: throws and fails the push loudly. */
+let tabTemplateCache: string | undefined;
+function loadTabTemplate(): string {
+  if (tabTemplateCache === undefined) {
+    tabTemplateCache = readFileSync(TAB_TEMPLATE_URL, "utf8");
+  }
+  return tabTemplateCache;
+}
 export type ReceivedImagePreviewDelivery = "immediate" | "defer";
 
 /** The user_message variant off the wire. */
@@ -435,7 +513,7 @@ export function registerShowImageTool(pi: ExtensionAPI, deps: ImagePipelineDeps)
 // flag so the app knows whether the WebView sandbox should permit remote
 // resources (default: blocked).
 
-type ShowFileKind = "markdown" | "text" | "pdf" | "html" | "mermaid" | "file";
+type ShowFileKind = "markdown" | "text" | "pdf" | "html" | "mermaid" | "tab" | "file";
 
 interface ShowFileResult {
   shown: boolean;
@@ -495,6 +573,8 @@ function mimeForFileKind(kind: ShowFileKind): string {
     case "html": return "text/html";
     case "pdf": return "application/pdf";
     case "mermaid": return "text/vnd.mermaid";
+    // plan/179 — the tab KIND's fetchable bytes are the filled HTML page.
+    case "tab": return "text/html";
     case "file": return "application/octet-stream";
   }
 }
@@ -591,6 +671,107 @@ function showFileError(
   };
 }
 
+// ── plan/179 — Bass TAB push (bass-tab-v1 → filled template → kind html) ──
+// The JSON document is validated, the vendored template is filled with it,
+// and the resulting self-contained HTML is what the registry advertises. The
+// wire stays `kind: "html"` (every app decodes that) plus the optional
+// `viewer: "tab"` hint: new apps route it to the TabViewer (gesture bridge +
+// toolbar), old apps ignore the unknown field and render the same bytes in
+// the plain HtmlViewer — the page's own zoom buttons and scroll carry them.
+// No version exchange, no new wire kind, no decode risk on any app.
+function pushTabDocument(
+  doc: BassTabDocument,
+  jsonText: string,
+  rawPath: string,
+  caption: string,
+  deps: ImagePipelineDeps,
+): { content: { type: "text"; text: string }[]; details: ShowFileResult } {
+  let filled: string;
+  try {
+    filled = fillTabTemplate(loadTabTemplate(), serializeTabData(doc));
+  } catch (err) {
+    return showFileError(
+      `could not fill the TAB viewer template: ${err instanceof Error ? err.message : String(err)}`,
+      rawPath,
+    );
+  }
+
+  // The FILLED page is the fetchable artifact: write it to the pushed-files
+  // cache (0700 dir, 0600 file) and register THAT path — the plan/158 fetch
+  // handler serves it with the usual mtime+size guard, unchanged.
+  const cachePath = join(imageCacheRootDir(), `tab-${randomUUID()}.html`);
+  const filledBytes = Buffer.from(filled, "utf8");
+  try {
+    writeFileSync(cachePath, filledBytes, { mode: 0o600 });
+    try { chmodSync(cachePath, 0o600); } catch {}
+  } catch (err) {
+    const msg = fsErrorDetail(err);
+    return showFileError(`could not write the TAB sheet cache file: ${msg}`, rawPath);
+  }
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(cachePath).mtimeMs;
+  } catch (err) {
+    const msg = fsErrorDetail(err);
+    cleanupPreviewFile(cachePath);
+    return showFileError(`could not stat the TAB sheet cache file: ${msg}`, rawPath);
+  }
+
+  const name = basename(rawPath) || rawPath;
+  const fileId = `doc_${randomUUID()}`;
+  const ts = Date.now();
+  try {
+    appendRegistryEntry(registryTargetForCwd(process.cwd()), {
+      fileId,
+      ts,
+      kind: "html",
+      viewer: "tab",
+      mime: "text/html",
+      name,
+      bytes: filledBytes.length,
+      ...(caption ? { caption } : {}),
+      absPath: cachePath,
+      mtimeMs,
+    });
+  } catch (err) {
+    cleanupPreviewFile(cachePath);
+    const msg = fsErrorDetail(err);
+    return showFileError(`could not register ${rawPath} for on-demand fetch: ${msg}`, rawPath);
+  }
+
+  deps.broadcast({
+    type: "agent_file_ref",
+    id: fileId,
+    in_reply_to: ext.currentTurnId ?? "",
+    file_id: fileId,
+    ts,
+    kind: "html",
+    viewer: "tab",
+    mime: "text/html",
+    name,
+    bytes: filledBytes.length,
+    ...(caption ? { caption } : {}),
+  });
+
+  const shown = deps.anyPeerActive();
+  const measures = Array.isArray(doc.measures) ? doc.measures.length : 0;
+  const title = typeof doc.title === "string" && doc.title ? doc.title : undefined;
+  const details: ShowFileResult = {
+    shown,
+    kind: "tab",
+    path: rawPath,
+    mime: "text/html",
+    bytes: filledBytes.length,
+    ...(!shown ? { reason: "no active peer (no paired device connected)" } : {}),
+  };
+  const text = shown
+    ? `Presenting bass TAB sheet to user: ${rawPath}` +
+      ` (${title ? `"${title}", ` : ""}${measures} measures, rendered HTML ${filledBytes.length} bytes).` +
+      " The device shows a reference card and downloads the rendered sheet when the user opens it."
+    : `TAB sheet prepared (${rawPath}) but no paired device is connected right now — it was not displayed.`;
+  return { content: [{ type: "text", text }], details };
+}
+
 /** Core handler for the `show_file` tool: detect kind, read, validate, cap,
  *  broadcast, reply. Bytes never reach the model context (metadata only). */
 function handleShowFile(
@@ -632,7 +813,8 @@ function handleShowFile(
   if (!kind) {
     return showFileError(
       `unsupported/unknown file type — pass kind= explicitly, or use a known extension ` +
-        `(md/markdown, txt/json/yaml/dart/ts/py/... code, html/htm, pdf, mmd/mermaid): ${rawPath}`,
+        `(md/markdown, txt/json/yaml/dart/ts/py/... code, html/htm, pdf, mmd/mermaid, ` +
+        `bass-tab-v1 .json): ${rawPath}`,
       rawPath,
     );
   }
@@ -654,6 +836,8 @@ function handleShowFile(
   // pushed as text; the viewer would show garbage). PDFs and the generic
   // `file` kind skip the read entirely: bytes are served by the fetch handler
   // straight from disk, so a 50 MiB push costs one stat, not 50 MiB of I/O.
+  // Hoisted so the plan/179 tab branch below can reuse the validated bytes.
+  let textBytes: Buffer | undefined;
   if (kind !== "pdf" && kind !== "file") {
     let bytes: Buffer;
     try {
@@ -668,6 +852,29 @@ function handleShowFile(
         rawPath,
       );
     }
+    textBytes = bytes;
+  }
+
+  // plan/179 — UTF-8-validated text bytes can now ALSO be recognized as a
+  // bass-tab-v1 document: explicit kind "tab" always takes the TAB path;
+  // a .json file whose format field matches auto-detects (no kind= needed).
+  // Non-matching JSON pushes keep the old text-viewer behavior.
+  if (kind === "tab" || (kind === "text" && extOf(absPath) === "json")) {
+    const bytes = textBytes!; // set: tab/text are neither pdf nor file
+    const parsed = parseBassTabDocument(bytes);
+    if (kind === "tab") {
+      if (!parsed.ok) {
+        return showFileError(
+          `not a bass-tab-v1 document (${parsed.reason}) — kind "tab" is only for bass-tab-v1 JSON: ${rawPath}`,
+          rawPath,
+        );
+      }
+      return pushTabDocument(parsed.doc, bytes.toString("utf8"), rawPath, caption, deps);
+    }
+    if (parsed.ok) {
+      return pushTabDocument(parsed.doc, bytes.toString("utf8"), rawPath, caption, deps);
+    }
+    // plain JSON: fall through to the regular text push below
   }
 
   const mime = mimeForFileKind(kind);
@@ -742,9 +949,10 @@ export function registerShowFileTool(pi: ExtensionAPI, deps: ImagePipelineDeps):
         description:
           "Path to a file in the repo, relative to the session cwd (or absolute). " +
           "Markdown (.md/.markdown), plain text or code (.txt/.json/.yaml/.dart/.ts/.py/...), " +
-          "PDF (.pdf), HTML (.html/.htm), Mermaid (.mmd/.mermaid), or any binary file " +
-          ".jwlibrary/.zip/.apk/.docx/... — auto-detected as a save/share-only card. " +
-          "Size caps: 1 MiB for text/markdown/html/mermaid, 20 MiB for PDF, 50 MiB for binaries.",
+          "PDF (.pdf), HTML (.html/.htm), Mermaid (.mmd/.mermaid), bass TAB (.json with format " +
+          "bass-tab-v1 — auto-detected), or any binary file .jwlibrary/.zip/.apk/.docx/... — " +
+          "auto-detected as a save/share-only card. " +
+          "Size caps: 1 MiB for text/markdown/html/mermaid/tab, 20 MiB for PDF, 50 MiB for binaries.",
       },
       caption: {
         type: "string",
@@ -753,9 +961,10 @@ export function registerShowFileTool(pi: ExtensionAPI, deps: ImagePipelineDeps):
       },
       kind: {
         type: "string",
-        enum: ["markdown", "text", "pdf", "html", "mermaid", "file"],
+        enum: ["markdown", "text", "pdf", "html", "mermaid", "tab", "file"],
         description:
-          "Override auto-detection and force this viewer kind. Use kind=file for " +
+          "Override auto-detection and force this viewer kind. kind=tab presents a JSON file " +
+          "as a bass TAB sheet (bass-tab-v1 only; auto-detected without kind= anyway). Use kind=file for " +
           "binary files (archives, .jwlibrary backups, office docs): no preview, the " +
           "user gets a card with Save/Share to pull the raw bytes to their phone.",
       },
@@ -775,19 +984,25 @@ export function registerShowFileTool(pi: ExtensionAPI, deps: ImagePipelineDeps):
     label: "Show file to user",
     description:
       "Display a document file from the repo to the user on their paired mobile app — " +
-      "Markdown, plain text/code, PDF, HTML (with JavaScript), or a Mermaid diagram, each opening " +
+      "Markdown, plain text/code, PDF, HTML (with JavaScript), a Mermaid diagram, or a bass " +
+      "TAB transcription (bass-tab-v1 JSON is auto-detected and rendered as a TAB sheet with " +
+      "pan/zoom), each opening " +
       "a full-screen viewer. Binary files (.jwlibrary, .zip, .apk, office docs, ...) render a " +
       "save/share-only card: kind is auto-detected from the extension, or force it with kind=file. " +
       "Use when the user asks to see/read/open/send a file that is not an " +
-      "image (use show_image for images). Only METADATA is broadcast (kind, name, mime, size); " +
+      "image (use show_image for images). To present a bass TAB transcription to the user, just " +
+      "show_file the .json — it renders as an interactive TAB sheet. Only METADATA is broadcast " +
+      "(kind, name, mime, size); " +
       "the app downloads the bytes on demand when the user opens/saves/shares the file, so " +
       "large files work. Returns only metadata (kind, path, mime, size) — never the content — " +
       "so it does not bloat the model context. For HTML, JavaScript always runs; network is " +
       "blocked unless you pass allowNetwork:true. Mermaid renders offline from a bundled renderer.",
     promptSnippet:
       "show_file({path, caption?, kind?, allowNetwork?}): display a Markdown/text/PDF/HTML/Mermaid file " +
-      "from disk to the user on their phone (full-screen viewer; bytes download on demand). HTML runs JS; " +
-      "network blocked unless allowNetwork. Mermaid (.mmd) renders offline. Binary files (kind=file: " +
+      "or a bass TAB transcription (bass-tab-v1 JSON) from disk to the user on their phone (full-screen viewer; " +
+      "bytes download on demand). HTML runs JS; " +
+      "network blocked unless allowNetwork. Mermaid (.mmd) renders offline. TAB JSON renders as an interactive " +
+      "bass TAB sheet. Binary files (kind=file: " +
       ".jwlibrary, .zip, .docx, ...) show a save/share card. Returns metadata only.",
     parameters: ShowFileParams,
     execute: async (_toolCallId, params) =>

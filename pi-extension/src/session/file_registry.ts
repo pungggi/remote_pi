@@ -38,6 +38,10 @@ export interface AgentFileRegistryEntry {
   caption?: string;
   /** HTML only: the WebView sandbox may load remote resources. */
   allowNetwork?: boolean;
+  /** plan/179 — presentation hint for kind "html" pushes. "tab" = the bytes
+   *  are a filled bass TAB sheet; new apps render them in the TabViewer, old
+   *  apps ignore the field and use the plain HtmlViewer. */
+  viewer?: "tab";
   /** Absolute PC path. NEVER serialized onto the wire. */
   absPath: string;
   /** mtimeMs at push time (staleness guard). */
@@ -122,6 +126,9 @@ function parseEntry(line: string): AgentFileRegistryEntry | null {
   const caption = asString(o.caption);
   if (caption) entry.caption = caption;
   if (o.allowNetwork === true) entry.allowNetwork = true;
+  // plan/179 — presentation hint; tolerated absent (pre-179 pushes) and only
+  // carried for the known value so a corrupt line can't inject garbage kinds.
+  if (o.viewer === "tab") entry.viewer = "tab";
   return entry;
 }
 
