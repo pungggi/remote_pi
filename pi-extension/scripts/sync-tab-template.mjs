@@ -10,7 +10,10 @@
 // Source resolution order:
 //   1. --from <dir>
 //   2. env MUSIC_TAB_VIEWER_DIR
-//   3. the sibling checkout C:/Users/Alessandro/source/music_work_tab-viewer
+//   3. the sibling checkout music_work_tab-viewer next to this repo's
+//      grandparent directory (…/source/music_work_tab-viewer when the pi
+//      packages live under …/source/pi/packages/) — fails with a clear
+//      message when that is absent
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -21,14 +24,15 @@ const dest = join(pkgRoot, "vendor", "tab-viewer", "tab-viewer.template.html");
 
 const fromIdx = process.argv.indexOf("--from");
 const argFrom = fromIdx > 0 ? process.argv[fromIdx + 1] : undefined;
-const srcRoot = resolve(argFrom ?? process.env.MUSIC_TAB_VIEWER_DIR ??
-  "C:/Users/Alessandro/source/music_work_tab-viewer");
+// <repo>/pi-extension → up four levels lands beside the `packages` dir's parent.
+const defaultRoot = resolve(pkgRoot, "..", "..", "..", "..", "music_work_tab-viewer");
+const srcRoot = resolve(argFrom ?? process.env.MUSIC_TAB_VIEWER_DIR ?? defaultRoot);
 const src = join(srcRoot, "viewer", "dist", "tab-viewer.template.html");
 
 if (!existsSync(src)) {
   console.error(`[sync-tab-template] template not found at ${src}`);
   console.error("[sync-tab-template] Pass --from <music repo dir>, set MUSIC_TAB_VIEWER_DIR,");
-  console.error("[sync-tab-template] or build it first: node viewer/build-standalone.js --template");
+  console.error("[sync-tab-template] or build it first in the music repo: node viewer/build-standalone.js --template");
   process.exit(1);
 }
 

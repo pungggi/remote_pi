@@ -681,7 +681,6 @@ function showFileError(
 // No version exchange, no new wire kind, no decode risk on any app.
 function pushTabDocument(
   doc: BassTabDocument,
-  jsonText: string,
   rawPath: string,
   caption: string,
   deps: ImagePipelineDeps,
@@ -739,6 +738,10 @@ function pushTabDocument(
     return showFileError(`could not register ${rawPath} for on-demand fetch: ${msg}`, rawPath);
   }
 
+  // Broadcast is best-effort on every pipeline (same as images and generic
+  // documents): a throwing transport must not undo the push, because the
+  // registry entry already exists by now and the app fetches lazily. A
+  // deleted cache file would leave a dangling ref in the sidecar instead.
   deps.broadcast({
     type: "agent_file_ref",
     id: fileId,
@@ -869,10 +872,10 @@ function handleShowFile(
           rawPath,
         );
       }
-      return pushTabDocument(parsed.doc, bytes.toString("utf8"), rawPath, caption, deps);
+      return pushTabDocument(parsed.doc, rawPath, caption, deps);
     }
     if (parsed.ok) {
-      return pushTabDocument(parsed.doc, bytes.toString("utf8"), rawPath, caption, deps);
+      return pushTabDocument(parsed.doc, rawPath, caption, deps);
     }
     // plain JSON: fall through to the regular text push below
   }
