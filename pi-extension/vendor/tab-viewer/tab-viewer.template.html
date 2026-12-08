@@ -17,11 +17,17 @@
 :root { color-scheme: light; }
 * { box-sizing: border-box; }
 
+html, body { height: 100%; }
 body {
   margin: 0;
   font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
   background: #eef1f4;
   color: #111;
+  /* Column flex with a scrolling sheet area: the header stays put and
+     #sheetScroller is the real scroll container. An embedding host (the
+     Piper app) pans through window.tabPanBy, which scrolls that element. */
+  display: flex;
+  flex-direction: column;
 }
 
 /* ---------- Header (title / artist / tempo / controls) ---------- */
@@ -81,7 +87,7 @@ body {
 
 /* ---------- Sheet (rendered systems) ---------- */
 
-#sheetScroller { padding: 12px 16px 28px; overflow: auto; }
+#sheetScroller { padding: 12px 16px 28px; overflow: auto; flex: 1 1 auto; min-height: 0; }
 .sheet {
   /* Fixed layout width = A4 landscape content width, so screen and print match. */
   width: 1032px;
@@ -122,7 +128,11 @@ body {
 .barline.repeat  { stroke: #2b2b2b; stroke-width: 3; }
 .repeat-dot      { fill: #2b2b2b; }
 
-.num              { fill: #111; font-weight: 600; }
+/* Fret numbers carry a white halo (painted under the fill) so the string
+   line never runs through the digit. On an invalid measure the halo takes
+   the tint colour, otherwise white boxes would show on the red tint. */
+.num              { fill: #111; font-weight: 600; paint-order: stroke; stroke: #fff; stroke-width: 3px; stroke-linejoin: round; }
+.measure.bad .num { stroke: #fbefef; }
 .num.ghost        { fill: #666; font-weight: 500; }
 .num.dead         { font-weight: 700; }
 .num.grace        { fill: #444; font-weight: 600; }
@@ -163,14 +173,14 @@ body {
 @media print {
   @page { size: A4 landscape; margin: 10mm; }
 
-  body { background: #fff; }
+  body { background: #fff; display: block; height: auto; }
   /* Controls and hints are screen-only affordances. */
   .controls, .drop-hint, .drop-overlay, #fileInput { display: none !important; }
 
   .app-header { padding: 0 0 4px; }
   .app-header h1 { font-size: 18px; }
 
-  #sheetScroller { padding: 0; overflow: visible; }
+  #sheetScroller { padding: 0; overflow: visible; flex: none; }
   /* Reset screen-only zoom so the sheet prints at exactly the layout size. */
   .sheet { zoom: 1 !important; box-shadow: none; width: auto; margin: 0; padding: 0; border-radius: 0; }
 
@@ -258,6 +268,7 @@ const SYS_PAD      = 6;    // inset at both ends of a system
 const MEASURE_PAD  = 12;   // inner padding on each side of a measure
 const TICK_FLOOR   = 8;    // never squeeze below this px per 16th
 const TICK_CAP     = 15;   // never stretch above this px per 16th
+const MAX_MEASURES = 5;    // system length cap, even for empty measures
 const LINE_SP      = 14;   // distance between tab lines
 const STAFF_TOP    = 30;   // y of the top tab line
 const STEM_LEN     = 30;   // how far below the bottom line stems/beams go
@@ -439,30 +450,93 @@ function buildMeasure(raw, idx, time, tuning, problems) {
   return measure;
 }
 
-/* Minimum px-per-16th this measure needs so adjacent numbers never touch.
-   Works on distinct ticks: all segments on one tick (a double stop and its
-   grace note) share the same x, so the tick's footprint is the widest label
-   of the group, plus the grace note nudged in left of it. */
+/* Relative x positions of the notes that share ONE tick (0 = the tick's
+   nominal x). Used by the spacing estimate AND the real layout, so a pushed
+   note can never collide with its neighbour.
+ *
+   Order: primaries (no `chord_with`) claim their string at x = 0; double-stop
+   secondaries stack at their primary's x; a note whose string is already
+   claimed at this tick (bad data: two frets on one string) is pushed to the
+   right of the earlier one instead of overprinting it. Grace notes sit left
+   of their main note. Returns a Map seg -> relative x. */
+function layoutTick(segs) {
+  const rel = new Map();
+  const strings = {};
+  segs.forEach((s) => { s.secondaries = []; s.primary = null; s.overlap = false; });
+  const claim = (s, x) => {
+    const other = strings[s.string];
+    if (other !== undefined) {
+      x = rel.get(other) + other.w / 2 + s.w / 2 + 3;
+      s.overlap = true;
+    } else {
+      strings[s.string] = s;
+    }
+    rel.set(s, x);
+  };
+  const main = segs.filter((s) => !s.grace);
+  const primaries = main.filter((s) => !s.chordWith);
+  const secondaries = main.filter((s) => s.chordWith);
+  primaries.forEach((s) => claim(s, 0));
+  secondaries.forEach((s) => {
+    const primary = primaries[0] || main[0];
+    if (!primary.secondaries) primary.secondaries = [];
+    s.primary = primary;
+    primary.secondaries.push(s);
+    claim(s, rel.get(primary));
+  });
+  const anchor = primaries[0] || main[0];
+  segs.filter((s) => s.grace).forEach((s) => {
+    rel.set(s, anchor ? -(anchor.w / 2 + s.w / 2 + 5) : 0);
+  });
+  return rel;
+}
+
+/* Horizontal footprint of one tick: from its leftmost to its rightmost ink,
+   relative to the tick's nominal x. */
+function tickExtent(segs) {
+  const rel = layoutTick(segs);
+  let left = Infinity;
+  let right = -Infinity;
+  segs.forEach((s) => {
+    const x = rel.get(s);
+    left = Math.min(left, x - s.w / 2);
+    right = Math.max(right, x + s.w / 2);
+  });
+  return { left, right };
+}
+
+/* Minimum px-per-16th this measure needs so neighbouring glyphs never touch.
+   Works tick by tick on the footprints from tickExtent. Rests count half
+   width: their stub is faint, and giving them full width would waste space. */
 function computeMinTick(measure) {
-  const groups = []; // [{ t, w }]
+  const byTick = new Map();
   for (const s of measure.segs) {
-    if (s.type === 'rest') continue;
-    const w = approxW(segLabel(s), segFont(s));
-    let g = groups.find((x) => x.t === s.t);
-    if (!g) { g = { t: s.t, w: 0, grace: 0 }; groups.push(g); }
-    if (s.grace) g.grace = Math.max(g.grace, w); else g.w = Math.max(g.w, w);
+    s.w = approxW(segLabel(s), segFont(s)); // label width; layoutTick needs it
+    if (!byTick.has(s.t)) byTick.set(s.t, { notes: [], rest: false });
+    const g = byTick.get(s.t);
+    if (s.type === 'note') g.notes.push(s); else g.rest = true;
   }
-  groups.sort((a, b) => a.t - b.t);
+  const groups = [...byTick.entries()].sort((a, b) => a[0] - b[0]).map(([t, g]) => {
+    let left = Infinity;
+    let right = -Infinity;
+    if (g.notes.length) {
+      const e = tickExtent(g.notes);
+      left = e.left;
+      right = e.right;
+    }
+    if (g.rest) {
+      left = Math.min(left, -5);
+      right = Math.max(right, 5);
+    }
+    return { t, left, right };
+  });
   let need = 0;
-  for (let i = 0; i < groups.length; i++) {
-    const next = groups[i + 1];
-    if (!next) break;
-    const gapTicks = next.t - groups[i].t;
+  for (let i = 0; i < groups.length - 1; i++) {
+    const gapTicks = groups[i + 1].t - groups[i].t;
     // 5 px is the closest two fret numbers may sit: tight enough that a
     // 16th-note run still fits four measures per system, loose enough that
     // bold digits never touch.
-    const dist = groups[i].w / 2 + next.w / 2 + next.grace + 5;
-    need = Math.max(need, dist / gapTicks);
+    need = Math.max(need, (groups[i].right - groups[i + 1].left + 5) / gapTicks);
   }
   return need;
 }
@@ -511,23 +585,28 @@ function packSystems(measures) {
   const flush = () => {
     if (!cur.length) return;
     const pads = 2 * MEASURE_PAD * cur.length;
-    let tick = Math.max(curMin, (avail - pads) / curTicks);
+    const fit = (avail - pads) / curTicks;
+    // Stretch to the cap at most, but always honour the measures' minimum:
+    // a cap that overrules a minimum would push numbers into each other.
+    let tick = Math.max(Math.min(fit, TICK_CAP), curMin);
     if (tick * curTicks + pads > avail + 0.5) {
-      // Dense measures forced the width up: squeeze to stay on the page.
-      tick = Math.max(TICK_FLOOR, (avail - pads) / curTicks);
+      // Even the minimum cannot fit: squeeze (collisions are accepted rather
+      // than a system wider than the page).
+      tick = Math.max(TICK_FLOOR, fit);
     }
-    systems.push({ tick: clamp(tick, TICK_FLOOR, TICK_CAP), measures: cur });
+    systems.push({ tick, measures: cur });
     cur = []; curTicks = 0; curMin = 0;
   };
 
   for (const m of measures) {
+    if (cur.length >= MAX_MEASURES) flush();
     const count = cur.length + 1;
     const t2 = curTicks + m.innerTicks;
     const min2 = Math.max(curMin, m.minTick);
     const pads = 2 * MEASURE_PAD * count;
-    // Stretch fit: the measures of a system share the available width.
-    // (minTick may raise it; only then can the trial overflow.)
-    const tick = Math.max(min2, (avail - pads) / t2);
+    // Stretch fit (capped), raised to the measures' minimum when needed,
+    // and never below the floor: empty measures still get a readable width.
+    const tick = Math.max(Math.min((avail - pads) / t2, TICK_CAP), min2, TICK_FLOOR);
     const needed = tick * t2 + pads;
     if (needed > avail + 0.5 && cur.length) flush(); // does not fit: new system
     cur.push(m);
@@ -591,33 +670,25 @@ function assignPositions(model, systems) {
       if (m.sectionName) prevSection = m.sectionName;
       if (m.beat1Chord) prevChord = m.beat1Chord;
 
-      // Pass 1: every note that owns its tick (no `chord_with`), plus rests
-      // and grace notes. A grace note printed on the same tick as its main
-      // note is nudged left so both stay readable (graces own no time).
-      m.segs.forEach((s, i) => {
-        s.xAbs = m.x + MEASURE_PAD + sys.tick * s.t;
+      // x positions: nominal x per tick, then layoutTick() for the notes on
+      // each tick (double stops stack, same-string collisions are pushed
+      // right, grace notes sit left of their main note).
+      m.segs.forEach((s) => {
         s.w = approxW(segLabel(s), segFont(s));
-        const next = m.segs[i + 1];
-        if (s.grace && next && next.t === s.t && !next.grace) {
-          s.xAbs -= s.w / 2 + approxW(segLabel(next), segFont(next)) / 2 + 5;
-        }
-        if (s.type === 'note' && !s.chordWith && !s.grace) s.secondaries = [];
+        s.xAbs = m.x + MEASURE_PAD + sys.tick * s.t;
         s.sysIdx = si;
         s.measure = m;
         flat.push(s);
       });
-
-      // Pass 2: double-stop secondaries stack on their own string at the
-      // PRIMARY's x (the note on the same tick without `chord_with`).
+      const notesByTick = new Map();
       m.segs.forEach((s) => {
-        if (!s.chordWith) return;
-        const primary = m.segs.find((p) => p !== s && p.t === s.t && p.type === 'note' && !p.chordWith && !p.grace)
-          || m.segs.find((p) => p !== s && p.t === s.t && p.type === 'note' && !p.grace);
-        if (primary) {
-          s.xAbs = primary.xAbs;
-          s.primary = primary;
-          primary.secondaries.push(s);
-        }
+        if (s.type !== 'note') return;
+        if (!notesByTick.has(s.t)) notesByTick.set(s.t, []);
+        notesByTick.get(s.t).push(s);
+      });
+      notesByTick.forEach((segs, t) => {
+        const rel = layoutTick(segs);
+        segs.forEach((s) => { s.xAbs = m.x + MEASURE_PAD + sys.tick * t + rel.get(s); });
       });
       x += m.w;
     });
@@ -632,6 +703,8 @@ function assignPositions(model, systems) {
     s.slideFrom = null;
     s.slurFrom = null;
     s.slideOutTo = null;
+    s.outgoing = [];
+    s.incoming = [];
     if (!s.grace && s.type === 'note') {
       if (s.tieAuto) {
         let j = i + 1;
@@ -645,34 +718,47 @@ function assignPositions(model, systems) {
       }
     }
     if (s.slide || s.tieFrom || s.legato) {
-      // Source of a slide-in or a slur (tie_from / legato): the previous
-      // NOTE, preferring the same string, skipping rests and other slices
-      // of this event.
-      let same = null;
-      let any = null;
+      // Source of a slide-in or a slur (tie_from / legato): the immediately
+      // preceding NOTE in time (any string), skipping rests and other slices
+      // of this event. It must be near: this measure or the one before. A
+      // note pages back is not a slur target, it is just the last note.
+      let src = null;
       for (let j = i - 1; j >= 0; j--) {
         const c = flat[j];
         if (c.id === s.id || c.type !== 'note' || c.grace) continue;
-        if (!any) any = c;
-        if (c.string === s.string) { same = c; break; }
+        src = c;
+        break;
       }
-      const src = same || any;
+      if (src && src.measure.idx < s.measure.idx - 1) src = null;
       if (s.slide) s.slideFrom = src;
       if (s.tieFrom || s.legato) s.slurFrom = src;
     }
     if (s.slideOut) {
-      // Target of a slide-out: the next note inside this measure, same
-      // string preferred. None: the viewer draws a short line to the right.
-      let same = null;
-      let any = null;
+      // Target of a slide-out: the next note inside this measure, any
+      // string. None: the viewer draws a short line to the right.
+      let src = null;
       for (let j = i + 1; j < flat.length && flat[j].measure === s.measure; j++) {
         const c = flat[j];
         if (c.id === s.id || c.type !== 'note' || c.grace) continue;
-        if (!any) any = c;
-        if (c.string === s.string) { same = c; break; }
+        src = c;
+        break;
       }
-      s.slideOutTo = same || any;
+      s.slideOutTo = src;
     }
+  });
+
+  // Connections between two notes (tie, slur, slide-in). Each is recorded
+  // on BOTH ends so each system can draw its own half when the two notes
+  // fall on different systems (an SVG cannot span systems).
+  const link = (from, to, kind) => {
+    if (!from || !to) return;
+    from.outgoing.push({ to, kind });
+    to.incoming.push({ from, kind });
+  };
+  flat.forEach((s) => {
+    if (s.tieTo) link(s, s.tieTo, 'tie');
+    if (s.slurFrom) link(s.slurFrom, s, s.legato ? 'slur' : 'tie');
+    if (s.slideFrom) link(s.slideFrom, s, 'slide');
   });
 }
 
@@ -755,22 +841,29 @@ function renderSystem(model, sys, si, geo) {
   });
 
   // Ties, slurs and slides run in a second pass so arcs can cross barlines
-  // freely (both endpoints are already placed by now).
-  sys.measures.forEach((m) => {
-    m.segs.forEach((s) => {
-      if (s.tieTo) drawTie(g, s, s.tieTo, geo, 'tie');
-      if (s.slurFrom) drawTie(g, s.slurFrom, s, geo, s.legato ? 'tie slur' : 'tie');
-      if (s.slide && s.slideFrom) drawSlide(g, s, s.slideFrom, geo);
-      if (s.slideOut) drawSlideOut(g, s, geo);
+  // freely. A connection whose other end is on another system is drawn as
+  // a stub towards that system's edge, on BOTH systems.
+  sys.measures.forEach((m) => m.segs.forEach((s) => {
+    s.outgoing.forEach((o) => {
+      if (o.to.sysIdx === s.sysIdx) drawArc(g, s, o.to, geo, o.kind);
+      else drawArcStub(g, s, null, geo, o.kind);
     });
-  });
+    s.incoming.forEach((c) => {
+      if (c.from.sysIdx !== s.sysIdx) drawArcStub(g, null, s, geo, c.kind);
+    });
+    if (s.slideOut) drawSlideOut(g, s, geo);
+  }));
 
   return svg;
 }
 
 /* One measure: tint (if invalid), lines, barlines, header row, numbers,
    stems/beams, rests, decorations, tuplets, annotations. */
-function drawMeasure(model, g, m, sys, geo) {
+function drawMeasure(model, parent, m, sys, geo) {
+  // Each measure lives in its own group: the digit halo (see style.css
+  // .num) must take the measure's background, white or the red tint.
+  const g = svgEl('g', { class: 'measure' + (m.bad ? ' bad' : ''), 'data-n': m.n });
+  parent.appendChild(g);
   const staffBottom = geo.staffBottom;
   const staffTop = STAFF_TOP;
   const raw = m.raw || {};
@@ -895,15 +988,43 @@ function drawCheckBadge(g, cx, cy, text) {
 
 /* --- numbers, stems, flags, beams ------------------------------------- */
 
+/* Vertical centring of fret digits on their string line.
+ *
+ * `dominant-baseline: central` centres the font's EM box, not the glyph:
+ * digits have no descender, so their ink sits about 0.3 em ABOVE the line.
+ * The canvas API measures the real ink box of a glyph, so the alphabetic
+ * baseline goes at line + (inkAscent - inkDescent) / 2. Measured once per
+ * font; falls back to cap-height / 2 of a typical sans font. */
+const inkCenterCache = {};
+function inkCenterOffset(weight, size, sample) {
+  const key = weight + '|' + size + '|' + sample;
+  if (key in inkCenterCache) return inkCenterCache[key];
+  let off = size * 0.36;
+  try {
+    const c = inkCenterOffset.canvas || (inkCenterOffset.canvas = document.createElement('canvas'));
+    const ctx = c.getContext('2d');
+    const family = getComputedStyle(document.body).fontFamily || 'sans-serif';
+    ctx.font = weight + ' ' + size + 'px ' + family;
+    const m = ctx.measureText(sample);
+    if (m && isFinite(m.actualBoundingBoxAscent) && isFinite(m.actualBoundingBoxDescent)) {
+      off = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    }
+  } catch (e) { /* keep the fallback */ }
+  inkCenterCache[key] = off;
+  return off;
+}
+
 function drawNumber(g, s, geo) {
-  const y = lineYFor(geo, s.string) - (s.grace ? 2 : 0);
   const dead = s.fret === 'x' || s.fret === 'X';
+  // Centre the DIGIT's ink (not the parentheses of a ghost note) on the line.
+  const sample = dead ? 'x' : (String(s.fret).replace(/[^0-9A-Za-z]/g, '') || '0');
+  const weight = dead ? 700 : (s.ghost ? 500 : 600);
+  const y = lineYFor(geo, s.string) - (s.grace ? 2 : 0) + inkCenterOffset(weight, segFont(s), sample);
   const cls = 'num' + (s.ghost ? ' ghost' : '') + (dead ? ' dead' : '') + (s.grace ? ' grace' : '');
   const t = svgEl('text', {
     class: cls,
     x: s.xAbs, y,
     'text-anchor': 'middle',
-    'dominant-baseline': 'central',
     'font-size': segFont(s),
   });
   t.textContent = segLabel(s);
@@ -1043,21 +1164,47 @@ function drawSixteenthRest(g, x, y) {
   g.appendChild(svgEl('line', { class: 'rest-glyph stroke', x1: x - 1, y1: y - 5.2, x2: x + 2.6, y2: y + 6.5 }));
 }
 
-/* --- ties, slides, staccato, augmentation dots -------------------------- */
+/* --- ties, slurs, slides, staccato, augmentation dots ------------------- */
+
+/* A connection between two notes on the same system. */
+function drawArc(g, from, to, geo, kind) {
+  if (kind === 'slide') drawSlide(g, to, from, geo);
+  else drawTie(g, from, to, geo, kind === 'slur' ? 'tie slur' : 'tie');
+}
+
+/* The half of a connection that reaches past a system edge: a short arc
+   (or slide line) from the note to the barline, or from the barline to the
+   note. Exactly one of `from` / `to` is given. */
+function drawArcStub(g, from, to, geo, kind) {
+  const seg = from || to;
+  const m = seg.measure;
+  const x1 = from ? from.xAbs + from.w / 2 + 1.5 : m.x + 3;
+  const x2 = to ? to.xAbs - to.w / 2 - 1.5 : m.x + m.w - 3;
+  if (x2 - x1 < 3) return;
+  const y = lineYFor(geo, seg.string) - 8;
+  if (kind === 'slide') {
+    g.appendChild(svgEl('line', { class: 'slide-line', x1, y1: y + 10, x2, y2: y + 10 }));
+    return;
+  }
+  const midX = (x1 + x2) / 2;
+  const midY = y - clamp((x2 - x1) * 0.3, 2.5, 8);
+  g.appendChild(svgEl('path', {
+    class: kind === 'slur' ? 'tie slur' : 'tie',
+    d: 'M ' + x1 + ' ' + y + ' Q ' + midX + ' ' + midY + ' ' + x2 + ' ' + y,
+  }));
+}
 
 function drawTie(g, s, target, geo, cls) {
-  const m = s.measure;
+  // Same system only (drawArc routes cross-system connections to stubs).
   const y1 = lineYFor(geo, s.string) - 8;
   const y2 = lineYFor(geo, target.string) - 8;
-  let x1 = s.xAbs + s.w / 2 + 1.5;
-  let x2 = target.xAbs - target.w / 2 - 1.5;
-  if (target.sysIdx !== s.sysIdx || target.measure !== m) {
-    // Target lives on another system: draw a short arc to the barline.
-    x2 = m.x + m.w - 3;
-  }
+  const x1 = s.xAbs + s.w / 2 + 1.5;
+  const x2 = target.xAbs - target.w / 2 - 1.5;
   if (x2 - x1 < 3) return;
   const midX = (x1 + x2) / 2;
-  const midY = Math.min(y1, y2) - 8;
+  // Arc height grows with its width: a fixed height turns a short slur
+  // between two adjacent notes into a "^".
+  const midY = Math.min(y1, y2) - clamp((x2 - x1) * 0.3, 2.5, 8);
   g.appendChild(svgEl('path', { class: cls || 'tie', d: 'M ' + x1 + ' ' + y1 + ' Q ' + midX + ' ' + midY + ' ' + x2 + ' ' + y2 }));
 }
 
@@ -1065,11 +1212,10 @@ function drawSlide(g, s, from, geo) {
   const m = s.measure;
   const y1 = lineYFor(geo, from.string) + 2;
   const y2 = lineYFor(geo, s.string) - 2;
-  let x1 = from.xAbs + from.w / 2 + 2;
-  let x2 = s.xAbs - s.w / 2 - 2;
-  if (from.sysIdx !== s.sysIdx) x1 = m.x + 2;
+  const x1 = from.xAbs + from.w / 2 + 2;
+  const x2 = s.xAbs - s.w / 2 - 2;
   if (x2 - x1 < 4) return;
-  slideLine(g, x1, y1, x2, y2);
+  slideLine(g, x1, y1, x2, y2, m);
 }
 
 /* Slide OUT of a note (`slide_out`): the line leaves to the right, toward
@@ -1089,14 +1235,17 @@ function drawSlideOut(g, s, geo) {
     y2 = y1;
   }
   if (x2 - x1 < 4) return;
-  slideLine(g, x1, y1, x2, y2);
+  slideLine(g, x1, y1, x2, y2, m);
 }
 
-function slideLine(g, x1, y1, x2, y2) {
+function slideLine(g, x1, y1, x2, y2, measure) {
   g.appendChild(svgEl('line', { class: 'slide-line', x1, y1, x2, y2 }));
-  // "sl." goes BELOW the slide line: the space above is where tie arcs live,
-  // and slides and ties often span the same two notes.
-  const t = svgEl('text', { class: 'slide-txt', x: (x1 + x2) / 2, y: Math.max(y1, y2) + 11, 'text-anchor': 'middle' });
+  // "sl." sits BELOW the slide line (the space above is where tie arcs
+  // live), unless a rest glyph is printed there: then it moves above.
+  const cx = (x1 + x2) / 2;
+  const restBelow = measure && measure.segs.some((r) => r.type === 'rest' && Math.abs(r.xAbs - cx) < 14);
+  const y = restBelow ? Math.min(y1, y2) - 5 : Math.max(y1, y2) + 11;
+  const t = svgEl('text', { class: 'slide-txt', x: cx, y, 'text-anchor': 'middle' });
   t.textContent = 'sl.';
   g.appendChild(t);
 }
@@ -1307,7 +1456,12 @@ window.tabZoomBy = function (factor) {
   applyZoom();
 };
 window.tabPanBy = function (dx, dy) {
-  document.getElementById('sheetScroller').scrollBy(dx, dy);
+  // Scroll the sheet area; if some host layout made another element the
+  // scroll container, fall back to the window so panning always moves.
+  const sc = document.getElementById('sheetScroller');
+  const before = sc.scrollTop + sc.scrollLeft;
+  sc.scrollBy(dx, dy);
+  if (sc.scrollTop + sc.scrollLeft === before && (dx || dy)) window.scrollBy(dx, dy);
 };
 window.tabFit = function () {
   const w = document.getElementById('sheetScroller').clientWidth - 20;
