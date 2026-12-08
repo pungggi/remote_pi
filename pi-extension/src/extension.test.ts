@@ -7717,6 +7717,45 @@ describe("model meta", () => {
     }
   });
 
+  test("hello carries the model the supervisor started the session with, not the configured default", async () => {
+    // A session the app starts with a model (plans 124 and 173) is spawned by
+    // the supervisor with `--model provider/id`. The SDK resolves it lazily,
+    // so at connect the extension knew only the configured default and
+    // announced that until the first turn (0.10.10 corrects it there). The
+    // exact model now rides the child's environment too, and is believed.
+    const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-start-model-"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ defaultProvider: "ollama", defaultModel: "ornith-coder:latest" }),
+    );
+    const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    const prevStartModel = process.env["REMOTE_PI_START_MODEL"];
+    process.env["PI_CODING_AGENT_DIR"] = "/tmp/pi-no-such-agent-dir-start-model";
+    process.env["REMOTE_PI_START_MODEL"] = "strata/qwen4-35b-a3b-ud-q4_k_xl";
+    try {
+      const capturedOpts: Array<{ roomMeta?: { model?: string; provider?: string } }> = [];
+      _defaultConnectImpl = async (opts?: unknown) => {
+        capturedOpts.push(opts as { roomMeta?: { model?: string; provider?: string } });
+      };
+
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx(cwd)); // no live model at connect
+
+      expect(capturedOpts).toHaveLength(1);
+      // The test registry does not know this model, so its id is announced as is.
+      expect(capturedOpts[0]!.roomMeta?.model).toBe("qwen4-35b-a3b-ud-q4_k_xl");
+      expect(capturedOpts[0]!.roomMeta?.provider).toBe("strata");
+      expect(ext.currentProvider).toBe("strata");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
+      if (prevStartModel === undefined) delete process.env["REMOTE_PI_START_MODEL"];
+      else process.env["REMOTE_PI_START_MODEL"] = prevStartModel;
+      try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  });
+
   test("a daemon running another model than its configured default corrects the room at its first turn", async () => {
     // The default read at connect (previous test) is a GUESS. A session that
     // was resumed, or started with --model / PI_MODEL, runs another model, and
