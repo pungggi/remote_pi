@@ -28,6 +28,18 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
   - **Compatibility**: older apps ignore the hint and open the same page as
     a plain HTML document, whose own zoom buttons still work.
 
+### Fixed
+
+- **HTML viewer: vertical scrolling and panning now reach the page.** A
+  swipe-down-to-close gesture sat above every HTML document and took the
+  touch away from it, so a long page could not be scrolled and a pan/zoom
+  sheet could not be dragged up or down. A fast downward drag even closed
+  the viewer.
+  - **What changes**: for HTML and Mermaid documents the close gesture now
+    applies to the top bar only. The content area belongs to the page.
+  - **Unchanged**: the Close button, and swipe-down for text, Markdown and
+    PDF documents.
+
 ---
 ## [1.6.7] - 2026-12-08
 

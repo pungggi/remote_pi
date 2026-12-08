@@ -42,6 +42,14 @@ class DocViewerPage extends StatefulWidget {
   final String caption;
   final bool allowNetwork; // HTML only
 
+  /// Test seam: replaces the kind's sub-viewer with [bodyOverride] when set.
+  /// The html and mermaid viewers embed a WebView, which cannot run under the
+  /// widget-test binding, while the gesture wiring AROUND the content is what
+  /// needs a test (see [_contentOwnsVerticalDrags]). Production code never
+  /// passes it.
+  @visibleForTesting
+  final Widget Function()? bodyOverride;
+
   const DocViewerPage({
     super.key,
     required this.bytes,
@@ -51,13 +59,21 @@ class DocViewerPage extends StatefulWidget {
     this.mime,
     this.caption = '',
     this.allowNetwork = false,
+    this.bodyOverride,
   });
 
-  /// plan/179 — the tab presentation of an html push is an immersive,
-  /// self-gesturing viewer (like mermaid): the wrapper must not claim
-  /// vertical drags for the swipe-to-dismiss.
-  bool get _immersiveGestures =>
-      kind == 'mermaid' || (kind == 'html' && viewer == 'tab');
+  /// Kinds whose content owns every vertical drag: a WebView-based viewer
+  /// (html pages, the TAB sheet, mermaid) scrolls or pans itself. The
+  /// swipe-to-dismiss recognizer must then stay OFF the content: on a real
+  /// device it won the gesture arena over the platform view, which then only
+  /// received touchcancel — the page could not pan vertically at all, and a
+  /// fast downward pan closed the viewer instead (device report, plan/179
+  /// follow-up; plan/144 hit the same effect on mermaid). For these kinds the
+  /// gesture lives on the top bar only. Text, markdown, PDF and the binary
+  /// body keep the full-area detector: their own scrollables win the arena
+  /// where they scroll, and the swipe-to-dismiss stays available everywhere
+  /// else.
+  bool get _contentOwnsVerticalDrags => kind == 'html' || kind == 'mermaid';
 
   @override
   State<DocViewerPage> createState() => _DocViewerPageState();
@@ -197,6 +213,8 @@ class _DocViewerPageState extends State<DocViewerPage> {
   }
 
   Widget _bodyForKind() {
+    final override = widget.bodyOverride;
+    if (override != null) return override();
     switch (widget.kind) {
       case 'markdown':
         return MarkdownViewer(bytes: widget.bytes);
@@ -243,6 +261,20 @@ class _DocViewerPageState extends State<DocViewerPage> {
     // the dark (black) and light (white) scaffold backgrounds (plan/126 #4).
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final iconBrightness = isDark ? Brightness.light : Brightness.dark;
+    final Widget page = Column(
+      children: [
+        // Swipe down fast -> dismiss (photo-app convention). It covers the
+        // whole page, or only the top bar for WebView-based viewers whose
+        // content must keep its vertical drags (see
+        // [_contentOwnsVerticalDrags]).
+        if (widget._contentOwnsVerticalDrags)
+          _swipeToDismiss(_topBar(context))
+        else
+          _topBar(context),
+        Expanded(child: _bodyForKind()),
+        _bottomBar(),
+      ],
+    );
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
@@ -253,33 +285,24 @@ class _DocViewerPageState extends State<DocViewerPage> {
       ),
       child: Scaffold(
         backgroundColor: colors.bg,
-        body: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          // Swipe down fast -> dismiss (photo-app convention). Use a small
-          // threshold so vertical scrolling inside text/markdown still works.
-          // Mermaid is exempt (plan/144): this vertical-drag recognizer wins
-          // the gesture arena over the WebView and would kill in-viewer
-          // panning; the mermaid viewer handles its own gestures. Same for
-          // the tab presentation (plan/179) — the TabViewer drives pan/pinch
-          // through its own raw Listener.
-          onVerticalDragEnd: widget._immersiveGestures
-              ? null
-              : (details) {
-                  if ((details.primaryVelocity ?? 0) > 600) {
-                    Navigator.of(context).pop();
-                  }
-                },
-          child: Column(
-            children: [
-              _topBar(context),
-              Expanded(child: _bodyForKind()),
-              _bottomBar(),
-            ],
-          ),
-        ),
+        body: widget._contentOwnsVerticalDrags
+            ? page
+            : _swipeToDismiss(page),
       ),
     );
   }
+
+  /// Swipe down fast -> dismiss (photo-app convention). The velocity
+  /// threshold keeps an ordinary scroll from closing the page.
+  Widget _swipeToDismiss(Widget child) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragEnd: (details) {
+          if ((details.primaryVelocity ?? 0) > 600) {
+            Navigator.of(context).pop();
+          }
+        },
+        child: child,
+      );
 
   Widget _topBar(BuildContext context) {
     final colors = context.colors;
