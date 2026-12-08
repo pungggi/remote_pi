@@ -3613,16 +3613,29 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
 // room_meta over the relay (plan/32) below — that's independent of the
 // broker and drives the app's working indicator.
 export function onTurnStart(ctx: ExtensionContext): void {
-  // Late model hydration: if the model was still unknown at connect (resolved
-  // lazily by the SDK), grab it on the first turn and fan it out — so a daemon
-  // whose model only materialises at turn 1 still reports it to the app.
-  if (!ext.currentModel) {
-    try {
-      const m = (ctx as Partial<ExtensionContext> & { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
-      const name = m?.name ?? m?.id;
-      if (name) _setCurrentModel(name, typeof m?.provider === "string" ? m.provider : undefined);
-    } catch { /* defensive — never block a turn on a model lookup */ }
-  }
+  // Late model hydration, and correction. The model can be unknown at
+  // connect (the SDK resolves it lazily), and what connect falls back to is
+  // a GUESS: the configured default. A session that was resumed, or started
+  // on another model (`--model`, PI_MODEL), runs that one instead, and the
+  // SDK exposes it only once a turn starts. The live model is the truth at
+  // that moment, so take it whenever it differs from what was announced, not
+  // only when nothing was. Before, the gate was "nothing announced yet",
+  // which the guess made false for the life of the room: the app showed the
+  // configured default whatever the Pi ran.
+  // Quiet by design in two cases: a one-shot override (plan/109) already
+  // announced its model before the turn, and a picked model is the live one.
+  try {
+    const m = (ctx as Partial<ExtensionContext> & { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
+    const name = m?.name ?? m?.id;
+    // The announced string may be the live model's display name or its id
+    // (the registry is not always available at connect): either is "same".
+    const sameModel =
+      name === ext.currentModel ||
+      (m?.id !== undefined && m?.id === ext.currentModel);
+    if (name && !sameModel) {
+      _setCurrentModel(name, typeof m?.provider === "string" ? m.provider : undefined);
+    }
+  } catch { /* defensive — never block a turn on a model lookup */ }
   // Plan/32 Part B: publish working=true as room_meta (raw, no debounce —
   // the debounce lives in the app). Same shape as the model/thinking updates.
   if (ext.myRoomMeta) ext.myRoomMeta = { ...ext.myRoomMeta, working: true };
@@ -4214,10 +4227,11 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
       // Pi. For a HEADLESS DAEMON both are undefined at connect: the SDK only
       // resolves `this.model` lazily at the first turn, and `model_select`
       // never fires for a default-model session. So fall back to the CONFIGURED
-      // default (defaultProvider/defaultModel in <cwd>/.pi/settings.json) — the
-      // model the daemon will actually use. Without this an idle daemon (never
-      // prompted → no turn) would never report its model and the app shows
-      // "unknown". turn_start still hydrates a later override.
+      // default (defaultProvider/defaultModel in <cwd>/.pi/settings.json) —
+      // the model the daemon will use UNLESS the session was resumed or started
+      // on another one. It is a guess: onTurnStart corrects it from the live
+      // model at the first turn. Without this an idle daemon (never prompted →
+      // no turn) would never report its model and the app shows "unknown".
       const live = c.getModel?.() ?? c.model;
       if (live) {
         ext.currentModel = live.name ?? live.id ?? undefined;

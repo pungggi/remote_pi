@@ -131,6 +131,44 @@ describe("thin-entry lazy boundary (plan/143)", () => {
     expect(harness.count).toBe(0);
   });
 
+  test("turn_start corrects a guessed model, still runtime-free", async () => {
+    // A fresh module graph, so this handler's path is judged on its own: the
+    // previous test's session_shutdown can leave a runtime import in flight
+    // (its count lands a tick after that test's final check), and with the
+    // runtime loaded every handler forwards to main instead.
+    vi.resetModules();
+    const { default: extensionFresh } = await import("./index.js");
+    const { ext: extFresh, resetExtensionState: resetFresh } = await import("./extension-state.js");
+    resetFresh();
+    const { pi, handlers } = makePi();
+    extensionFresh(pi);
+    const importsBefore = harness.count;
+    // What connect announced was the configured default, a guess. The room
+    // runs another model and the SDK says so at the first turn.
+    extFresh.currentModel = "ornith-coder:latest";
+    extFresh.currentProvider = "ollama";
+    extFresh.myRoomMeta = { model: "ornith-coder:latest", provider: "ollama" } as never;
+
+    handlers.get("turn_start")!({} as never, {
+      ...fakeCtx,
+      getModel: () => ({ name: "Qwen4 35B A3B", id: "qwen4-35b", provider: "strata" }),
+    } as never);
+
+    expect(extFresh.currentModel).toBe("Qwen4 35B A3B");
+    expect(extFresh.currentProvider).toBe("strata");
+    expect(extFresh.myRoomMeta?.model).toBe("Qwen4 35B A3B");
+    expect(extFresh.myRoomMeta?.provider).toBe("strata");
+    // The same model again: nothing to do.
+    handlers.get("turn_start")!({} as never, {
+      ...fakeCtx,
+      getModel: () => ({ name: "Qwen4 35B A3B", id: "qwen4-35b", provider: "strata" }),
+    } as never);
+    expect(extFresh.currentModel).toBe("Qwen4 35B A3B");
+    // Let a deferred import register before judging: none may have started.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(harness.count).toBe(importsBefore);
+  });
+
   test("session_shutdown during the runtime import cancels the deferred session_start (PR #62 race)", async () => {
     // Hold the runtime import open so session_shutdown can interleave.
     let release!: () => void;
