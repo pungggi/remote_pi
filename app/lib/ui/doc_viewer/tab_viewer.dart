@@ -23,12 +23,17 @@ import 'package:webview_flutter/webview_flutter.dart';
 /// on the Flutter side by a raw [Listener] around the WebView — the TLHC
 /// platform view loses the gesture arena to surrounding detectors, so
 /// touchmove streams are unreliable inside the page. The Listener drives pan
-/// (window.tabPanBy → scrollBy) and pinch (window.tabZoomBy) via
-/// runJavaScript; an injected `touch-action: none` on the sheet scroller
-/// keeps the page's native scrolling from fighting the bridge (single code
-/// path). Zoom buttons (＋/－/fit) call the same entry points, so zoom always
-/// works even where gestures cannot. The page's own header controls (zoom
-/// steps, print) remain tappable.
+/// (window.tabPanBy, CSS px on the transformed sheet) and pinch
+/// (window.tabZoomBy) via runJavaScript. The injected bootstrap sets
+/// `window.tabHostDrivesGestures = true` (template ≥ c19b72d): the page's own
+/// touch handlers check it on every event and leave all touches to the host,
+/// so the sheet is never moved by both layers at once. An injected
+/// `touch-action: none` on the sheet scroller additionally keeps the
+/// WebView's native touch actions (scroll/pinch/overscroll) out of the way.
+/// Zoom buttons (＋/－/fit) call the same entry points, so zoom always works
+/// even where gestures cannot. The page's own header controls (fit, print)
+/// remain tappable — taps carry no meaningful move delta, so the bridge
+/// stays silent on them.
 class TabViewer extends StatefulWidget {
   final Uint8List bytes;
 
@@ -305,8 +310,9 @@ class _TabViewerState extends State<TabViewer> {
       return;
     }
     // Only eval when the distance moved meaningfully (~0.5%) — keeps the JS
-    // bridge quiet while still feeling continuous. The page's tabZoomBy has
-    // no focal point (center-anchored CSS zoom), matching the bridge spec.
+    // bridge quiet while still feeling continuous. We call tabZoomBy without
+    // a focal point, so the page anchors the zoom at the stage centre (the
+    // template ≥ c19b72d also accepts (factor, cx, cy) if ever needed).
     if (last > 0 && (d / last - 1).abs() > 0.005) {
       _eval(
         'window.tabZoomBy && window.tabZoomBy(${(d / last).toStringAsFixed(4)});',
@@ -354,8 +360,12 @@ class _ZoomBtn extends StatelessWidget {
 /// reasoning as HtmlViewer), then the bootstrap `<style>` + `<script>` just
 /// before `</body>`:
 ///
-/// - `touch-action: none` on the sheet scroller so native touch scrolling
-///   never fights the Flutter-side pan/pinch bridge (single code path).
+/// - `touch-action: none` on the sheet scroller so the WebView's native
+///   touch actions (scroll/pinch/overscroll) never fight the Flutter-side
+///   pan/pinch bridge.
+/// - `window.tabHostDrivesGestures = true` (template ≥ c19b72d): the page's
+///   gesture handlers check this flag on every event and leave all touches
+///   to the host Listener, so the sheet is never moved twice.
 /// - a `TabNotify` postMessage shim: `rendered` on window load (dismisses
 ///   the app's spinner) and `error:...` on uncaught page errors.
 ///
@@ -380,6 +390,7 @@ String injectTabBootstrap(String html, {String? csp}) {
   const bootstrap =
       '<style>#sheetScroller{touch-action:none;}</style>'
       '<script>(function(){'
+      'window.tabHostDrivesGestures=true;'
       'function post(k,m){try{window.TabNotify&&window.TabNotify.postMessage(m?k+\':\'+m:k);}catch(_){}}'
       'window.addEventListener(\'error\',function(e){post(\'error\',String(e&&e.message||e));});'
       'window.addEventListener(\'load\',function(){post(\'rendered\');});'

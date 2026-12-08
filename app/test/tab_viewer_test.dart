@@ -196,6 +196,23 @@ void main() {
       expect(page, contains("post('error'"));
     });
 
+    test('host-drives-gestures flag set before the shim listeners (template >= c19b72d)', () {
+      final page = injectTabBootstrap(
+        '<html><body></body></html>',
+        csp: csp,
+      );
+      // The page's touch handlers check this per event; setting it first
+      // guarantees no gesture is ever processed before the flag exists.
+      final flagIdx = page.indexOf('window.tabHostDrivesGestures=true;');
+      final loadIdx = page.indexOf("post('rendered')");
+      expect(flagIdx, greaterThanOrEqualTo(0));
+      expect(loadIdx, greaterThan(flagIdx));
+      // Present regardless of sandbox mode (the flag is about gestures,
+      // not CSP).
+      final noCsp = injectTabBootstrap('<html><body></body></html>', csp: null);
+      expect(noCsp, contains('window.tabHostDrivesGestures=true;'));
+    });
+
     test('tolerates a document without a body close tag', () {
       final page = injectTabBootstrap(
         '<html><body><p>fragment',
