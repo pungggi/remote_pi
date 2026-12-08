@@ -17,15 +17,16 @@
 :root { color-scheme: light; }
 * { box-sizing: border-box; }
 
-html, body { height: 100%; }
+html, body { height: 100%; overflow: hidden; }
 body {
   margin: 0;
   font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
   background: #eef1f4;
   color: #111;
-  /* Column flex with a scrolling sheet area: the header stays put and
-     #sheetScroller is the real scroll container. An embedding host (the
-     Piper app) pans through window.tabPanBy, which scrolls that element. */
+  /* Column flex: the header stays put and the stage (#sheetScroller) fills
+     the rest. Nothing scrolls; the sheet is panned and zoomed with a CSS
+     transform (see viewer.js, "view"), which also works inside an embedded
+     WebView where touch scrolling and pinch zoom cannot be relied on. */
   display: flex;
   flex-direction: column;
 }
@@ -62,12 +63,22 @@ body {
 .zoom-ctrl button { padding: 4px 9px; }
 .zoom-label { min-width: 42px; text-align: center; font-size: 13px; color: #444; }
 
-/* Touch (phone WebView): bigger targets so the controls stay usable. */
+/* Touch (phone WebView): 44 px targets and larger text so the controls stay
+   usable; the problem list collapses to its headline to leave room for the
+   sheet; the drag & drop hint is pointless without a mouse. */
 @media (pointer: coarse) {
-  .controls button { min-height: 40px; min-width: 40px; font-size: 15px; padding: 6px 14px; }
-  .app-header h1 { font-size: 22px; }
-  .meta { font-size: 15px; }
-  .zoom-label { font-size: 15px; min-width: 52px; }
+  .controls button { min-height: 44px; min-width: 44px; font-size: 16px; padding: 6px 12px; }
+  .controls { gap: 8px; margin-top: 6px; }
+  .app-header { padding: 6px 10px 0; }
+  .app-header h1 { font-size: 16px; line-height: 1.2; }
+  .artist { font-size: 12px; margin-top: 0; }
+  .meta { font-size: 12px; gap: 2px 12px; margin-top: 4px; }
+  .zoom-label { font-size: 14px; min-width: 48px; }
+  /* The headline is what matters on a phone; the itemised list would push
+     the sheet off the screen. */
+  .status { font-size: 12px; max-height: 3.2em; overflow: hidden; margin: 6px 10px 0; padding: 4px 8px; }
+  .status ul { display: none; }
+  .drop-hint { display: none; }
 }
 
 /* ---------- Status line (validation problems / info) ---------- */
@@ -85,13 +96,29 @@ body {
 .status ul { margin: 4px 0 0; padding-left: 20px; }
 .status.problems ul + * { margin-top: 4px; }
 
-/* ---------- Sheet (rendered systems) ---------- */
+/* ---------- Stage (pan/zoom layer) and sheet ---------- */
 
-#sheetScroller { padding: 12px 16px 28px; overflow: auto; flex: 1 1 auto; min-height: 0; }
+#sheetScroller {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;   /* the page's own gestures, not the browser's */
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+#sheetScroller.dragging { cursor: grabbing; }
 .sheet {
-  /* Fixed layout width = A4 landscape content width, so screen and print match. */
+  /* Fixed layout width = A4 landscape content width, so screen and print
+     match. Pan/zoom is a transform on this element (transform-origin top
+     left, so stage coordinates map straight onto it). */
+  position: absolute;
+  left: 0;
+  top: 0;
   width: 1032px;
-  margin: 0 auto;
+  transform-origin: 0 0;
+  will-change: transform;
   background: #fff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
   padding: 10px 0 18px;
@@ -173,16 +200,17 @@ body {
 @media print {
   @page { size: A4 landscape; margin: 10mm; }
 
-  body { background: #fff; display: block; height: auto; }
+  body { background: #fff; display: block; height: auto; overflow: visible; }
+  html { height: auto; overflow: visible; }
   /* Controls and hints are screen-only affordances. */
   .controls, .drop-hint, .drop-overlay, #fileInput { display: none !important; }
 
   .app-header { padding: 0 0 4px; }
   .app-header h1 { font-size: 18px; }
 
-  #sheetScroller { padding: 0; overflow: visible; flex: none; }
-  /* Reset screen-only zoom so the sheet prints at exactly the layout size. */
-  .sheet { zoom: 1 !important; box-shadow: none; width: auto; margin: 0; padding: 0; border-radius: 0; }
+  #sheetScroller { overflow: visible; flex: none; }
+  /* The screen pan/zoom transform must not reach the paper. */
+  .sheet { transform: none !important; position: static; box-shadow: none; width: auto; margin: 0; padding: 0; border-radius: 0; }
 
   /* Never split a system across pages: a broken staff is unreadable. */
   .system-svg { break-inside: avoid; page-break-inside: avoid; }
@@ -213,6 +241,7 @@ body {
       <button id="btnZoomOut" type="button" aria-label="Zoom out">&minus;</button>
       <span id="zoomLabel" class="zoom-label">100%</span>
       <button id="btnZoomIn" type="button" aria-label="Zoom in">+</button>
+      <button id="btnFit" type="button" aria-label="Fit to width">Fit</button>
     </span>
     <button id="btnPrint" type="button">Print / Save as PDF</button>
   </div>
@@ -1441,6 +1470,7 @@ function loadJsonText(text, name) {
     renderHeader(model);
     renderSheet(model);
     window.__lastModel = model; // exposed for debugging/tests
+    if (stageEl) refit(); // new sheet height: keep the view, re-clamp the pan
     renderStatus(model, 'Loaded ' + name);
   } catch (e) {
     renderStatus(null, 'Could not render "' + name + '": ' + e.message, true);
@@ -1455,38 +1485,255 @@ function readFile(file) {
   reader.readAsText(file);
 }
 
-/* --- zoom (screen only; print always uses the layout size) --------------- */
+/* --- view: pan and zoom of the sheet --------------------------------------
+ *
+ * ONE mechanism: a CSS transform (translate + scale) on .sheet inside the
+ * stage (#sheetScroller, overflow hidden). No inner scrolling and no page
+ * zoom. Why: inside an embedded WebView (the Piper app) neither touch
+ * scrolling nor native pinch zoom can be relied on, while a transform is
+ * plain CSS and works everywhere; the same functions serve the in-page
+ * gestures, the header buttons, and the window.tab* bridge a native host
+ * calls. Print resets the transform (style.css).
+ *
+ * Scale limits: min = fit-width, max = 4x fit-width (at least 3x absolute).
+ * The view mode is 'fit' while it tracks the viewport width, 'custom' once
+ * the user zoomed (then a custom scale is remembered in localStorage).
+ */
 
-let zoom = 1;
-function applyZoom() {
-  document.getElementById('sheet').style.zoom = zoom;
-  document.getElementById('zoomLabel').textContent = Math.round(zoom * 100) + '%';
+const SHEET_W = SYS_W; // layout width of .sheet, CSS px
+const view = { scale: 1, x: 0, y: 0, mode: 'fit' };
+let stageEl = null;
+let sheetEl = null;
+const SCALE_KEY = 'tabview.scale';
+
+function fitScale() {
+  const w = stageEl ? stageEl.clientWidth : SHEET_W;
+  return Math.max(0.05, (w - 8) / SHEET_W);
 }
-function stepZoom(dir) {
-  zoom = clamp(Math.round((zoom + dir * 0.1) * 10) / 10, 0.4, 2);
-  applyZoom();
+function minScale() { return fitScale(); }
+function maxScale() { return Math.max(4 * fitScale(), 3); }
+
+function applyView() {
+  sheetEl.style.transform = 'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.scale + ')';
+  document.getElementById('zoomLabel').textContent = Math.round(view.scale * 100) + '%';
 }
 
-/* Bridge for an embedding host (e.g. the Piper app's WebView, where in-page
-   touch gestures are unreliable): a native layer drives zoom and pan through
-   these entry points. Harmless when nothing calls them. */
-window.tabZoomBy = function (factor) {
-  zoom = clamp(Math.round(zoom * factor * 100) / 100, 0.4, 2);
-  applyZoom();
+/* Keep the sheet covering the stage: never pan past its edges; centre it
+ * when it is narrower (or shorter) than the stage. */
+function clampPan() {
+  const w = stageEl.clientWidth;
+  const h = stageEl.clientHeight;
+  const sw = SHEET_W * view.scale;
+  const sh = sheetEl.offsetHeight * view.scale;
+  view.x = sw <= w - 8 ? Math.round((w - sw) / 2) : clamp(view.x, w - sw, 0);
+  view.y = sh <= h ? 0 : clamp(view.y, h - sh, 0);
+}
+
+function saveScale() {
+  try {
+    if (view.mode === 'fit') localStorage.removeItem(SCALE_KEY);
+    else localStorage.setItem(SCALE_KEY, String(view.scale));
+  } catch (e) { /* storage unavailable (sandboxed file:// in a WebView): ignore */ }
+}
+function loadScale() {
+  try {
+    const v = parseFloat(localStorage.getItem(SCALE_KEY));
+    return isFinite(v) && v > 0 ? v : null;
+  } catch (e) { return null; }
+}
+
+/* Fit-width and back to the top. */
+function setFit() {
+  view.scale = fitScale();
+  view.x = 0;
+  view.y = 0;
+  view.mode = 'fit';
+  clampPan();
+  applyView();
+  saveScale();
+}
+
+/* Zoom by `factor` around a stage point (cx, cy in stage CSS px): the sheet
+   point under it stays under it. */
+function zoomAt(factor, cx, cy, remember) {
+  const s0 = view.scale;
+  const s1 = clamp(s0 * factor, minScale(), maxScale());
+  if (s1 === s0) return;
+  view.x = cx - ((cx - view.x) / s0) * s1;
+  view.y = cy - ((cy - view.y) / s0) * s1;
+  view.scale = s1;
+  view.mode = Math.abs(s1 - minScale()) < 0.002 ? 'fit' : 'custom';
+  clampPan();
+  applyView();
+  if (remember) saveScale();
+}
+
+function panBy(dx, dy) {
+  view.x += dx;
+  view.y += dy;
+  clampPan();
+  applyView();
+}
+
+/* Re-fit after a resize / orientation change, or after a new render (the
+   sheet's height changed). A custom zoom is kept, only re-clamped. */
+function refit() {
+  if (view.mode === 'fit') setFit();
+  else { clampPan(); applyView(); }
+}
+
+/* Bridge for an embedding host (the Piper app's TabViewer drives pan and
+   pinch from the native side through these). Optional focal point in stage
+   CSS px; defaults to the centre of the stage. */
+window.tabZoomBy = function (factor, cx, cy) {
+  if (cx == null || cy == null) { cx = stageEl.clientWidth / 2; cy = stageEl.clientHeight / 2; }
+  zoomAt(factor, cx, cy, true);
 };
-window.tabPanBy = function (dx, dy) {
-  // Scroll the sheet area; if some host layout made another element the
-  // scroll container, fall back to the window so panning always moves.
-  const sc = document.getElementById('sheetScroller');
-  const before = sc.scrollTop + sc.scrollLeft;
-  sc.scrollBy(dx, dy);
-  if (sc.scrollTop + sc.scrollLeft === before && (dx || dy)) window.scrollBy(dx, dy);
-};
-window.tabFit = function () {
-  const w = document.getElementById('sheetScroller').clientWidth - 20;
-  zoom = clamp(Math.round((w / SYS_W) * 100) / 100, 0.4, 2);
-  applyZoom();
-};
+window.tabPanBy = function (dx, dy) { panBy(dx, dy); };
+window.tabFit = function () { setFit(); };
+
+/* --- gestures: touch (1 finger pan, 2 finger pinch + pan, double tap), and
+ * a mouse fallback (drag = pan, wheel = pan, Ctrl+wheel = zoom at cursor).
+ * Touch listeners are passive:false and call preventDefault, so the page
+ * itself never scrolls or browser-zooms; the sheet moves instead. --------- */
+
+function installGestures(stage) {
+  const local = (t) => {
+    const r = stage.getBoundingClientRect();
+    return { x: t.clientX - r.left, y: t.clientY - r.top };
+  };
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+  let drag = null;    // one-finger pan in progress
+  let pinch = null;   // two-finger zoom in progress
+  let lastTap = null; // { x, y, time } for double-tap detection
+  let mouseDrag = null;
+
+  // A host that drives pan/zoom itself through the bridge (the Piper app's
+  // TabViewer) sets window.tabHostDrivesGestures = true: the page then leaves
+  // every touch to the host, so the two layers never move the sheet twice.
+  const hostDrives = () => window.tabHostDrivesGestures === true;
+
+  stage.addEventListener('touchstart', (e) => {
+    if (hostDrives()) return;
+    if (e.touches.length >= 2) {
+      const a = local(e.touches[0]);
+      const b = local(e.touches[1]);
+      pinch = { d0: dist(a, b), c0: mid(a, b), s0: view.scale, t0: { x: view.x, y: view.y } };
+      drag = null;
+    } else if (e.touches.length === 1) {
+      const p = local(e.touches[0]);
+      drag = { px: p.x, py: p.y, x: view.x, y: view.y, time: Date.now(), moved: false };
+    }
+  }, { passive: false });
+
+  stage.addEventListener('touchmove', (e) => {
+    if (hostDrives()) return;
+    e.preventDefault(); // the sheet pans; the host must not scroll or zoom
+    if (pinch && e.touches.length >= 2) {
+      const a = local(e.touches[0]);
+      const b = local(e.touches[1]);
+      const s1 = clamp(pinch.s0 * dist(a, b) / pinch.d0, minScale(), maxScale());
+      const c = mid(a, b);
+      // The sheet point that sat under the initial midpoint follows the
+      // current midpoint: that is zooming around the pinch AND panning.
+      const px = (pinch.c0.x - pinch.t0.x) / pinch.s0;
+      const py = (pinch.c0.y - pinch.t0.y) / pinch.s0;
+      view.scale = s1;
+      view.x = c.x - px * s1;
+      view.y = c.y - py * s1;
+      view.mode = 'custom';
+      clampPan();
+      applyView();
+    } else if (drag && e.touches.length === 1) {
+      const p = local(e.touches[0]);
+      if (Math.abs(p.x - drag.px) + Math.abs(p.y - drag.py) > 6) drag.moved = true;
+      view.x = drag.x + (p.x - drag.px);
+      view.y = drag.y + (p.y - drag.py);
+      clampPan();
+      applyView();
+    }
+  }, { passive: false });
+
+  stage.addEventListener('touchend', (e) => {
+    if (pinch) {
+      if (e.touches.length < 2) {
+        pinch = null;
+        saveScale();
+        if (e.touches.length === 1) {
+          // One finger lifted: continue as a pan from here.
+          const p = local(e.touches[0]);
+          drag = { px: p.x, py: p.y, x: view.x, y: view.y, time: Date.now(), moved: true };
+        }
+      }
+      return;
+    }
+    const d = drag;
+    drag = null;
+    if (!d || d.moved || Date.now() - d.time > 350) return; // not a tap
+    const now = { x: d.px, y: d.py, time: Date.now() };
+    if (lastTap && now.time - lastTap.time < 350 && dist(now, lastTap) < 40) {
+      lastTap = null;
+      // Double tap: fit-width <-> 2x fit-width around the tapped point.
+      const target = 2 * fitScale();
+      if (view.scale > fitScale() * 1.5) setFit();
+      else zoomAt(target / view.scale, now.x, now.y, true);
+    } else {
+      lastTap = now;
+    }
+  });
+  stage.addEventListener('touchcancel', () => { drag = null; pinch = null; });
+
+  // Mouse fallback (desktop).
+  stage.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    mouseDrag = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+    stage.classList.add('dragging');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!mouseDrag) return;
+    view.x = mouseDrag.vx + (e.clientX - mouseDrag.x);
+    view.y = mouseDrag.vy + (e.clientY - mouseDrag.y);
+    clampPan();
+    applyView();
+  });
+  window.addEventListener('mouseup', () => { mouseDrag = null; stage.classList.remove('dragging'); });
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = stage.getBoundingClientRect();
+    const k = e.deltaMode === 1 ? 16 : 1;
+    if (e.ctrlKey) {
+      zoomAt(Math.pow(1.002, -e.deltaY), e.clientX - r.left, e.clientY - r.top, true);
+    } else {
+      // Scrolling convention: wheel down = content moves up (like scrollTop).
+      panBy(-(e.shiftKey ? e.deltaY : e.deltaX) * k, -(e.shiftKey ? 0 : e.deltaY) * k);
+    }
+  }, { passive: false });
+}
+
+/* Wires the stage, restores a remembered zoom (or fits), installs the
+   gestures and the header buttons. Called once after the first render. */
+function initView() {
+  stageEl = document.getElementById('sheetScroller');
+  sheetEl = document.getElementById('sheet');
+
+  const saved = loadScale();
+  if (saved) {
+    view.scale = clamp(saved, minScale(), maxScale());
+    view.mode = 'custom';
+    refit();
+  } else {
+    setFit();
+  }
+  installGestures(stageEl);
+  window.addEventListener('resize', refit);
+
+  document.getElementById('btnZoomIn').addEventListener('click', () => window.tabZoomBy(1.25));
+  document.getElementById('btnZoomOut').addEventListener('click', () => window.tabZoomBy(0.8));
+  document.getElementById('btnFit').addEventListener('click', () => setFit());
+}
 
 /* --- boot ------------------------------------------------------------------ */
 
@@ -1516,17 +1763,8 @@ function init() {
   if (initial) loadJsonText(JSON.stringify(initial.json), initial.name);
   else renderStatus(null, 'No transcription is embedded in this document.', true);
 
-  /* Initial zoom: fit the sheet to the window, but never below a readability
-     floor. On a phone the sheet then scrolls horizontally instead of turning
-     the fret numbers into specks. */
-  const scroller = document.getElementById('sheetScroller');
-  const fit = Math.floor(((scroller.clientWidth - 20) / SYS_W) * 10) / 10;
-  const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-  zoom = clamp(fit, coarse ? 0.6 : 0.4, 1);
-  applyZoom();
+  initView(); // fit-width (or a remembered zoom), gestures, buttons
 
-  document.getElementById('btnZoomIn').addEventListener('click', () => stepZoom(+1));
-  document.getElementById('btnZoomOut').addEventListener('click', () => stepZoom(-1));
   document.getElementById('btnPrint').addEventListener('click', () => window.print());
 
   const fileInput = document.getElementById('fileInput');
