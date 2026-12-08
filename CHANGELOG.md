@@ -468,6 +468,11 @@ entries that mix app, relay or extension work stay under [Unreleased].
     once the echo has had thirty seconds. The open room is not asked: the
     app syncs it itself. A page that does not name the row is not an
     answer; the row stays in flight and is never resent.
+  - One message is one row. A history row that names an echoed message
+    (`origin_id`) is merged into it: the local copy is kept, under the Pi's
+    id, with the app's id as an alias. Before, a re-sync showed your own
+    message twice, and never confirmed a pending send. Twins that were
+    already stored are left alone.
 - **Android (Termux) as a session host, stage A3 (plan/173)**: a phone can
   now be set up as an always-on host with one command. Before, the Termux
   setup was nine manual steps and nothing restarted the supervisor when it

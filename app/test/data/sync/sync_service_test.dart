@@ -1195,21 +1195,28 @@ void main() {
         reason: 'precondition: optimistic row is pending',
       );
 
-      // Relay replays history that includes our send → pending must clear and
-      // no duplicate row may appear.
+      // Relay replays history that includes our send: under the Pi's own
+      // id, naming ours (plan/178, origin_id). Pending must clear, and the
+      // message must stay one row.
       s.ch.push(
         SessionHistory(
           inReplyTo: 'sync1',
           sessionStartedAt: 1000,
-          events: [UserInputEvt(ts: 1, id: sent.id, text: 'hi')],
+          events: [
+            UserInputEvt(ts: 1, id: 'sync_1', originId: sent.id, text: 'hi'),
+          ],
           eos: true,
         ),
       );
       await _settle();
 
-      final rows = messages(s.epk).where((r) => r.id == sent.id).toList();
+      final rows =
+          messages(s.epk).where((r) => r.role == MsgRole.user).toList();
       expect(rows, hasLength(1), reason: 'no duplicate');
-      expect(rows.first.pending, isFalse, reason: 'history replay confirms send');
+      expect(rows.single.pending, isFalse, reason: 'history replay confirms send');
+      expect(rows.single.id, 'sync_1',
+          reason: "under the Pi's id, as every re-sync will name it");
+      expect(rows.single.originId, sent.id);
 
       s.conn.dispose();
       s.sync.dispose();

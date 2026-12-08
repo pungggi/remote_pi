@@ -65,6 +65,11 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     once the echo has had thirty seconds. The open room is not asked: the
     app syncs it itself. A page that does not name the row is not an
     answer; the row stays in flight and is never resent.
+  - One message is one row. A history row that names an echoed message
+    (`origin_id`) is merged into it: the local copy is kept, under the Pi's
+    id, with the app's id as an alias. Before, a re-sync showed your own
+    message twice, and never confirmed a pending send. Twins that were
+    already stored are left alone.
 
 ## [1.6.6] - 2026-11-26
 
