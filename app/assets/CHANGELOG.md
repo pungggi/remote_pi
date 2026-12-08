@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
-## [Unreleased]
+## [1.6.7] - 2026-12-08
 
 ### Added
 
@@ -56,10 +56,10 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
   - pi-extension: every accepted app message is linked to the row the SDK
     persists for it, by text and never by a fallback that could hand a row
     to the wrong message. The link outlives a restart in
-    `~/.pi/piper/message-origins.jsonl`, keyed by the session file, and
+    `~/.pi/piper/message-origins.jsonl`, keyed by the session id, and
     `session_history` carries it as `origin_id` on `user_input`. Ids are
     unchanged, so nothing built on `sync_<ts>` moves, and an old app
-    ignores the field. Inert until an extension release ships it.
+    ignores the field. Shipped in remote-pi 0.10.9.
   - app: a sent row is delivered when a history row names it, through the
     room's transcript or through one ask sent to the room from the side
     once the echo has had thirty seconds. The open room is not asked: the
@@ -70,6 +70,11 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     id, with the app's id as an alias. Before, a re-sync showed your own
     message twice, and never confirmed a pending send. Twins that were
     already stored are left alone.
+  - Both halves need remote-pi 0.10.9 or later on the computer. With an
+    older version the app behaves as 1.6.6 did: a message sent from the
+    side that loses its echo stays in flight, and a message of yours that
+    was echoed still shows twice once the room's history is re-synced, for
+    example after leaving and reopening the room.
 
 ## [1.6.6] - 2026-11-26
 
