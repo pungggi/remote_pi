@@ -246,8 +246,9 @@ class _TabViewerState extends State<TabViewer> {
         ),
         // Zoom controls: the Android platform view may not deliver
         // multi-touch to the page, so these buttons drive the same in-page
-        // transform via runJavaScript — zoom always works.
-        if (_loadError == null)
+        // transform via runJavaScript — zoom always works. Shown once the
+        // page is up: before that there is no bridge to call.
+        if (_loadError == null && !_loading)
           Positioned(
             left: 8,
             top: 0,
@@ -281,7 +282,10 @@ class _TabViewerState extends State<TabViewer> {
         child: child,
       );
 
-  /// Screen-global → WebView-local. Null before the first layout.
+  /// Screen-global → WebView-local. Null before the first layout. Both the
+  /// stored pointer positions and the pan deltas live in this local frame
+  /// (never mixed with global event positions), so a drag stays correct even
+  /// if the WebView's frame moves mid-gesture (keyboard, inset change).
   Offset? _webViewLocal(Offset global) {
     final ro = _webViewKey.currentContext?.findRenderObject();
     if (ro is RenderBox && ro.hasSize) return ro.globalToLocal(global);
@@ -300,7 +304,7 @@ class _TabViewerState extends State<TabViewer> {
         _pinchPointers.length == 1 &&
         _pinchDist == null &&
         prev != null) {
-      _panAcc += e.position - prev;
+      _panAcc += local - prev;
       if (_panAcc.dx.abs() + _panAcc.dy.abs() >= 2) {
         _eval(
           'window.tabPanBy && window.tabPanBy('
