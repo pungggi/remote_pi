@@ -10,10 +10,9 @@
 // Source resolution order:
 //   1. --from <dir>
 //   2. env MUSIC_TAB_VIEWER_DIR
-//   3. the sibling checkout music_work_tab-viewer next to this repo's
-//      grandparent directory (…/source/music_work_tab-viewer when the pi
-//      packages live under …/source/pi/packages/) — fails with a clear
-//      message when that is absent
+//   3. the sibling checkout …/source/music_work_tab-viewer, i.e. next to the
+//      `pi/` folder that contains this repo's `packages/` directory — fails
+//      with a clear message when that is absent
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -24,7 +23,8 @@ const dest = join(pkgRoot, "vendor", "tab-viewer", "tab-viewer.template.html");
 
 const fromIdx = process.argv.indexOf("--from");
 const argFrom = fromIdx > 0 ? process.argv[fromIdx + 1] : undefined;
-// <repo>/pi-extension → up four levels lands beside the `packages` dir's parent.
+// <repo>/pi-extension → up four levels is the folder that holds `pi/`; the
+// music repo is expected next to it (…/source/music_work_tab-viewer).
 const defaultRoot = resolve(pkgRoot, "..", "..", "..", "..", "music_work_tab-viewer");
 const srcRoot = resolve(argFrom ?? process.env.MUSIC_TAB_VIEWER_DIR ?? defaultRoot);
 const src = join(srcRoot, "viewer", "dist", "tab-viewer.template.html");
