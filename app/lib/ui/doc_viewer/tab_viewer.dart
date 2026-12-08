@@ -107,13 +107,13 @@ class _TabViewerState extends State<TabViewer> {
         NavigationDelegate(
           onProgress: (p) {
             // Fallback so a lost channel message can never spin forever.
-            if (_loading && p >= 100) setState(() => _loading = false);
+            if (mounted && _loading && p >= 100) setState(() => _loading = false);
           },
           onPageFinished: (_) {
-            if (_loading) setState(() => _loading = false);
+            if (mounted && _loading) setState(() => _loading = false);
           },
           onWebResourceError: (e) {
-            if (e.isForMainFrame == true) {
+            if (e.isForMainFrame == true && mounted) {
               setState(() {
                 _loading = false;
                 _loadError = e.description;
@@ -157,8 +157,11 @@ class _TabViewerState extends State<TabViewer> {
       final file = File(
         '${dir.path}/agent-tab-${DateTime.now().millisecondsSinceEpoch}.html',
       );
+      // Tracked BEFORE the write so a failed/partial write is still cleaned
+      // up by [dispose] (a leaked temp file on a full disk would otherwise
+      // outlive the viewer).
+      _tempFile = file;
       await file.writeAsString(prepared);
-      _tempFile = file; // tracked for dispose()-time cleanup
       await _controller.loadFile(file.path);
     } catch (e) {
       if (mounted) {
