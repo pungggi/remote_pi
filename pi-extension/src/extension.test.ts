@@ -7683,8 +7683,10 @@ describe("model meta", () => {
 
   test("hello carries `model` from configured default settings (idle daemon path)", async () => {
     // A headless daemon has no ctx.model/getModel at connect (the SDK resolves
-    // the session model lazily at the first turn). The fix reads the configured
-    // default from <cwd>/.pi/settings.json — the model the daemon WILL use.
+    // the session model lazily at the first turn). The connect-time fallback
+    // reads the configured default from <cwd>/.pi/settings.json: usually the
+    // model the daemon will use, and only a guess (the next two tests cover
+    // when it is not).
     const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-cfg-"));
     mkdirSync(join(cwd, ".pi"), { recursive: true });
     writeFileSync(
@@ -7711,6 +7713,96 @@ describe("model meta", () => {
       // Best-effort: on Windows a transient handle (AV scan, watcher) can briefly
       // hold the temp dir → EPERM. The assertion already passed; don't fail the
       // test on teardown of a scratch dir under the system temp.
+      try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  });
+
+  test("a daemon running another model than its configured default corrects the room at its first turn", async () => {
+    // The default read at connect (previous test) is a GUESS. A session that
+    // was resumed, or started with --model / PI_MODEL, runs another model, and
+    // the SDK only exposes it once a turn starts. Reported from a phone: the
+    // room said "ornith-coder:latest" (the global default) while pi answered
+    // strata/qwen4-35b to every command it ran, for the whole life of the room.
+    const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-other-model-"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ defaultProvider: "ollama", defaultModel: "ornith-coder:latest" }),
+    );
+    const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    process.env["PI_CODING_AGENT_DIR"] = "/tmp/pi-no-such-agent-dir-other";
+    try {
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx(cwd)); // no live model at connect
+      expect(ext.currentModel).toBe("ornith-coder:latest");
+      relayRef.current!.sendControl.mockClear();
+
+      const onTurnStart = captureEventHandler("turn_start");
+      onTurnStart({ type: "turn_start", turnIndex: 0, timestamp: 0 }, {
+        ...makeMockCtx(cwd),
+        getModel: () => ({ id: "qwen4-35b-a3b-uq-q4_k_xl", name: "Qwen4 35B A3B", provider: "strata" }),
+      } as never);
+
+      expect(ext.currentModel).toBe("Qwen4 35B A3B");
+      expect(ext.currentProvider).toBe("strata");
+      // The cache too: a reconnect hello must not bring the guess back.
+      expect(ext.myRoomMeta?.model).toBe("Qwen4 35B A3B");
+      expect(ext.myRoomMeta?.provider).toBe("strata");
+      const updates = relayRef.current!.sendControl.mock.calls
+        .map((c) => c[0] as { type: string; meta?: { model?: string; provider?: string } })
+        .filter((f) => f.type === "room_meta_update" && f.meta?.model);
+      expect(updates).toHaveLength(1);
+      expect(updates[0]!.meta?.model).toBe("Qwen4 35B A3B");
+      expect(updates[0]!.meta?.provider).toBe("strata");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
+      try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  });
+
+  test("a daemon on its configured default, or on a model that was picked, does not republish the model at turn start", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-same-model-"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ defaultProvider: "acme", defaultModel: "acme-model-zzz" }),
+    );
+    const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    process.env["PI_CODING_AGENT_DIR"] = "/tmp/pi-no-such-agent-dir-same";
+    try {
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx(cwd));
+      // The registry does not know this model, so the guess is its raw id.
+      expect(ext.currentModel).toBe("acme-model-zzz");
+      const onTurnStart = captureEventHandler("turn_start");
+      const modelUpdates = () => relayRef.current!.sendControl.mock.calls
+        .map((c) => c[0] as { type: string; meta?: { model?: string } })
+        .filter((f) => f.type === "room_meta_update" && f.meta?.model);
+
+      // Same model, spelled by id: nothing to correct.
+      relayRef.current!.sendControl.mockClear();
+      onTurnStart({ type: "turn_start", turnIndex: 0, timestamp: 0 }, {
+        ...makeMockCtx(cwd),
+        getModel: () => ({ id: "acme-model-zzz", name: "Acme Z", provider: "acme" }),
+      } as never);
+      expect(modelUpdates()).toHaveLength(0);
+      expect(ext.currentModel).toBe("acme-model-zzz");
+
+      // A model picked in the app is announced by its name; the live one is
+      // the same model. No flapping at the next turn.
+      captureEventHandler("model_select")({ type: "model_select", model: { id: "kimi-k3.1", name: "Kimi K3.1", provider: "kimi-coding" } });
+      expect(ext.currentModel).toBe("Kimi K3.1");
+      relayRef.current!.sendControl.mockClear();
+      onTurnStart({ type: "turn_start", turnIndex: 1, timestamp: 0 }, {
+        ...makeMockCtx(cwd),
+        getModel: () => ({ id: "kimi-k3.1", name: "Kimi K3.1", provider: "kimi-coding" }),
+      } as never);
+      expect(modelUpdates()).toHaveLength(0);
+      expect(ext.currentModel).toBe("Kimi K3.1");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
       try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
   });

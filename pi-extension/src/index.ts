@@ -581,23 +581,26 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   });
   pi.on("turn_start", (_event, ctx) => {
     if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onTurnStart(ctx)); return; }
-    // Late model hydration (same as main.onTurnStart); the room_meta publish
-    // and context-usage refresh are relay-gated and impossible here.
-    if (!ext.currentModel) {
-      try {
-        const m = (ctx as { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
-        const name = m?.name ?? m?.id;
-        if (name) {
-          ext.currentModel = name;
-          // Plan/161 — hydrate the provider slug with the model (grouping +
-          // plan-usage probing read it).
-          if (typeof m?.provider === "string" && m.provider) ext.currentProvider = m.provider;
-          if (ext.myRoomMeta) {
-            ext.myRoomMeta = { ...ext.myRoomMeta, model: name, ...(m?.provider ? { provider: m.provider } : {}) };
-          }
+    // Late model hydration and correction (same rule as main.onTurnStart). The
+    // relay publish and context-usage refresh are relay-gated and impossible
+    // here; the cache is what the next hello carries, so it must not keep the
+    // guess connect made.
+    try {
+      const m = (ctx as { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
+      const name = m?.name ?? m?.id;
+      const sameModel =
+        name === ext.currentModel ||
+        (m?.id !== undefined && m?.id === ext.currentModel);
+      if (name && !sameModel) {
+        ext.currentModel = name;
+        // Plan/161 — hydrate the provider slug with the model (grouping +
+        // plan-usage probing read it).
+        if (typeof m?.provider === "string" && m.provider) ext.currentProvider = m.provider;
+        if (ext.myRoomMeta) {
+          ext.myRoomMeta = { ...ext.myRoomMeta, model: name, ...(m?.provider ? { provider: m.provider } : {}) };
         }
-      } catch { /* defensive — never block a turn on a model lookup */ }
-    }
+      }
+    } catch { /* defensive — never block a turn on a model lookup */ }
     if (ext.myRoomMeta) {
       ext.myRoomMeta = { ...ext.myRoomMeta, working: true, provider_error: false };
     }
