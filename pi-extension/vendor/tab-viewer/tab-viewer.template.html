@@ -374,6 +374,7 @@ function buildMeasure(raw, idx, time, tuning, problems) {
   const n = raw && raw.n != null ? raw.n : idx + 1;
   const segs = [];
   let sum = 0;
+  let ignoredCount = 0;
   const evs = raw && Array.isArray(raw.events) ? raw.events : [];
 
   evs.forEach((ev, ei) => {
@@ -392,7 +393,15 @@ function buildMeasure(raw, idx, time, tuning, problems) {
       return;
     }
     const secondary = !!ev.chord_with;
-    if (!secondary) sum += dur;
+    // Events that START past the barline are leftovers of a bad barline
+    // split (a whole orphaned bar can sit there). They are ignored, not
+    // drawn, and reported once per measure; they do not fail the sum.
+    const pastBar = typeof t0 === 'number' && t0 >= time.total;
+    if (!secondary && !pastBar) sum += dur;
+    if (pastBar) {
+      ignoredCount++;
+      return;
+    }
     if (typeof t0 !== 'number' || !(dur > 0)) {
       problems.push({ m: n, msg: 'event #' + (ei + 1) + ' is missing t/dur' });
       return;
@@ -441,6 +450,9 @@ function buildMeasure(raw, idx, time, tuning, problems) {
   if (sum !== time.total) {
     problems.push({ m: n, msg: 'durations sum to ' + sum + ', expected ' + time.total });
   }
+  if (ignoredCount) {
+    problems.push({ m: n, msg: ignoredCount + ' event' + (ignoredCount > 1 ? 's' : '') + ' start past the end of the measure and were ignored' });
+  }
 
   segs.sort((a, b) => a.t - b.t || a.segIdx - b.segIdx);
 
@@ -478,13 +490,18 @@ function layoutTick(segs) {
   const secondaries = main.filter((s) => s.chordWith);
   primaries.forEach((s) => claim(s, 0));
   secondaries.forEach((s) => {
-    const primary = primaries[0] || main[0];
-    if (!primary.secondaries) primary.secondaries = [];
-    s.primary = primary;
-    primary.secondaries.push(s);
-    claim(s, rel.get(primary));
+    // A secondary without a primary (bad data after repairs) takes the
+    // tick's nominal x; stacking at its own unset position would be NaN.
+    let primary = primaries.find((p) => p !== s);
+    if (!primary || !rel.has(primary)) primary = null;
+    if (primary) {
+      if (!primary.secondaries) primary.secondaries = [];
+      s.primary = primary;
+      primary.secondaries.push(s);
+    }
+    claim(s, primary ? rel.get(primary) : 0);
   });
-  const anchor = primaries[0] || main[0];
+  const anchor = primaries[0] || main.find((s) => !s.chordWith) || main[0];
   segs.filter((s) => s.grace).forEach((s) => {
     rel.set(s, anchor ? -(anchor.w / 2 + s.w / 2 + 5) : 0);
   });
@@ -538,7 +555,9 @@ function computeMinTick(measure) {
     // bold digits never touch.
     need = Math.max(need, (groups[i].right - groups[i + 1].left + 5) / gapTicks);
   }
-  return need;
+  // Defensive: bad data must never poison a whole system through a NaN
+  // tick width (every x of that system would be NaN).
+  return isFinite(need) ? need : 0;
 }
 
 function buildModel(json, srcName) {
@@ -688,7 +707,7 @@ function assignPositions(model, systems) {
       });
       notesByTick.forEach((segs, t) => {
         const rel = layoutTick(segs);
-        segs.forEach((s) => { s.xAbs = m.x + MEASURE_PAD + sys.tick * t + rel.get(s); });
+        segs.forEach((s) => { s.xAbs = m.x + MEASURE_PAD + sys.tick * t + (rel.get(s) || 0); });
       });
       x += m.w;
     });
