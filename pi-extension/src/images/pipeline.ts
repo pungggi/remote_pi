@@ -125,7 +125,7 @@ export function fillTabTemplate(template: string, tabData: string): string {
 }
 
 /** The vendored template, read once per process (a push costs one fill + one
- *  cache write; the 45 KB template read is memoized). Missing template =
+ *  cache write; the ~55 KB template read is memoized). Missing template =
  *  packaging bug: throws and fails the push loudly. */
 let tabTemplateCache: string | undefined;
 function loadTabTemplate(): string {

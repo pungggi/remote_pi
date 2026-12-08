@@ -74,8 +74,10 @@ body {
 }
 .status.problems { background: #fdeaea; border: 1px solid #f2b8b8; color: #8a1f1f; }
 .status.info     { background: #e8f3fd; border: 1px solid #bcdcf5; color: #1c5d8f; }
+.status.hints    { background: #fff7e0; border: 1px solid #f0d58c; color: #6b4e00; }
 .status.error    { background: #fdeaea; border: 1px solid #f2b8b8; color: #8a1f1f; }
 .status ul { margin: 4px 0 0; padding-left: 20px; }
+.status.problems ul + * { margin-top: 4px; }
 
 /* ---------- Sheet (rendered systems) ---------- */
 
@@ -131,6 +133,11 @@ body {
 .flag        { stroke: #111; stroke-width: 1.8; fill: none; stroke-linecap: round; }
 
 .tie        { stroke: #333; fill: none; stroke-width: 1.3; }
+.tie.slur   { stroke: #777; stroke-width: 1.1; }
+
+/* Pipeline validation hints (never block rendering): small amber badge. */
+.check-badge path { fill: #e8b221; stroke: #7a5200; stroke-width: 0.6; }
+.check-badge text { fill: #fff; font-weight: 700; font-family: Arial, sans-serif; }
 .slide-line { stroke: #555; stroke-width: 1.4; }
 .slide-txt  { fill: #555; font-size: 10px; font-style: italic; }
 .stacc      { fill: #111; }
@@ -142,6 +149,7 @@ body {
 
 .chord       { fill: #111; font-weight: 700; font-size: 14px; }
 .section     { fill: #5a6470; font-weight: 700; font-size: 10.5px; letter-spacing: 0.06em; }
+.section.guess { fill: #98a0aa; letter-spacing: 0; }
 .measure-num { fill: #98a0aa; font-size: 10.5px; font-weight: 600; }
 .annotation  { fill: #666; font-size: 10.5px; font-style: italic; }
 .tuplet-bracket { stroke: #555; stroke-width: 1.1; fill: none; }
@@ -172,6 +180,11 @@ body {
   /* Info messages are screen-only feedback. Validation problems stay
      visible in print: they explain the red bars on measures. */
   .status.info { display: none !important; }
+
+  /* Print keeps the one-line problem headline and the hint sentence, never
+     the itemized list: that space is better spent on a third system on
+     page 1, and the red bars on the measures carry the detail on paper. */
+  .status.problems ul { display: none; }
 
   .status { margin: 4px 0 6px; }
 }
@@ -242,7 +255,7 @@ body {
 
 const SYS_W        = 1032; // system width
 const SYS_PAD      = 6;    // inset at both ends of a system
-const MEASURE_PAD  = 14;   // inner padding on each side of a measure
+const MEASURE_PAD  = 12;   // inner padding on each side of a measure
 const TICK_FLOOR   = 8;    // never squeeze below this px per 16th
 const TICK_CAP     = 15;   // never stretch above this px per 16th
 const LINE_SP      = 14;   // distance between tab lines
@@ -315,17 +328,30 @@ function mkSeg(ev, id, t, dur, segIdx, segsOfEvent, tieAuto) {
     type: ev.type === 'rest' ? 'rest' : 'note',
     string: ev.string != null ? String(ev.string) : null,
     fret: ev.fret,
-    ghost: !!ev.ghost,
+    ghost: !!ev.ghost || !!ev.paren, // `paren` = ghost note in parentheses
     grace: !!ev.grace,
+    // `chord_with` (a string naming the primary's string, or true) marks the
+    // secondary note of a double stop: same tick as the primary, own
+    // number, no stem of its own, and no contribution to the duration sum.
+    chordWith: !!ev.chord_with,
+    chordWithString: typeof ev.chord_with === 'string' ? ev.chord_with : null,
     tieAuto: !!tieAuto && !last,   // tie created by splitting
     tieExplicit: !!ev.tie && last, // user tie, drawn from the final slice
+    // tie_from / legato: slur from the previous note (legacy `slide` is a
+    // slide INTO this note; `slide_out` leaves this note to the right).
+    tieFrom: first && !!ev.tie_from,
+    legato: first && !!ev.legato,
     slide: first && !!ev.slide,
+    slideOut: last && !!ev.slide_out,
     stacc: first && !!ev.stacc,
     tuplet: first && typeof ev.tuplet === 'number' && ev.tuplet >= 2 ? Math.round(ev.tuplet) : 0,
     dotted: dur === 3 || dur === 12, // dotted eighth inside a beat, dotted half across beats
     text: first && ev.text ? String(ev.text) : '',
+    // Pipeline validation hint (never blocks rendering): amber badge.
+    check: first && ev.check ? String(ev.check) : '',
     beamGroup: null,
     xAbs: 0, w: 0, sysIdx: 0, measure: null,
+    primary: null, secondaries: null, stemY: 0,
   };
 }
 
@@ -348,18 +374,20 @@ function buildMeasure(raw, idx, time, tuning, problems) {
     const dur = typeof ev.dur === 'number' ? ev.dur : 0;
     const t0 = typeof ev.t === 'number' ? ev.t : NaN;
 
-    // Grace notes carry no duration and are excluded from the sum.
+    // Grace notes carry no duration and are excluded from the sum. So are
+    // double-stop secondaries: they sound WITH the primary, not after it.
     if (ev.grace) {
       segs.push(mkSeg(ev, id, typeof t0 === 'number' ? t0 : 0, 0, 0, 1, false));
       return;
     }
-    sum += dur;
+    const secondary = !!ev.chord_with;
+    if (!secondary) sum += dur;
     if (typeof t0 !== 'number' || !(dur > 0)) {
       problems.push({ m: n, msg: 'event #' + (ei + 1) + ' is missing t/dur' });
       return;
     }
     if (ev.t < 0 || ev.t + dur > time.total) {
-      problems.push({ m: n, msg: 'event at t=' + ev.t + ' extends past the end of the measure' });
+      problems.push({ m: n, msg: 'event at t=' + ev.t + (secondary ? ' (double stop)' : '') + ' extends past the end of the measure' });
     }
     if (ev.type === 'note') {
       if (!ev.string || tuning.indexOf(String(ev.string)) < 0) {
@@ -373,12 +401,14 @@ function buildMeasure(raw, idx, time, tuning, problems) {
     // Cut at beat boundaries, then recombine runs of complete beats.
     // Cutting alone would turn a whole note into four tied quarters; the
     // split rule only exists for durations that start or end mid-beat.
+    // Pieces that start past the barline (bad data) are dropped, and a piece
+    // is clipped to the barline, so nothing ever bleeds into the next measure.
     let t = ev.t;
     let left = dur;
     const parts = [];
-    while (left > 0) {
+    while (left > 0 && t < time.total) {
       const nextBeat = t - (t % time.tpb) + time.tpb;
-      const end = Math.min(t + left, nextBeat);
+      const end = Math.min(t + left, nextBeat, time.total);
       parts.push({ t, dur: end - t });
       left -= end - t;
       t = end;
@@ -404,25 +434,35 @@ function buildMeasure(raw, idx, time, tuning, problems) {
   segs.sort((a, b) => a.t - b.t || a.segIdx - b.segIdx);
 
   const measure = { n, raw, idx, segs, bad: sum !== time.total, innerTicks: time.total };
+  measure.check = raw && raw.check ? String(raw.check) : ''; // pipeline hint (amber badge)
   measure.minTick = computeMinTick(measure);
   return measure;
 }
 
-/* Minimum px-per-16th this measure needs so adjacent numbers never touch. */
+/* Minimum px-per-16th this measure needs so adjacent numbers never touch.
+   Works on distinct ticks: all segments on one tick (a double stop and its
+   grace note) share the same x, so the tick's footprint is the widest label
+   of the group, plus the grace note nudged in left of it. */
 function computeMinTick(measure) {
+  const groups = []; // [{ t, w }]
+  for (const s of measure.segs) {
+    if (s.type === 'rest') continue;
+    const w = approxW(segLabel(s), segFont(s));
+    let g = groups.find((x) => x.t === s.t);
+    if (!g) { g = { t: s.t, w: 0, grace: 0 }; groups.push(g); }
+    if (s.grace) g.grace = Math.max(g.grace, w); else g.w = Math.max(g.w, w);
+  }
+  groups.sort((a, b) => a.t - b.t);
   let need = 0;
-  const s = measure.segs;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i].grace) continue;
-    for (let j = i + 1; j < s.length; j++) {
-      if (s[j].grace) continue;
-      const gapTicks = s[j].t - s[i].t;
-      if (gapTicks <= 0) break;
-      const dist = (approxW(segLabel(s[i]), segFont(s[i])) +
-                    approxW(segLabel(s[j]), segFont(s[j]))) / 2 + 6;
-      need = Math.max(need, dist / gapTicks);
-      break; // the nearest non-grace neighbour is the binding constraint
-    }
+  for (let i = 0; i < groups.length; i++) {
+    const next = groups[i + 1];
+    if (!next) break;
+    const gapTicks = next.t - groups[i].t;
+    // 5 px is the closest two fret numbers may sit: tight enough that a
+    // 16th-note run still fits four measures per system, loose enough that
+    // bold digits never touch.
+    const dist = groups[i].w / 2 + next.w / 2 + next.grace + 5;
+    need = Math.max(need, dist / gapTicks);
   }
   return need;
 }
@@ -442,7 +482,14 @@ function buildModel(json, srcName) {
   }
   const measuresIn = Array.isArray(json.measures) ? json.measures : [];
   const measures = measuresIn.map((raw, idx) => buildMeasure(raw, idx, time, tuning, problems));
-  return { doc: json, tuning, time, measures, problems, srcName: srcName || 'embedded sample' };
+  // Pipeline hints are counted once, for the status line.
+  let hintMeasures = 0;
+  let hintNotes = 0;
+  measures.forEach((m) => {
+    if (m.check) hintMeasures++;
+    hintNotes += m.segs.filter((s) => s.check).length;
+  });
+  return { doc: json, tuning, time, measures, problems, hintMeasures, hintNotes, srcName: srcName || 'embedded sample' };
 }
 
 /* =====================================================================
@@ -495,8 +542,37 @@ function packSystems(measures) {
  * 5. Rendering
  * ===================================================================== */
 
+/* Header marks for one measure: the section label and the chord symbols.
+ *
+ * - section: `section` (a name) is printed when it changes. The pipeline's
+ *   `section_guess: true` marks a boundary it could not name; that prints as
+ *   a bare "§" so the player still sees where a section starts.
+ * - chords: `chords[]` = [{t, name}] includes the beat-1 chord at t=0.
+ *   `chord_inherited: true` means the beat-1 symbol was already printed on an
+ *   earlier measure, so it is suppressed here; mid-measure changes always
+ *   print. Legacy files with only `chord`: print it when it changes. */
+function computeHeaderMarks(m, raw, prevSection, prevChord) {
+  const sectionName = typeof raw.section === 'string' && raw.section ? raw.section : null;
+  m.sectionName = sectionName;
+  m.showSection = sectionName !== null ? sectionName !== prevSection : !!raw.section_guess;
+  m.sectionMark = m.showSection ? (sectionName || '§') : null;
+
+  const list = Array.isArray(raw.chords)
+    ? raw.chords.filter((c) => c && c.name != null).map((c) => ({ t: Number(c.t) || 0, name: String(c.name) }))
+    : [];
+  const beat1 = list.length ? list[0].name : (raw.chord != null ? String(raw.chord) : null);
+  m.beat1Chord = beat1;
+  const showBeat1 = typeof raw.chord_inherited === 'boolean' ? !raw.chord_inherited : beat1 !== prevChord;
+  m.chordMarks = [];
+  if (list.length) {
+    list.forEach((c, i) => { if (i > 0 || showBeat1) m.chordMarks.push(c); });
+  } else if (beat1 !== null && showBeat1) {
+    m.chordMarks.push({ t: 0, name: beat1 });
+  }
+}
+
 /* Assign absolute x to every segment, mark system-relative positions, and
-   resolve tie / slide partners in global (document) order. */
+   resolve tie / slur / slide partners in global (document) order. */
 function assignPositions(model, systems) {
   const flat = [];
   let prevSection;
@@ -511,31 +587,37 @@ function assignPositions(model, systems) {
       m.isLastOfPiece = m.idx === model.measures.length - 1;
       m.x = x;
       m.w = sys.tick * m.innerTicks + 2 * MEASURE_PAD;
-      const raw = m.raw || {};
-      m.showSection = !!(raw.section && raw.section !== prevSection);
-      m.showChord = !!(raw.chord && raw.chord !== prevChord);
-      if (raw.section) prevSection = raw.section;
-      if (raw.chord) prevChord = raw.chord;
+      computeHeaderMarks(m, m.raw || {}, prevSection, prevChord);
+      if (m.sectionName) prevSection = m.sectionName;
+      if (m.beat1Chord) prevChord = m.beat1Chord;
 
-      let prev = null;
+      // Pass 1: every note that owns its tick (no `chord_with`), plus rests
+      // and grace notes. A grace note printed on the same tick as its main
+      // note is nudged left so both stay readable (graces own no time).
       m.segs.forEach((s, i) => {
-        let xAbs = m.x + MEASURE_PAD + sys.tick * s.t;
-        const w = approxW(segLabel(s), segFont(s));
+        s.xAbs = m.x + MEASURE_PAD + sys.tick * s.t;
+        s.w = approxW(segLabel(s), segFont(s));
         const next = m.segs[i + 1];
-        // A grace note printed on the same tick as its main note is nudged
-        // left so both stay readable (grace notes own no time).
-        if (s.grace && next && next.t === s.t) {
-          xAbs -= w / 2 + approxW(segLabel(next), segFont(next)) / 2 + 5;
-        } else if (prev && prev.t === s.t) {
-          // Double-stop style data: two events on one tick sit side by side.
-          xAbs = prev.xAbs + approxW(segLabel(prev), segFont(prev)) / 2 + w / 2 + 3;
+        if (s.grace && next && next.t === s.t && !next.grace) {
+          s.xAbs -= s.w / 2 + approxW(segLabel(next), segFont(next)) / 2 + 5;
         }
-        s.xAbs = xAbs;
-        s.w = w;
+        if (s.type === 'note' && !s.chordWith && !s.grace) s.secondaries = [];
         s.sysIdx = si;
         s.measure = m;
         flat.push(s);
-        prev = s;
+      });
+
+      // Pass 2: double-stop secondaries stack on their own string at the
+      // PRIMARY's x (the note on the same tick without `chord_with`).
+      m.segs.forEach((s) => {
+        if (!s.chordWith) return;
+        const primary = m.segs.find((p) => p !== s && p.t === s.t && p.type === 'note' && !p.chordWith && !p.grace)
+          || m.segs.find((p) => p !== s && p.t === s.t && p.type === 'note' && !p.grace);
+        if (primary) {
+          s.xAbs = primary.xAbs;
+          s.primary = primary;
+          primary.secondaries.push(s);
+        }
       });
       x += m.w;
     });
@@ -548,6 +630,8 @@ function assignPositions(model, systems) {
   flat.forEach((s, i) => {
     s.tieTo = null;
     s.slideFrom = null;
+    s.slurFrom = null;
+    s.slideOutTo = null;
     if (!s.grace && s.type === 'note') {
       if (s.tieAuto) {
         let j = i + 1;
@@ -560,13 +644,34 @@ function assignPositions(model, systems) {
         s.tieTo = tgt && tgt.type === 'note' ? tgt : null;
       }
     }
-    if (s.slide) {
-      // Slide source: the previous NOTE, skipping rests (a rest cannot be
-      // slid from; a tie, in contrast, stays strict to the next event).
-      let j = i - 1;
-      while (j >= 0 && (flat[j].id === s.id || flat[j].type === 'rest')) j--;
-      const src = flat[j];
-      s.slideFrom = src && src.type === 'note' ? src : null;
+    if (s.slide || s.tieFrom || s.legato) {
+      // Source of a slide-in or a slur (tie_from / legato): the previous
+      // NOTE, preferring the same string, skipping rests and other slices
+      // of this event.
+      let same = null;
+      let any = null;
+      for (let j = i - 1; j >= 0; j--) {
+        const c = flat[j];
+        if (c.id === s.id || c.type !== 'note' || c.grace) continue;
+        if (!any) any = c;
+        if (c.string === s.string) { same = c; break; }
+      }
+      const src = same || any;
+      if (s.slide) s.slideFrom = src;
+      if (s.tieFrom || s.legato) s.slurFrom = src;
+    }
+    if (s.slideOut) {
+      // Target of a slide-out: the next note inside this measure, same
+      // string preferred. None: the viewer draws a short line to the right.
+      let same = null;
+      let any = null;
+      for (let j = i + 1; j < flat.length && flat[j].measure === s.measure; j++) {
+        const c = flat[j];
+        if (c.id === s.id || c.type !== 'note' || c.grace) continue;
+        if (!any) any = c;
+        if (c.string === s.string) { same = c; break; }
+      }
+      s.slideOutTo = same || any;
     }
   });
 }
@@ -577,7 +682,9 @@ function assignBeams(model, measures) {
   const tpb = model.time.tpb;
   measures.forEach((m) => {
     for (let b = 0; b < model.time.beats; b++) {
-      const inBeat = m.segs.filter((s) => s.t >= b * tpb && s.t < (b + 1) * tpb);
+      // Double-stop secondaries are not beam members: they share the
+      // primary's stem, and must not break the group either.
+      const inBeat = m.segs.filter((s) => s.t >= b * tpb && s.t < (b + 1) * tpb && !s.chordWith);
       let group = [];
       const flushGroup = () => {
         if (group.length >= 2) group.forEach((s) => { s.beamGroup = group; });
@@ -614,6 +721,13 @@ function renderSheet(model) {
   geo.tupletNumY = geo.stemEnd + 18;
   geo.annY = geo.stemEnd + 32;
 
+  // A double stop shares one stem, hanging from its LOWEST note.
+  model.measures.forEach((m) => m.segs.forEach((s) => {
+    if (s.type !== 'note') return;
+    s.stemY = lineYFor(geo, s.string);
+    if (s.secondaries) s.secondaries.forEach((d) => { s.stemY = Math.max(s.stemY, lineYFor(geo, d.string)); });
+  }));
+
   systems.forEach((sys, si) => {
     sheet.appendChild(renderSystem(model, sys, si, geo));
   });
@@ -640,12 +754,14 @@ function renderSystem(model, sys, si, geo) {
     drawMeasure(model, g, m, sys, geo);
   });
 
-  // Ties and slides run in a second pass so arcs can cross barlines freely
-  // (both endpoints are already placed by now).
+  // Ties, slurs and slides run in a second pass so arcs can cross barlines
+  // freely (both endpoints are already placed by now).
   sys.measures.forEach((m) => {
     m.segs.forEach((s) => {
-      if (s.tieTo) drawTie(g, s, s.tieTo, geo);
+      if (s.tieTo) drawTie(g, s, s.tieTo, geo, 'tie');
+      if (s.slurFrom) drawTie(g, s.slurFrom, s, geo, s.legato ? 'tie slur' : 'tie');
       if (s.slide && s.slideFrom) drawSlide(g, s, s.slideFrom, geo);
+      if (s.slideOut) drawSlideOut(g, s, geo);
     });
   });
 
@@ -672,7 +788,7 @@ function drawMeasure(model, g, m, sys, geo) {
   }
 
   drawBarlines(g, m, geo, raw);
-  drawHeader(g, m);
+  drawHeader(g, m, sys);
   drawStemsAndBeams(model, g, m, geo);
 
   m.segs.forEach((s) => {
@@ -723,10 +839,10 @@ function drawRepeatDots(g, x) {
 }
 
 /* Header row above the staff: measure number (system start only), section
-   name (on change), chord symbol (on change). One row, laid out left to
-   right, so nothing overlaps. */
-function drawHeader(g, m) {
-  const raw = m.raw || {};
+   mark, chord symbols (beat 1 unless inherited, plus mid-measure changes at
+   their tick), and the pipeline's amber check badge. Laid out left to right
+   so nothing overlaps. */
+function drawHeader(g, m, sys) {
   let hx = m.x + 2;
 
   if (m.isSysFirst) {
@@ -735,18 +851,46 @@ function drawHeader(g, m) {
     g.appendChild(t);
     hx += approxW(String(m.n), 10.5) + 12;
   }
-  if (m.showSection) {
-    const label = String(raw.section).toUpperCase();
-    const t = svgEl('text', { class: 'section', x: hx, y: 16 });
+  if (m.sectionMark) {
+    const label = String(m.sectionMark).toUpperCase();
+    const t = svgEl('text', { class: 'section' + (m.sectionName ? '' : ' guess'), x: hx, y: 16 });
     t.textContent = label;
+    if (!m.sectionName) {
+      const tip = svgEl('title', {});
+      tip.textContent = 'Section boundary (name not available)';
+      t.appendChild(tip);
+    }
     g.appendChild(t);
     hx += approxW(label, 10.5) * 1.08 + 14;
   }
-  if (m.showChord) {
-    const t = svgEl('text', { class: 'chord', x: hx, y: 16 });
-    t.textContent = raw.chord;
+  m.chordMarks.forEach((c) => {
+    const atStart = c.t === 0;
+    const t = svgEl('text', { class: 'chord', x: atStart ? hx : m.x + MEASURE_PAD + sys.tick * c.t, y: 16 });
+    if (!atStart) t.setAttribute('text-anchor', 'middle');
+    t.textContent = c.name;
     g.appendChild(t);
-  }
+  });
+
+  // Pipeline validation hint on the measure: amber badge, tooltip = text.
+  if (m.check) drawCheckBadge(g, m.x + m.w - 11, 11, m.check);
+}
+
+/* Small amber triangle with a "!". Never blocks rendering; it only says
+   "the pipeline is unsure here". */
+function drawCheckBadge(g, cx, cy, text) {
+  const grp = svgEl('g', { class: 'check-badge' });
+  const s = 5.2;
+  grp.appendChild(svgEl('path', {
+    d: 'M ' + cx + ' ' + (cy - s) + ' L ' + (cx + s) + ' ' + (cy + s * 0.8) +
+       ' L ' + (cx - s) + ' ' + (cy + s * 0.8) + ' Z',
+  }));
+  const mark = svgEl('text', { x: cx, y: cy + s * 0.55, 'text-anchor': 'middle', 'font-size': 7.5 });
+  mark.textContent = '!';
+  grp.appendChild(mark);
+  const tip = svgEl('title', {});
+  tip.textContent = text;
+  grp.appendChild(tip);
+  g.appendChild(grp);
 }
 
 /* --- numbers, stems, flags, beams ------------------------------------- */
@@ -767,14 +911,14 @@ function drawNumber(g, s, geo) {
 }
 
 function drawStem(g, s, geo) {
-  const y = lineYFor(geo, s.string);
-  g.appendChild(svgEl('line', { class: 'stem', x1: s.xAbs, y1: y + 6, x2: s.xAbs, y2: geo.stemEnd }));
+  // Hangs from the lowest note of the (possibly double-stop) group.
+  g.appendChild(svgEl('line', { class: 'stem', x1: s.xAbs, y1: (s.stemY || lineYFor(geo, s.string)) + 6, x2: s.xAbs, y2: geo.stemEnd }));
 }
 
 function drawStemsAndBeams(model, g, m, geo) {
   const groupSeen = new Set();
   m.segs.forEach((s) => {
-    if (s.type !== 'note' || s.grace || s.dur <= 0) return;
+    if (s.type !== 'note' || s.grace || s.dur <= 0 || s.chordWith) return; // secondaries share the primary's stem
     if (s.dur >= model.time.total) return; // whole note: no stem at all
 
     if (s.beamGroup) {
@@ -878,12 +1022,13 @@ function drawRest(g, s, geo) {
   }
 }
 
-/* Stylized quarter-rest squiggle (single stroked path, reads well small). */
+/* Standard quarter-rest zigzag: a "Z" stroke with a hooked tail curling to
+   the lower left. Stroke-based, so it stays crisp at print size. */
 function drawQuarterRest(g, x, y) {
-  const d = 'M ' + (x - 3) + ' ' + (y - 7) +
-    ' C ' + (x + 1.5) + ' ' + (y - 4.5) + ' ' + (x - 1.5) + ' ' + (y - 2) + ' ' + (x + 2) + ' ' + (y + 0.5) +
-    ' C ' + (x + 4.5) + ' ' + (y + 2.2) + ' ' + (x + 4) + ' ' + (y + 4.5) + ' ' + (x + 1) + ' ' + (y + 6) +
-    ' C ' + (x + 2.5) + ' ' + (y + 7.5) + ' ' + (x + 2) + ' ' + (y + 9) + ' ' + (x + 0.5) + ' ' + (y + 10);
+  const d = 'M ' + (x + 3) + ' ' + (y - 8) +
+    ' L ' + (x - 2.5) + ' ' + (y - 2.5) +
+    ' L ' + (x + 2.5) + ' ' + (y + 1.5) +
+    ' C ' + (x + 3.5) + ' ' + (y + 4.5) + ' ' + (x - 3) + ' ' + (y + 4) + ' ' + (x - 0.5) + ' ' + (y + 8.5);
   g.appendChild(svgEl('path', { class: 'rest-glyph stroke', d }));
 }
 
@@ -900,20 +1045,20 @@ function drawSixteenthRest(g, x, y) {
 
 /* --- ties, slides, staccato, augmentation dots -------------------------- */
 
-function drawTie(g, s, target, geo) {
+function drawTie(g, s, target, geo, cls) {
   const m = s.measure;
   const y1 = lineYFor(geo, s.string) - 8;
   const y2 = lineYFor(geo, target.string) - 8;
   let x1 = s.xAbs + s.w / 2 + 1.5;
   let x2 = target.xAbs - target.w / 2 - 1.5;
-  if (target.sysIdx !== s.sysIdx) {
+  if (target.sysIdx !== s.sysIdx || target.measure !== m) {
     // Target lives on another system: draw a short arc to the barline.
     x2 = m.x + m.w - 3;
   }
   if (x2 - x1 < 3) return;
   const midX = (x1 + x2) / 2;
   const midY = Math.min(y1, y2) - 8;
-  g.appendChild(svgEl('path', { class: 'tie', d: 'M ' + x1 + ' ' + y1 + ' Q ' + midX + ' ' + midY + ' ' + x2 + ' ' + y2 }));
+  g.appendChild(svgEl('path', { class: cls || 'tie', d: 'M ' + x1 + ' ' + y1 + ' Q ' + midX + ' ' + midY + ' ' + x2 + ' ' + y2 }));
 }
 
 function drawSlide(g, s, from, geo) {
@@ -924,6 +1069,30 @@ function drawSlide(g, s, from, geo) {
   let x2 = s.xAbs - s.w / 2 - 2;
   if (from.sysIdx !== s.sysIdx) x1 = m.x + 2;
   if (x2 - x1 < 4) return;
+  slideLine(g, x1, y1, x2, y2);
+}
+
+/* Slide OUT of a note (`slide_out`): the line leaves to the right, toward
+   the next note in the measure when there is one, else a short stub. */
+function drawSlideOut(g, s, geo) {
+  const m = s.measure;
+  const y1 = lineYFor(geo, s.string) + 2;
+  const x1 = s.xAbs + s.w / 2 + 2;
+  let x2;
+  let y2;
+  const to = s.slideOutTo;
+  if (to && to.measure === m && to.xAbs > x1) {
+    x2 = to.xAbs - to.w / 2 - 2;
+    y2 = lineYFor(geo, to.string) - 2;
+  } else {
+    x2 = Math.min(m.x + m.w - 3, x1 + 22);
+    y2 = y1;
+  }
+  if (x2 - x1 < 4) return;
+  slideLine(g, x1, y1, x2, y2);
+}
+
+function slideLine(g, x1, y1, x2, y2) {
   g.appendChild(svgEl('line', { class: 'slide-line', x1, y1, x2, y2 }));
   // "sl." goes BELOW the slide line: the space above is where tie arcs live,
   // and slides and ties often span the same two notes.
@@ -942,6 +1111,13 @@ function drawDecorations(model, g, m, geo) {
     if (s.dotted && !s.grace && s.dur > 0 && s.dur < model.time.total) {
       // Augmentation dot to the right of the number, at rhythm level.
       g.appendChild(svgEl('circle', { class: 'rdot', cx: s.xAbs + s.w / 2 + 4, cy: y + 2, r: 1.6 }));
+    }
+    if (s.check) {
+      // Pipeline hint on the note: small amber badge beside the number,
+      // above the line on the lower strings and below it on the top string
+      // (so it never runs into the chord row).
+      const cy = y - 9 < 20 ? y + 9 : y - 9;
+      drawCheckBadge(g, s.xAbs + s.w / 2 + 7, cy, s.check);
     }
   });
 }
@@ -1050,6 +1226,7 @@ function renderStatus(model, info, isError) {
   const el = document.getElementById('status');
   el.hidden = false;
   el.className = 'status';
+  const hints = model ? hintSummary(model) : '';
   if (model && model.problems.length) {
     el.classList.add('problems');
     const max = 6;
@@ -1058,14 +1235,29 @@ function renderStatus(model, info, isError) {
       .join('');
     const extra = model.problems.length > max
       ? '<li>... and ' + (model.problems.length - max) + ' more</li>' : '';
-    el.innerHTML = model.problems.length + ' problem' + (model.problems.length > 1 ? 's' : '') +
-      ' found (measures are still rendered):<ul>' + items + extra + '</ul>';
+    // The list is screen-only; print keeps the one-line headline (the red
+    // bars on the measures themselves carry the detail on paper).
+    el.innerHTML = '<div>' + model.problems.length + ' problem' + (model.problems.length > 1 ? 's' : '') +
+      ' found; the measures are still rendered.</div>' +
+      '<ul>' + items + extra + '</ul>' + (hints ? '<div>' + hints + '</div>' : '');
+  } else if (hints) {
+    el.classList.add('hints');
+    el.textContent = (info ? info + '. ' : '') + hints;
   } else if (info) {
     el.classList.add(isError ? 'error' : 'info');
     el.textContent = info;
   } else {
     el.hidden = true;
   }
+}
+
+/* One sentence about the pipeline's `check` hints, or '' when there are none. */
+function hintSummary(model) {
+  if (!model.hintMeasures && !model.hintNotes) return '';
+  const parts = [];
+  if (model.hintMeasures) parts.push(model.hintMeasures + ' measure' + (model.hintMeasures > 1 ? 's' : ''));
+  if (model.hintNotes) parts.push(model.hintNotes + ' note' + (model.hintNotes > 1 ? 's' : ''));
+  return 'Pipeline check hints on ' + parts.join(' and ') + ' (amber badges, hover for details).';
 }
 
 function loadJsonText(text, name) {
