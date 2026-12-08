@@ -99,8 +99,9 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   The turn before it was typed in the terminal and ended while the app was
   closed, so its turn id was never cleared. The room looked busy for good,
   and the follow-up was parked for a turn end that had already happened.
-  - The end of a run now clears its turn id, whatever it was called. Only
-    the start of a new run protects a newer id.
+  - The end of a run clears its turn id, whatever it was called, and only
+    that id: one seeded since, by a follow-up drained at that very moment,
+    is never touched.
   - The end of a run also clears `working`, for a run that ends with no
     turn in between (aborted while compacting). Before, the room stayed
     "working" until its next turn, and the app offers follow-ups only for a

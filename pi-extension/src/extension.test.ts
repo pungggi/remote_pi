@@ -2963,6 +2963,44 @@ describe("multi-channel broadcast (W2D)", () => {
     expect(_getCurrentTurnIdForTest()).toBe("msg-followup-after");
   });
 
+  test("a follow-up drained at the end of a run keeps its id until its own run starts", async () => {
+    // The drain happens inside agent_end, so the next run's id is seeded
+    // BEFORE its agent_start (which is what bumps the run generation). The
+    // end-of-run timer must clear only the id the ended run had, or it wipes
+    // the new run's id whenever it runs inside that gap.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    const sendUserMessage = vi.fn();
+    _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+
+    harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
+    harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
+    await new Promise<void>((r) => setImmediate(r));
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "ownerA__1234567890",
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message",
+        id: "msg-continuation",
+        text: "and then this",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(sendUserMessage).not.toHaveBeenCalled();
+
+    // The turn ends first, so the room is idle; then the run ends: the
+    // follow-up is drained inside agent_end, and no agent_start for the new
+    // run is fired before the end-of-run timer.
+    harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+    harness.handler("agent_end")({ type: "agent_end" });
+    expect(sendUserMessage).toHaveBeenCalledWith("and then this", undefined);
+    expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
+  });
+
   test("a run that ends without a turn end does not leave the room working", async () => {
     // `working` is set at turn start and cleared at turn end. A run that ends
     // with no turn in between (aborted while compacting, which announces

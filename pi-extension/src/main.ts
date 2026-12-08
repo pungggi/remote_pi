@@ -3588,6 +3588,10 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   }
   flushPendingReceivedImagePreviews();
   ext.lastConsumedSteerText = null;
+  // What the ended run leaves behind. The drains below may start the NEXT
+  // run and seed its id before its agent_start fires (that is what bumps the
+  // generation), so the timer must not touch anything but this.
+  const endedTurnId = ext.currentTurnId;
   _maybeDrainQueuedItem();
   _maybeDrainFollowUp();
 
@@ -3607,6 +3611,10 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
     // agent_end. A turn typed in the terminal and ended with the app closed
     // kept its id for good: the room looked busy forever, and a follow-up
     // sent later was parked for a turn end that had already happened.
+    // Only what the ended run left behind: a follow-up or queued message
+    // drained above may already have seeded the next run's id, and that
+    // run's agent_start need not have fired when this timer runs.
+    if (ext.currentTurnId !== endedTurnId) return;
     ext.currentTurnId = null;
     // Same truth for the working flag. turn_end normally clears it first; a
     // run that ends with no turn in between (aborted while compacting, which
