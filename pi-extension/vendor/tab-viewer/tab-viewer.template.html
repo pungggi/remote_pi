@@ -74,10 +74,6 @@ body {
   .artist { font-size: 12px; margin-top: 0; }
   .meta { font-size: 12px; gap: 2px 12px; margin-top: 4px; }
   .zoom-label { font-size: 14px; min-width: 48px; }
-  /* The headline is what matters on a phone; the itemised list would push
-     the sheet off the screen. */
-  .status { font-size: 12px; max-height: 3.2em; overflow: hidden; margin: 6px 10px 0; padding: 4px 8px; }
-  .status ul { display: none; }
   .drop-hint { display: none; }
 }
 
@@ -95,6 +91,29 @@ body {
 .status.error    { background: #fdeaea; border: 1px solid #f2b8b8; color: #8a1f1f; }
 .status ul { margin: 4px 0 0; padding-left: 20px; }
 .status.problems ul + * { margin-top: 4px; }
+
+/* ---------- Status line on touch (coarse pointers) ---------- */
+
+/* Collapsed to its headline so the sheet keeps the room; one tap on the box
+ * expands the itemised list and the hint sentence. Why: a phone has no
+ * hover and no hidden detail, so "1 problem found" alone would be a dead
+ * end for the reader. (Placed after the base rules on purpose: a coarse
+ * block earlier in the file loses against them.) */
+@media (pointer: coarse) {
+  .status { font-size: 12px; margin: 6px 10px 0; padding: 4px 8px; }
+  .status.problems { position: relative; padding-right: 30px; cursor: pointer; }
+  .status.problems:not(.open) > *:not(:first-child) { display: none; }
+  .status.problems::after {
+    content: '\25BE';   /* ▾ */
+    position: absolute;
+    top: 3px;
+    right: 8px;
+    font-size: 16px;
+    line-height: 1;
+    opacity: 0.75;
+  }
+  .status.problems.open::after { content: '\25B4'; }   /* ▴ */
+}
 
 /* ---------- Touch hint (one line, coarse pointers only) ---------- */
 
@@ -127,6 +146,26 @@ body {
   cursor: pointer;
 }
 @media (pointer: fine) { .touch-hint { display: none !important; } }
+
+/* Text of a tapped hint badge. Touch has no hover, so this stands in for the
+ * SVG <title> tooltips; fixed, so it sits above the pan/zoom stage. */
+.badge-toast {
+  position: fixed;
+  left: 10px;
+  right: 10px;
+  bottom: 14px;
+  z-index: 20;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: #4a3600;
+  background: #fff7e0;
+  border: 1px solid #e0b94a;
+  border-radius: 8px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+}
+.badge-toast[hidden] { display: none; }
 
 /* ---------- Stage (pan/zoom layer) and sheet ---------- */
 
@@ -207,6 +246,7 @@ body {
 /* Pipeline validation hints (never block rendering): small amber badge. */
 .check-badge path { fill: #e8b221; stroke: #7a5200; stroke-width: 0.6; }
 .check-badge text { fill: #fff; font-weight: 700; font-family: Arial, sans-serif; }
+.check-badge .hit { pointer-events: all; }   /* tap target around the triangle */
 .slide-line { stroke: #555; stroke-width: 1.4; }
 .slide-txt  { fill: #555; font-size: 10px; font-style: italic; }
 .stacc      { fill: #111; }
@@ -235,7 +275,7 @@ body {
   body { background: #fff; display: block; height: auto; overflow: visible; }
   html { height: auto; overflow: visible; }
   /* Controls and hints are screen-only affordances. */
-  .controls, .drop-hint, .drop-overlay, #fileInput, .touch-hint { display: none !important; }
+  .controls, .drop-hint, .drop-overlay, #fileInput, .touch-hint, .badge-toast { display: none !important; }
 
   .app-header { padding: 0 0 4px; }
   .app-header h1 { font-size: 18px; }
@@ -286,6 +326,9 @@ body {
   <span>Tippen: zoomen &amp; verschieben &middot; Fit: Gesamtansicht</span>
   <button id="btnHintClose" type="button" aria-label="Hinweis schließen">&times;</button>
 </div>
+
+<!-- Text of a tapped hint badge (touch has no hover); auto-hides -->
+<div id="badgeToast" class="badge-toast" role="status" hidden></div>
 
 <main id="sheetScroller">
   <div id="sheet" class="sheet"><!-- system SVGs are injected here --></div>
@@ -1051,14 +1094,19 @@ function drawHeader(g, m, sys) {
   });
 
   // Pipeline validation hint on the measure: amber badge, tooltip = text.
-  if (m.check) drawCheckBadge(g, m.x + m.w - 11, 11, m.check);
+  if (m.check) drawCheckBadge(g, m.x + m.w - 11, 11, m.check, m.n);
 }
 
 /* Small amber triangle with a "!". Never blocks rendering; it only says
-   "the pipeline is unsure here". */
-function drawCheckBadge(g, cx, cy, text) {
+ * "the pipeline is unsure here". The text lives in an SVG <title> (hover on
+ * a desktop) and in a toast when the badge is tapped (showBadgeToast); the
+ * invisible circle widens the tap target, because 10 px of triangle are far
+ * too small for a finger. */
+function drawCheckBadge(g, cx, cy, text, mNo) {
   const grp = svgEl('g', { class: 'check-badge' });
+  if (mNo != null) grp.setAttribute('data-m', mNo);
   const s = 5.2;
+  grp.appendChild(svgEl('circle', { class: 'hit', cx, cy, r: 13, fill: 'none', 'pointer-events': 'all' }));
   grp.appendChild(svgEl('path', {
     d: 'M ' + cx + ' ' + (cy - s) + ' L ' + (cx + s) + ' ' + (cy + s * 0.8) +
        ' L ' + (cx - s) + ' ' + (cy + s * 0.8) + ' Z',
@@ -1352,7 +1400,7 @@ function drawDecorations(model, g, m, geo) {
       // above the line on the lower strings and below it on the top string
       // (so it never runs into the chord row).
       const cy = y - 9 < 20 ? y + 9 : y - 9;
-      drawCheckBadge(g, s.xAbs + s.w / 2 + 7, cy, s.check);
+      drawCheckBadge(g, s.xAbs + s.w / 2 + 7, cy, s.check, m.n);
     }
   });
 }
@@ -1476,14 +1524,37 @@ function renderStatus(model, info, isError) {
       ' found; the measures are still rendered.</div>' +
       '<ul>' + items + extra + '</ul>' + (hints ? '<div>' + hints + '</div>' : '');
   } else if (hints) {
+    // The hint sentence alone: on a phone every line above the sheet costs
+    // room, and the file name is not what the reader needs here.
     el.classList.add('hints');
-    el.textContent = (info ? info + '. ' : '') + hints;
+    el.textContent = hints;
   } else if (info) {
     el.classList.add(isError ? 'error' : 'info');
     el.textContent = info;
   } else {
     el.hidden = true;
   }
+  // Touch: the list is collapsed to its headline (style.css, pointer: coarse)
+  // and one tap on the box expands it. Without this a phone would say
+  // "1 problem found" and never which one.
+  const collapsible = coarsePointer() && el.classList.contains('problems');
+  el.classList.toggle('collapsible', collapsible);
+  el.classList.remove('open');
+  if (collapsible) {
+    el.setAttribute('role', 'button');
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('aria-expanded', 'false');
+    el.setAttribute('aria-label', 'Show the problems in detail');
+  } else {
+    el.removeAttribute('role');
+    el.removeAttribute('tabindex');
+    el.removeAttribute('aria-expanded');
+    el.removeAttribute('aria-label');
+  }
+}
+
+function coarsePointer() {
+  return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
 }
 
 /* One sentence about the pipeline's `check` hints, or '' when there are none. */
@@ -1492,7 +1563,9 @@ function hintSummary(model) {
   const parts = [];
   if (model.hintMeasures) parts.push(model.hintMeasures + ' measure' + (model.hintMeasures > 1 ? 's' : ''));
   if (model.hintNotes) parts.push(model.hintNotes + ' note' + (model.hintNotes > 1 ? 's' : ''));
-  return 'Pipeline check hints on ' + parts.join(' and ') + ' (amber badges, hover for details).';
+  // Touch has no hover, so a tap on a badge is the way to its text.
+  const how = (window.matchMedia && window.matchMedia('(hover: none)').matches) ? 'tap' : 'hover on';
+  return 'Pipeline hints on ' + parts.join(' and ') + ' (' + how + ' an amber badge for details).';
 }
 
 function loadJsonText(text, name) {
@@ -1679,8 +1752,13 @@ function installGestures(stage) {
    * never a tap: `gestureMoved` is set by the move handlers and read here.
    * A tap acts at once: there is no double-tap gesture to wait for. */
   stage.addEventListener('click', (e) => {
-    if (hostDrives()) return;
     if (gestureMoved) { gestureMoved = false; return; }
+    // A tap on a hint badge shows its text instead of zooming. This comes
+    // before the host check: a host that drives pan/zoom still lets a plain
+    // tap through, and the badges are the one thing only the page can explain.
+    const badge = e.target && e.target.closest ? e.target.closest('.check-badge') : null;
+    if (badge) { showBadgeToast(badge); return; }
+    if (hostDrives()) return;
     const p = local(e);
     tapToLook(p.x, p.y);
   });
@@ -1865,13 +1943,28 @@ function tapToLook(cx, cy) {
   }
 }
 
+/* Touch has no hover, so the SVG <title> tooltips of the hint badges would
+ * be unreachable on a phone. A tap on a badge (see the stage click handler)
+ * shows the text in a toast above everything, for a few seconds. */
+let toastTimer = 0;
+function showBadgeToast(badge) {
+  const toast = document.getElementById('badgeToast');
+  if (!toast) return;
+  const tip = badge.querySelector('title');
+  const m = badge.getAttribute('data-m');
+  toast.textContent = (m ? 'Measure ' + m + ': ' : '') + (tip ? tip.textContent : '');
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 6000);
+}
+
 /* The one-line touch hint (coarse pointers only), dismissed once and
-   remembered in localStorage. It sits above the stage, so hiding it gives
-   the sheet its height back. */
+ * remembered in localStorage. It sits above the stage, so hiding it gives
+ * the sheet its height back. */
 function initHint() {
   const hint = document.getElementById('touchHint');
   if (!hint) return;
-  const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+  const coarse = coarsePointer();
   // A host that drives the gestures itself (the Piper app's TabViewer) has
   // its own interaction; the tap hint would describe the wrong thing.
   const hostDrives = window.tabHostDrivesGestures === true;
@@ -1884,6 +1977,25 @@ function initHint() {
     try { localStorage.setItem('tabview.hintDismissed', '1'); } catch (e) { /* ignore */ }
     refit();
   });
+}
+
+/* On touch the problem list is collapsed to its headline (style.css); one
+ * tap on the status box expands it, the next collapses it. The listeners
+ * live on the box itself, so they survive every re-render of its content. */
+function initStatusToggle() {
+  const el = document.getElementById('status');
+  if (!el) return;
+  const toggle = () => {
+    if (!el.classList.contains('collapsible')) return;
+    const open = el.classList.toggle('open');
+    el.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  el.addEventListener('click', toggle);
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+  });
+  const toast = document.getElementById('badgeToast');
+  if (toast) toast.addEventListener('click', () => { toast.hidden = true; clearTimeout(toastTimer); });
 }
 
 /* Wires the stage, restores a remembered zoom (or fits), installs the
@@ -1903,6 +2015,7 @@ function initView() {
   installGestures(stageEl);
   window.addEventListener('resize', refit);
   initHint();
+  initStatusToggle();
 
   document.getElementById('btnZoomIn').addEventListener('click', () => window.tabZoomBy(1.25));
   document.getElementById('btnZoomOut').addEventListener('click', () => window.tabZoomBy(0.8));
