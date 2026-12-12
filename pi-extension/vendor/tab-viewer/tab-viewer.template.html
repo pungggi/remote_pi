@@ -2,8 +2,9 @@
 <!--
   Bass TAB viewer for the `bass-tab-v1` interchange format.
   Static page: no build step, no dependencies, works from file://.
-  Files: sample-data.js (embedded demo), viewer.js (renderer + app logic),
-  style.css (screen + A4 landscape print styles).
+  Files: sample-data.js (10-measure notation demo),
+  samples/stay-with-me.bass.js (the full transcription, shown by default),
+  viewer.js (renderer + app logic), style.css (screen + A4 landscape print).
 -->
 <html lang="en">
 <head>
@@ -59,6 +60,7 @@ body {
   cursor: pointer;
 }
 .controls button:hover { background: #f3f6f9; }
+.controls button[hidden] { display: none; }
 .zoom-ctrl { display: inline-flex; align-items: center; gap: 4px; }
 .zoom-ctrl button { padding: 4px 9px; }
 .zoom-label { min-width: 42px; text-align: center; font-size: 13px; color: #444; }
@@ -69,6 +71,9 @@ body {
 @media (pointer: coarse) {
   .controls button { min-height: 44px; min-width: 44px; font-size: 16px; padding: 6px 12px; }
   .controls { gap: 8px; margin-top: 6px; }
+  /* The full-song/demo switch would cost a row above the sheet; ?demo=1
+     reaches the demo when it is ever needed on a touch device. */
+  #btnDemo { display: none !important; }
   .app-header { padding: 6px 10px 0; }
   .app-header h1 { font-size: 16px; line-height: 1.2; }
   .artist { font-size: 12px; margin-top: 0; }
@@ -308,6 +313,7 @@ body {
   <div id="docArtist" class="artist"></div>
   <div id="docMeta" class="meta"></div>
   <div class="controls">
+    <button id="btnDemo" type="button" hidden>Notation demo</button>
     <button id="btnOpen" type="button">Open JSON...</button>
     <span class="zoom-ctrl">
       <button id="btnZoomOut" type="button" aria-label="Zoom out">&minus;</button>
@@ -342,6 +348,7 @@ body {
 
 <input type="file" id="fileInput" accept=".json,application/json" hidden>
 
+<!-- The full transcription for the local page (dropped from the single-file build) -->
 <script>const SAMPLE_DATA = null;</script>
 <script type="application/json" id="tab-data">__TAB_DATA__</script>
 <script>
@@ -2024,9 +2031,13 @@ function initView() {
 
 /* --- boot ------------------------------------------------------------------ */
 
-/* Data source for the first render: a transcription embedded by the
-   single-file build (see build-standalone.js), else the inline sample.
-   Returns null when nothing is embedded (an unfilled template). */
+/* Data source for the first render, in this order:
+ *  1. a transcription embedded by the single-file build (build-standalone.js);
+ *  2. the notation demo, when the URL asks for it (?demo=1);
+ *  3. the full transcription that index.html loads through
+ *     samples/stay-with-me.bass.js (window.FULL_SONG);
+ *  4. the inline demo (sample-data.js).
+ * Returns null when there is nothing at all (an unfilled template). */
 function initialData() {
   const el = document.getElementById('tab-data');
   if (el) {
@@ -2038,9 +2049,41 @@ function initialData() {
     try {
       const j = JSON.parse(raw);
       if (j) return { json: j, name: (j.title || 'embedded transcription') + '.json' };
-    } catch (e) { /* fall through to the sample */ }
+    } catch (e) { /* fall through to the local data */ }
   }
+  if (wantsDemo() && SAMPLE_DATA) return { json: SAMPLE_DATA, name: 'notation demo (10 measures)' };
+  const song = fullSong();
+  if (song) return { json: song, name: (song.title || 'transcription') + '.json' };
   return SAMPLE_DATA ? { json: SAMPLE_DATA, name: 'embedded sample' } : null;
+}
+
+/* The full transcription of the local page, or null where there is none: the
+ * single-file build drops that file and carries its own data. */
+function fullSong() {
+  return typeof window.FULL_SONG === 'undefined' ? null : window.FULL_SONG;
+}
+
+function wantsDemo() {
+  return new URLSearchParams(location.search).get('demo') === '1';
+}
+
+/* The header button that switches between the full transcription and the
+ * notation demo. It only exists where both do, which is the local index.html;
+ * a single-file document has neither a neighbour file nor a reason to switch. */
+let showingDemo = false;
+function initDocSwitch() {
+  const btn = document.getElementById('btnDemo');
+  if (!btn || !SAMPLE_DATA || !fullSong()) return;
+  showingDemo = wantsDemo();
+  btn.hidden = false;
+  const apply = () => { btn.textContent = showingDemo ? 'Full song' : 'Notation demo'; };
+  apply();
+  btn.addEventListener('click', () => {
+    showingDemo = !showingDemo;
+    if (showingDemo) loadJsonText(JSON.stringify(SAMPLE_DATA), 'notation demo (10 measures)');
+    else loadJsonText(JSON.stringify(fullSong()), (fullSong().title || 'transcription') + '.json');
+    apply();
+  });
 }
 
 function init() {
@@ -2051,6 +2094,7 @@ function init() {
   else renderStatus(null, 'No transcription is embedded in this document.', true);
 
   initView(); // fit-width (or a remembered zoom), gestures, buttons
+  initDocSwitch(); // full song <-> notation demo (local page only)
 
   document.getElementById('btnPrint').addEventListener('click', () => window.print());
 
