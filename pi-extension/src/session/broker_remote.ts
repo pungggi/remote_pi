@@ -1,6 +1,7 @@
 import type {
   Broker,
   PeerInfo,
+  PeerKind,
   RemoteInjectStatus,
   RemoteRouter,
 } from "./broker.js";
@@ -40,6 +41,9 @@ export interface WirePeerInfo {
   cwd: string;
   name: string;
   address: string;
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
 }
 
 export interface RemotePeerEntry {
@@ -401,6 +405,9 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
         cwd: peer.cwd,
         name: peer.name,
         address: peer.address,
+        ...(peer.kind !== undefined ? { kind: peer.kind } : {}),
+        ...(peer.busy !== undefined ? { busy: peer.busy } : {}),
+        ...(peer.model !== undefined ? { model: peer.model } : {}),
       })),
     };
   }
@@ -452,6 +459,9 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
           cwd: info.cwd,
           name: info.name,
           address: `${pcLabel}:${info.address}`,
+          ...(info.kind !== undefined ? { kind: info.kind } : {}),
+          ...(info.busy !== undefined ? { busy: info.busy } : {}),
+          ...(info.model !== undefined ? { model: info.model } : {}),
         });
       }
     }
@@ -816,6 +826,9 @@ function _parsePeersUpdate(body: PeersUpdateBody): WirePeerInfo[] | null {
       cwd: entry.cwd,
       name: entry.name,
       address: entry.address,
+      ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
+      ...(entry.busy !== undefined ? { busy: entry.busy } : {}),
+      ...(entry.model !== undefined ? { model: entry.model } : {}),
     }));
   }
 

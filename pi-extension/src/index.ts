@@ -434,7 +434,9 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // session network natively. Getter captures `ext.meshNode` live so the
   // tool always sees the current state. The tool module is thin (plain JSON
   // Schema literals + type-only imports — no typebox), so it stays static.
-  registerAgentTools(pi, () => ext.meshNode?.peer() ?? null);
+  // Plan/180: pass ext.delegations so outgoing sends are tracked in-memory
+  // for the statusline indicator and Mesh Inspector dialog.
+  registerAgentTools(pi, () => ext.meshNode?.peer() ?? null, ext.delegations);
 
   // Plan/161 — session-control tools (compact / reset / model / spawn),
   //  local (self) + remote (peer target via $rp_control envelopes).
@@ -794,6 +796,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
         "relay", "relay start", "relay stop", "relay status", "relay url",
         "config",
         "peers",  // plan/25 Wave D — local + cross-PC inventory
+        "mesh",   // plan/180 — interactive Mesh & Headless Inspector dialog
         "create", "remove", "daemons",  // daemon registry (plan/26 W1)
         "doctor",  // plan/159 — stack pre-flight
         // Fleet ops use the `daemon` prefix so `/remote-pi stop` keeps
@@ -847,6 +850,18 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     description: "List local + cross-PC mesh peers, grouped by PC label",
     handler: async (_, ctx) => { ext.lastCtx = ctx; await dispatch("peers", ctx); },
   });
+
+  // Plan/180 — interactive Mesh & Headless Inspector dialog (+ Alt+M shortcut).
+  pi.registerCommand("remote-pi mesh", {
+    description: "Open the Mesh & Headless Inspector dialog (current session, active nodes, delegations; Alt+M)",
+    handler: async (_, ctx) => { ext.lastCtx = ctx; await dispatch("mesh", ctx); },
+  });
+  if (typeof pi.registerShortcut === "function") {
+    pi.registerShortcut("alt+m", {
+      description: "Open Remote Pi Mesh & Headless Inspector",
+      handler: async (ctx) => { ext.lastCtx = ctx; await dispatch("mesh", ctx); },
+    });
+  }
 
   // Daemon registry (plan/26 Wave 1) — create + remove. start/stop/send/
   // status/install/uninstall come in later waves with the supervisor.

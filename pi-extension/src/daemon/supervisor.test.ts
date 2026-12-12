@@ -374,11 +374,18 @@ describe("Supervisor — start_transient (plan/124 — bring session to life)", 
   test("plan/167: accepts start_transient with a model", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "pi-sv-trm-"));
     const r = await ask({
-      op: "start_transient", cwd: tmp, model: "anthropic/claude-opus-4-7",
+      op: "start_transient", cwd: tmp, name: "worker-opus", model: "anthropic/claude-opus-4-7",
     }) as ControlReply<{ id: string; started: boolean }>;
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.data!.started).toBe(true);
+      // Plan/180 — `list` surfaces agent_name + model while preserving name="transient".
+      const list = await ask({ op: "list" }) as ControlReply<{ daemons: DaemonInfo[] }>;
+      const entry = list.ok ? list.data!.daemons.find((d) => d.id === r.data!.id) : undefined;
+      expect(entry?.name).toBe("transient");
+      expect(entry?.transient).toBe(true);
+      expect(entry?.agent_name).toBe("worker-opus");
+      expect(entry?.model).toBe("anthropic/claude-opus-4-7");
     }
     await ask({ op: "stop", id: r.ok ? r.data!.id : "" });
   });

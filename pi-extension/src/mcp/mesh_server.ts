@@ -535,6 +535,7 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
     name: agentName,
     cwd: _canonCwd,
     auditPath: AUDIT_PATH,
+    kind: "mcp",
     ...(_bridgeEnabled ? { bridge: { relayUrl, cwd: _cwd } } : {}),
     log: () => { /* no-op */ },
   });

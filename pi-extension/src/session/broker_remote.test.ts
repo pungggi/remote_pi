@@ -1117,6 +1117,63 @@ describe("BrokerRemote: control envelopes (peers_update / peers_request)", () =>
     ]);
   });
 
+  test("plan/180: peers_update preserves optional kind/busy/model and drops invalid metadata", () => {
+    const fakePi = new FakePi();
+    const { broker } = makeFakeBroker();
+    const br = new BrokerRemote({
+      broker, pi: fakePi as never,
+      topology: topology(
+        { pcLabel: "casa", pcPubkey: KEY_A },
+        [{ pcLabel: "trab", pcPubkey: KEY_B }],
+      ),
+    });
+
+    fakePi.emit("envelope", envelope(
+      "trab:_broker_remote", "casa:_broker_remote",
+      {
+        type: "peers_update",
+        peers: ["/w/w1@worker"],
+        peers_detailed: [
+          {
+            cwd: "/w/w1",
+            name: "worker",
+            address: "/w/w1@worker",
+            kind: "headless",
+            busy: true,
+            model: "zai/glm-5.4",
+          },
+        ],
+      },
+    ), KEY_B);
+
+    expect(br.listRemotePeerInfos()).toEqual([
+      {
+        pc: "trab",
+        cwd: "/w/w1",
+        name: "worker",
+        address: "trab:/w/w1@worker",
+        kind: "headless",
+        busy: true,
+        model: "zai/glm-5.4",
+      },
+    ]);
+
+    // Invalid kind is rejected by isBoundedPeerRoster -> previous cache stays untouched.
+    fakePi.emit("envelope", envelope(
+      "trab:_broker_remote", "casa:_broker_remote",
+      {
+        type: "peers_update",
+        peers: ["/w/bad@x"],
+        peers_detailed: [
+          { cwd: "/w/bad", name: "x", address: "/w/bad@x", kind: "unknown-kind" },
+        ],
+      },
+    ), KEY_B);
+
+    expect(br.listRemotePeerInfos()).toHaveLength(1);
+    expect(br.listRemotePeerInfos()[0]?.name).toBe("worker");
+  });
+
   test("back-compat: peers_update with ONLY peers[] (Fase-1 sibling) → synthesized infos, mesh not broken", () => {
     const fakePi = new FakePi();
     const { broker } = makeFakeBroker();
