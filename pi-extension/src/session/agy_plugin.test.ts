@@ -7,6 +7,7 @@ import {
   AGY_MESH_PLUGIN_NAME,
   AGY_MESH_SIDECAR_KEY,
   ensureAgyMeshPluginInstalled,
+  ensureAgyWorkspaceTrusted,
   stripJsonComments,
 } from "./agy_plugin.js";
 import { conversationFilePath, readConversationRecord } from "./conversation_registry.js";
@@ -107,8 +108,10 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     };
     expect(mcpJson.mcpServers["ms-learn"]?.serverUrl).toBe("https://learn.microsoft.com/api/mcp");
     expect(mcpJson.mcpServers["remote-pi-mesh"].args).toEqual([fakeServerPath, "--auto-join"]);
+    expect(mcpJson.mcpServers["remote-pi-mesh"].env["REMOTE_PI_MCP_HOST"]).toBe("agy");
     expect(mcpJson.mcpServers["remote-pi-mesh"].env["REMOTE_PI_MCP_NAME"]).toBe("agy");
     expect(mcpJson.mcpServers["remote-pi-mesh"].env["REMOTE_PI_MCP_AUTO_JOIN"]).toBe("1");
+    expect(existsSync(paths.consoleWakeScriptPath)).toBe(true);
 
     // Verify config.json preserves existing entries and enables remote-pi-mesh + sidecar
     const agyConfig = JSON.parse(readFileSync(paths.agyConfigPath, "utf8")) as {
@@ -612,5 +615,24 @@ writeFileSync(${JSON.stringify(convPath2)}, JSON.stringify(c2, null, 2), "utf8")
     });
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout.trim())).toEqual({});
+  });
+
+  test("ensureAgyWorkspaceTrusted adds new worktree once and refuses malformed settings.json", () => {
+    const settingsPath = join(tempDir, "antigravity-cli", "settings.json");
+    const wt = join(tempDir, "remote_pi_work_test");
+
+    expect(ensureAgyWorkspaceTrusted(wt, settingsPath, "win32")).toBe(true);
+    const first = JSON.parse(readFileSync(settingsPath, "utf8")) as { trustedWorkspaces: string[] };
+    expect(first.trustedWorkspaces).toHaveLength(1);
+
+    // Case-insensitive dedupe on Windows
+    expect(ensureAgyWorkspaceTrusted(wt.toUpperCase(), settingsPath, "win32")).toBe(true);
+    const second = JSON.parse(readFileSync(settingsPath, "utf8")) as { trustedWorkspaces: string[] };
+    expect(second.trustedWorkspaces).toHaveLength(1);
+
+    // Malformed JSON is never overwritten
+    writeFileSync(settingsPath, "{ broken", "utf8");
+    expect(ensureAgyWorkspaceTrusted(join(tempDir, "other"), settingsPath, "win32")).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe("{ broken");
   });
 });

@@ -6215,7 +6215,15 @@ export async function _spawnWorktreeSession(opts: {
   });
   // Plan/173 — AGY draws into the detached tmux session before the first
   // attach, so it gets a canvas up front. Pi keeps the two-argument call of
-  // the pre-173 path.
+  // the pre-173 path. Also pre-trust the newly created worktree in AGY CLI's
+  // settings.json so unattended `spawn_worktree(agent: "agy")` sessions do
+  // not stall on the interactive folder-trust prompt.
+  if (agent === "agy") {
+    try {
+      const { ensureAgyWorkspaceTrusted } = await import("./session/agy_plugin.js");
+      ensureAgyWorkspaceTrusted(wt.entry.path);
+    } catch { /* best-effort — AGY still starts normally */ }
+  }
   const outcome =
     agent === "agy"
       ? await openTerminalTab(wt.entry.path, command, { size: { ...AGY_TMUX_SIZE } })
@@ -7872,7 +7880,7 @@ export async function _cmdAgyCli(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const { ensureAgyMeshPluginInstalled } = await import("./session/agy_plugin.js");
+  const { ensureAgyMeshPluginInstalled, ensureAgyWorkspaceTrusted } = await import("./session/agy_plugin.js");
   let installed: InstalledAgyPluginPaths;
   try {
     installed = ensureAgyMeshPluginInstalled({
@@ -7894,6 +7902,9 @@ export async function _cmdAgyCli(args: string[]): Promise<void> {
   await _ensureCliLocalConfig(targetCwd, true);
 
   const absCwd = resolve(targetCwd);
+  try {
+    ensureAgyWorkspaceTrusted(absCwd);
+  } catch { /* best-effort */ }
   // The bare name lets the shell resolve whichever form the installer put on
   // PATH: `agy.exe` for the native installer, `agy.cmd` for an npm shim.
   // Asking for `agy.cmd` by name (until plan/173 A2) missed the plain `.exe`,
@@ -7913,6 +7924,7 @@ export async function _cmdAgyCli(args: string[]): Promise<void> {
     shell: needsCmdShell,
     env: {
       ...process.env,
+      REMOTE_PI_MCP_HOST: "agy",
       REMOTE_PI_MCP_CWD: absCwd,
       REMOTE_PI_MCP_NAME: process.env["REMOTE_PI_MCP_NAME"] ?? "agy",
       REMOTE_PI_MCP_AUTO_JOIN: "1",

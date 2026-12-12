@@ -11,7 +11,9 @@ import {
   listLiveConversations,
   markConversationWoken,
   maybeWakeIdleConversationForInbox,
+  pruneDeadConversations,
   readConversationRecord,
+  removeConversationsForHost,
   resolveAgentApiInvocation,
   writeConversationRecord,
 } from "./conversation_registry.js";
@@ -82,6 +84,26 @@ describe("conversation_registry", () => {
     expect(readConversationRecord("dead-conv")).toBeNull();
     expect(existsSync(deadPath)).toBe(false);
     expect(listLiveConversations().map((c) => c.conversationId)).toEqual([convId]);
+
+    // pruneDeadConversations sweeps stale entries; removeConversationsForHost cleans up by hostPid + workspace
+    writeConversationRecord({
+      conversationId: "dead-ephemeral",
+      workspacePath: workspace,
+      hostPid: 999_999_998,
+      state: "idle",
+    });
+    expect(pruneDeadConversations()).toBe(1);
+
+    const otherWorkspace = join(tempHome, "repo-b");
+    writeConversationRecord({
+      conversationId: "other-ws-conv",
+      workspacePath: otherWorkspace,
+      hostPid: process.pid,
+      state: "idle",
+    });
+    expect(removeConversationsForHost(process.pid, workspace)).toBe(1);
+    expect(readConversationRecord(convId)).toBeNull();
+    expect(readConversationRecord("other-ws-conv")?.conversationId).toBe("other-ws-conv");
   });
 
   test("correlates inboxes to conversations by (workspacePath, hostPid) across coexisting agents", () => {

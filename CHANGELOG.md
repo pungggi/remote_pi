@@ -112,6 +112,26 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **Antigravity (`agy`) mesh wake, cold-start, and `$rp_control` handling (pi-extension)**:
+  resolved three gaps found during live Windows orchestration with `agy` CLI 1.5.x.
+  - **Cold-start and idle wake (`src/session/agy_wake.ts`, `agy-plugin/scripts/console_wake.ps1`)**:
+    `agy` CLI disables native sidecars (`enable-sidecars: null`) and does not pass
+    `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_AGENTAPI_EXE` to MCP servers or hooks,
+    leaving freshly spawned or idle `agy` CLI sessions unable to wake on `agent_send`.
+    `mesh_server.ts` now wakes idle and cold-start `agy` CLI terminals via `CONIN$`
+    (`WriteConsoleInputW` on Windows, `tmux send-keys` on POSIX/Termux) while keeping
+    `agentapi` wake for Antigravity Hub/Desktop and leaving mid-turn bursts to hooks.
+    `ensureAgyWorkspaceTrusted` also pre-registers newly spawned worktrees in
+    `~/.gemini/antigravity-cli/settings.json` so unattended `spawn_worktree(agent: "agy")`
+    sessions do not stall on the interactive folder-trust prompt.
+  - **`$rp_control` interception in MCP peers (`src/mcp/control_handler.ts`)**:
+    `mesh_server.ts` now intercepts `$rp_control` envelopes before `MeshInbox` delivery.
+    `list_models` resolves the AGY catalogue via `listAgyModels()` on `agy` peers, and
+    unsupported session-control ops immediately reply `{ rp_control_result: { ok: false, ... } }`
+    instead of leaking into the user inbox and stalling callers for 30 s.
+  - **Stale conversation cleanup (`src/session/conversation_registry.ts`)**:
+    `mesh_server.ts` now prunes dead-PID and host-owned conversation records on join
+    and shutdown so ephemeral `agy -p` runs do not accumulate stale files.
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
   (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
   to every connection of the target key. The relay now remembers which local
