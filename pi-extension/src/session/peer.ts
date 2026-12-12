@@ -16,7 +16,7 @@ import {
   type ElectionResult,
   type SocketIdentity,
 } from "./leader_election.js";
-import { Broker } from "./broker.js";
+import { Broker, type PeerKind } from "./broker.js";
 import { CROSS_PC_DENIED_GRACE_MS } from "./ack_policy.js";
 import { usesNamedPipe } from "./ipc.js";
 import { describeRegistrationBlocker, describeSocketOwner } from "./socket_owner.js";
@@ -57,6 +57,17 @@ export interface SessionPeerOptions {
     broker, in ms (issue #140). Default `LEADER_PATH_CHECK_INTERVAL_MS`; 0
    * disables the check. */
   leaderPathCheckIntervalMs?: number;
+  /** Plan/180 — optional peer metadata sent in the register handshake and
+   *  preserved across failover reconnects (observability only). */
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
+}
+
+export interface PeerMetaPatch {
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string | null;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -202,11 +213,18 @@ export class SessionPeer {
   private leaderPathCheck: ReturnType<typeof setInterval> | null = null;
   /** A stand-down in progress; `leave` and `rename` wait for it. */
   private stepDownInFlight: Promise<void> | null = null;
+  /** Plan/180 — latest peer metadata retained across reconnects/failover. */
+  private peerMeta: { kind?: PeerKind; busy?: boolean; model?: string };
 
   constructor(opts: SessionPeerOptions) {
     this.opts = opts;
     this.assignedName = opts.name;
     this.assignedAddress = opts.name;
+    this.peerMeta = {
+      ...(opts.kind !== undefined ? { kind: opts.kind } : {}),
+      ...(opts.busy !== undefined ? { busy: opts.busy } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+    };
   }
 
   // ── public API ────────────────────────────────────────────────────────────
@@ -238,6 +256,43 @@ export class SessionPeer {
    *  cross-PC router. */
   localBroker(): Broker | null {
     return this.broker;
+  }
+
+  /**
+   * Plan/180 — publish updated peer metadata (`kind`, `busy`, `model`) to the
+   * local broker. Stored locally so post-failover re-registrations carry the
+   * latest state, and written only when at least one field changed while
+   * connected. Fire-and-forget: observability never throws or blocks.
+   */
+  updateMeta(patch: PeerMetaPatch): void {
+    let changed = false;
+    const wire: Record<string, unknown> = { type: "peer_meta" };
+    if (patch.kind !== undefined && patch.kind !== this.peerMeta.kind) {
+      this.peerMeta.kind = patch.kind;
+      wire["kind"] = patch.kind;
+      changed = true;
+    }
+    if (patch.busy !== undefined && patch.busy !== this.peerMeta.busy) {
+      this.peerMeta.busy = patch.busy;
+      wire["busy"] = patch.busy;
+      changed = true;
+    }
+    if (patch.model !== undefined) {
+      const nextModel = patch.model === null || patch.model === "" ? undefined : patch.model;
+      if (nextModel !== this.peerMeta.model) {
+        if (nextModel === undefined) {
+          delete this.peerMeta.model;
+          wire["model"] = null;
+        } else {
+          this.peerMeta.model = nextModel;
+          wire["model"] = nextModel;
+        }
+        changed = true;
+      }
+    }
+    if (!changed || !this.socket || this.socket.destroyed || this._preAckListener) return;
+    const env = envelope(this.assignedName, "broker", wire, null);
+    void this._writeEnvelope(env).catch(() => { /* observability best-effort */ });
   }
 
   /**
@@ -532,6 +587,9 @@ export class SessionPeer {
         // as "no take-over", i.e. the old #N behavior).
         ...(this.opts.cwd !== undefined ? { cwd: this.opts.cwd } : {}),
         ...(this.opts.takeoverExisting === true ? { takeover: true } : {}),
+        ...(this.peerMeta.kind !== undefined ? { kind: this.peerMeta.kind } : {}),
+        ...(this.peerMeta.busy !== undefined ? { busy: this.peerMeta.busy } : {}),
+        ...(this.peerMeta.model !== undefined ? { model: this.peerMeta.model } : {}),
       }) + "\n";
       try {
         sock.write(req);

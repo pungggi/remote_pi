@@ -454,6 +454,7 @@ export class RpcChild extends EventEmitter {
    *  authoritative check before acting on it (cron skip_if_busy). */
   get isBusy(): boolean { return this._busy; }
   get pid(): number | undefined { return this.child?.pid; }
+  get model(): string | undefined { return this.opts.model; }
   get restartCount(): number { return this._restartCount; }
   get uptimeMs(): number | undefined {
     return this._startedAt !== null ? Date.now() - this._startedAt : undefined;
@@ -593,19 +594,23 @@ export class RpcChild extends EventEmitter {
       }
     }
     const gs = parseGetStateResponse(line);
-    if (gs && gs.id) {
-      const pong = this._pongPending.get(gs.id);
-      if (pong) {
-        clearTimeout(pong.timer);
-        this._pongPending.delete(gs.id);
-        pong.resolve(true);
-      }
-      const pending = this._statePending.get(gs.id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        this._statePending.delete(gs.id);
-        if (typeof gs.isStreaming === "boolean") this._busy = gs.isStreaming;
-        pending.resolve(this._busy);
+    if (gs) {
+      // Plan/180 — keep passive busy synced whenever ANY get_state reply
+      // arrives (including plan/168 liveness pings), at zero extra traffic.
+      if (typeof gs.isStreaming === "boolean") this._busy = gs.isStreaming;
+      if (gs.id) {
+        const pong = this._pongPending.get(gs.id);
+        if (pong) {
+          clearTimeout(pong.timer);
+          this._pongPending.delete(gs.id);
+          pong.resolve(true);
+        }
+        const pending = this._statePending.get(gs.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this._statePending.delete(gs.id);
+          pending.resolve(this._busy);
+        }
       }
     }
     this.emit("stdout", line);

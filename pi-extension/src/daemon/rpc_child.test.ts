@@ -423,11 +423,17 @@ describe("RpcChild — isBusy", () => {
 
   test("passive flag opens/closes on stream markers", () => {
     dir = mkdtempSync(join(tmpdir(), "pi-busy-"));
-    const child = new RpcChild({ piBin: "/usr/bin/true", extensionPath: "/x", cwd: dir });
+    const child = new RpcChild({ piBin: "/usr/bin/true", extensionPath: "/x", cwd: dir, model: "zai/glm-5.4" });
+    expect(child.model).toBe("zai/glm-5.4");
     expect(child.isBusy).toBe(false);
     child._ingestStdoutForTest('{"type":"message_start"}');
     expect(child.isBusy).toBe(true);
     child._ingestStdoutForTest('{"type":"message_end"}');
+    expect(child.isBusy).toBe(false);
+    // Plan/180: any get_state response (e.g. from ping()) keeps _busy synced too.
+    child._ingestStdoutForTest('{"type":"response","command":"get_state","id":"ping-1","success":true,"data":{"isStreaming":true}}');
+    expect(child.isBusy).toBe(true);
+    child._ingestStdoutForTest('{"type":"response","command":"get_state","id":"ping-2","success":true,"data":{"isStreaming":false}}');
     expect(child.isBusy).toBe(false);
   });
 

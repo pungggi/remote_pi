@@ -28,12 +28,15 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { RelayClient } from "./transport/relay_client.js";
 import type { PlainPeerChannel } from "./transport/peer_channel.js";
 import type { MeshNode } from "./session/mesh_node.js";
+import type { PeerInfo } from "./session/broker.js";
+import type { DaemonInfo } from "./daemon/control_protocol.js";
 import type { SelfRevoke } from "./mesh/self_revoke.js";
 import type { MeshTopologySnapshot } from "./mesh/siblings.js";
 import type { AcquiredLock } from "./session/cwd_lock.js";
 import type { FileIndex } from "./session/file_index.js";
 import type { ExtensionUiBridge } from "./extension_ui_bridge.js";
 import { MeshDeliveryRegistry } from "./session/mesh_delivery.js";
+import { DelegationTracker } from "./session/delegations.js";
 import { createOriginState, type OriginState } from "./session/message_origins.js";
 import type { Ed25519Keypair } from "./pairing/crypto.js";
 import type { JournaledFrame, QueuedMessageItem, ThinkingLevel, WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
@@ -107,6 +110,15 @@ export type PendingFollowUp = { id: string; text: string };
 export type AndroidQueuedItem = QueuedMessageItem & { editable: true };
 
 export type MeshEnvelope = { id: string; from: string; re: string | null; body: unknown };
+
+/** Plan/180 — locally spawned headless worker before it appears in broker/supervisor. */
+export type PendingHeadlessSpawn = {
+  address: string;
+  cwd: string;
+  name: string;
+  model?: string;
+  startedAt: number;
+};
 
 // ── The state object ──────────────────────────────────────────────────────────
 
@@ -220,6 +232,24 @@ export interface ExtensionState {
   meshJoinGeneration: number;
   /** Per-pi delivery state plus the owner whose MeshNode receives envelopes. */
   meshDelivery: MeshDeliveryRegistry;
+  /** Plan/180 — in-memory tracker for outgoing mesh delegations (zero context bloat). */
+  delegations: DelegationTracker;
+  /** Plan/180 — latest structured peer roster from the local broker. */
+  peersDetailed: PeerInfo[];
+  /** Plan/180 — latest supervisor daemon snapshot (interactive TUI only). */
+  supervisorDaemons: DaemonInfo[];
+  /** Plan/180 — last observed supervisor reachability (null = not probed yet). */
+  supervisorOnline: boolean | null;
+  /** Plan/180 — transient headless spawns awaiting broker/supervisor confirmation. */
+  pendingHeadlessSpawns: Map<string, PendingHeadlessSpawn>;
+  /** Plan/180 — gentle periodic supervisor sync while headless/crashed slots exist. */
+  headlessRefreshTimer: ReturnType<typeof setInterval> | null;
+  /** Plan/180 — debounced supervisor probe triggered by peer join/leave. */
+  supervisorDebounceTimer: ReturnType<typeof setTimeout> | null;
+  /** Plan/180 — live UI subscribers (e.g. open Mesh Inspector Dialog). */
+  uiStateListeners: Set<() => void>;
+  /** Plan/180 — unsubscribe handle for the runtime's delegation footer hook. */
+  delegationFooterUnsub: (() => void) | null;
 
   // lifecycle flags
   disposed: boolean;
@@ -328,6 +358,15 @@ export const ext: ExtensionState = {
   sessionPeerCount: 0,
   meshJoinGeneration: 0,
   meshDelivery: new MeshDeliveryRegistry(),
+  delegations: new DelegationTracker(),
+  peersDetailed: [],
+  supervisorDaemons: [],
+  supervisorOnline: null,
+  pendingHeadlessSpawns: new Map<string, PendingHeadlessSpawn>(),
+  headlessRefreshTimer: null,
+  supervisorDebounceTimer: null,
+  uiStateListeners: new Set<() => void>(),
+  delegationFooterUnsub: null,
 
   // lifecycle flags
   disposed: false,
@@ -396,6 +435,12 @@ export function resetExtensionState(): void {
   if (ext.initialConnectRetryTimer !== null) clearTimeout(ext.initialConnectRetryTimer);
   // Plan/156 — same orphaned-timer rule for the plan-usage refresh.
   if (ext.planUsageTimer !== null) clearInterval(ext.planUsageTimer);
+  // Plan/180 — clear headless/supervisor sync timers and observers.
+  if (ext.headlessRefreshTimer !== null) clearInterval(ext.headlessRefreshTimer);
+  if (ext.supervisorDebounceTimer !== null) clearTimeout(ext.supervisorDebounceTimer);
+  ext.delegations.reset();
+  ext.uiStateListeners.clear();
+  ext.pendingHeadlessSpawns.clear();
   Object.assign(ext, {
     state: "idle",
     relay: null,
@@ -440,6 +485,15 @@ export function resetExtensionState(): void {
     sessionPeerCount: 0,
     meshJoinGeneration: 0,
     meshDelivery: ext.meshDelivery,
+    delegations: ext.delegations,
+    peersDetailed: [],
+    supervisorDaemons: [],
+    supervisorOnline: null,
+    pendingHeadlessSpawns: ext.pendingHeadlessSpawns,
+    headlessRefreshTimer: null,
+    supervisorDebounceTimer: null,
+    uiStateListeners: ext.uiStateListeners,
+    delegationFooterUnsub: null,
     disposed: false,
     autoInited: false,
     hasGlobalPairings: false,

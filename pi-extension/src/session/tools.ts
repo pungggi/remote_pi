@@ -10,6 +10,7 @@ const jsonSchema = (s: object) => s as unknown as never;
 import type { TransportErrorReason } from "./envelope.js";
 import { describeUnconfirmedDenial } from "./ack_policy.js";
 import type { AckAnswer, AckResult, SessionPeer } from "./peer.js";
+import type { DelegationTracker } from "./delegations.js";
 
 const NOT_IN_SESSION = "Not in a session. Run /remote-pi join first";
 const ACK_TIMEOUT_MS = 5_000;
@@ -64,6 +65,7 @@ interface SendDetails {
 export function registerAgentTools(
   pi: ExtensionAPI,
   getSessionPeer: () => SessionPeer | null,
+  delegations?: DelegationTracker,
 ): void {
   const SendParams = jsonSchema({
     type: "object",
@@ -181,6 +183,11 @@ export function registerAgentTools(
       }
 
       // Unicast: wait for broker ACK.
+      // Plan/180 — track new outgoing delegations (no `re`); replies (`re` set)
+      // answer someone else's message and do not open a new pending delegation.
+      const trackToken = !re && delegations
+        ? delegations.beginSend({ to, body, source: "agent_send" })
+        : null;
       try {
         const ack = await peer.sendWithAck(to, body, re ?? null, ACK_TIMEOUT_MS);
         const ok = ack.status === "received";
@@ -193,9 +200,20 @@ export function registerAgentTools(
           ...(ack.answers !== undefined ? { answers: ack.answers } : {}),
         };
         const text = _formatAck(to, ack, re);
+        if (trackToken && delegations) {
+          delegations.settleSend(trackToken, {
+            ok,
+            id: ack.id,
+            status: ack.status,
+            ...(!ok ? { error: ack.error ?? ack.reason ?? ack.status } : {}),
+          });
+        }
         return { content: [{ type: "text", text }], details };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (trackToken && delegations) {
+          delegations.settleSend(trackToken, { ok: false, status: "timeout", error: msg });
+        }
         const details: SendDetails = { status: "timeout", ok: false, error: msg };
         return {
           content: [{ type: "text", text: `Failed to send: ${msg}` }],
@@ -293,8 +311,19 @@ export function registerAgentTools(
       const timeout = typeof timeout_ms === "number" && timeout_ms > 0
         ? timeout_ms
         : LEGACY_REQUEST_TIMEOUT_MS;
+      const trackToken = delegations
+        ? delegations.beginSend({ to, body, source: "agent_request" })
+        : null;
       try {
         const reply = await peer.request(to, body, timeout);
+        if (trackToken && delegations) {
+          delegations.settleSend(trackToken, {
+            ok: true,
+            id: reply.re ?? reply.id,
+            status: "completed",
+            replyBody: reply.body,
+          });
+        }
         const text = typeof reply.body === "string"
           ? reply.body
           : JSON.stringify(reply.body);
@@ -304,6 +333,9 @@ export function registerAgentTools(
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (trackToken && delegations) {
+          delegations.settleSend(trackToken, { ok: false, status: "error", error: msg });
+        }
         return {
           content: [{ type: "text", text: `Request failed: ${msg}` }],
           details: { error: msg },

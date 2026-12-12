@@ -383,6 +383,8 @@ export class Supervisor {
         if (slot.child.pid !== undefined) info.pid = slot.child.pid;
         if (slot.child.uptimeMs !== undefined) info.uptime_s = Math.floor(slot.child.uptimeMs / 1000);
         info.restart_count = slot.child.restartCount;
+        if (slot.child.state === "running") info.busy = slot.child.isBusy;
+        if (slot.child.model) info.model = slot.child.model;
       }
       // Plan/159 — surface the crash-loop marker when present.
       const dead = readDeadMarker(entry.id);
@@ -403,6 +405,7 @@ export class Supervisor {
           ? { uptime_s: Math.floor(devSlot.child.uptimeMs / 1000) }
           : {}),
         restart_count: devSlot.child.restartCount,
+        ...(devSlot.child.state === "running" ? { busy: devSlot.child.isBusy } : {}),
         ...(devDead ? { dead_since: devDead.at } : {}),
       });
     }
@@ -413,6 +416,7 @@ export class Supervisor {
     const registryIds = new Set(registry.map((e) => e.id));
     for (const [id, slot] of this.children) {
       if (slot.transient && id !== DEVICE_DAEMON_ID && !registryIds.has(id)) {
+        const transientDead = readDeadMarker(id);
         out.push({
           id,
           cwd: slot.cwd,
@@ -428,6 +432,10 @@ export class Supervisor {
             ? { uptime_s: Math.floor(slot.child.uptimeMs / 1000) }
             : {}),
           restart_count: slot.child.restartCount,
+          ...(slot.child.state === "running" ? { busy: slot.child.isBusy } : {}),
+          ...(slot.name ? { agent_name: slot.name } : {}),
+          ...(slot.child.model ? { model: slot.child.model } : {}),
+          ...(transientDead ? { dead_since: transientDead.at } : {}),
         });
       }
     }
@@ -895,6 +903,7 @@ export class Supervisor {
       extensionPath: this.opts.extensionPath,
       cwd,
       config,
+      env: { REMOTE_PI_DAEMON_KIND: "device" },
     };
     if (this.opts.piBin !== undefined) childOpts.piBin = this.opts.piBin;
     const child = new RpcChild(childOpts);
@@ -1072,6 +1081,7 @@ export class Supervisor {
       extensionPath: this.opts.extensionPath,
       cwd,
       config,
+      env: { REMOTE_PI_DAEMON_KIND: transient ? "transient" : "daemon" },
     };
     if (model) childOpts.model = model;
     if (this.opts.piBin !== undefined) childOpts.piBin = this.opts.piBin;

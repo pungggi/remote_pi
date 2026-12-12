@@ -1,6 +1,6 @@
-import { SessionPeer, type AckResult, type SessionPeerOptions } from "./peer.js";
+import { SessionPeer, type AckResult, type PeerMetaPatch, type SessionPeerOptions } from "./peer.js";
 import type { Envelope } from "./envelope.js";
-import type { Broker } from "./broker.js";
+import type { Broker, PeerKind } from "./broker.js";
 import type { BrokerRemote } from "./broker_remote.js";
 import type { PiForwardClient } from "../transport/pi_forward_client.js";
 import { RelayClient } from "../transport/relay_client.js";
@@ -48,6 +48,10 @@ export interface MeshNodeOptions {
   bridge?: MeshSelfRelayBridge;
   /** Diagnostic logger. Defaults to a no-op (avoids leaking into TUIs). */
   log?: (msg: string) => void;
+  /** Plan/180 — optional peer metadata forwarded to SessionPeer. */
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
 }
 
 export type { AckResult } from "./peer.js";
@@ -210,6 +214,9 @@ export class MeshNode {
     if (opts.cwd !== undefined) peerOpts.cwd = opts.cwd;
     if (opts.takeoverExisting !== undefined) peerOpts.takeoverExisting = opts.takeoverExisting;
     if (opts.auditPath !== undefined) peerOpts.auditPath = opts.auditPath;
+    if (opts.kind !== undefined) peerOpts.kind = opts.kind;
+    if (opts.busy !== undefined) peerOpts.busy = opts.busy;
+    if (opts.model !== undefined) peerOpts.model = opts.model;
     this.peer_ = new SessionPeer(peerOpts);
     if (opts.bridge) {
       this.bridgeParams = {
@@ -709,6 +716,11 @@ export class MeshNode {
   /** Canonical mesh address (`[<pc>:]<cwd>@<nome>`) — echo, never compose. */
   address(): string {
     return this.peer_.address();
+  }
+
+  /** Plan/180 — publish updated observability metadata to the local broker. */
+  updateMeta(patch: PeerMetaPatch): void {
+    this.peer_.updateMeta(patch);
   }
 
   async rename(newName: string): Promise<string> {

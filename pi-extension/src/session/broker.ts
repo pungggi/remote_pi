@@ -5,15 +5,25 @@ import { type Envelope, parse, serialize, uuidv7, EnvelopeError } from "./envelo
 import { sanitizeSegment } from "./local_config.js";
 import {
   isBoundedPeerInfo,
+  isValidPeerKind,
+  isValidPeerModel,
   MAX_CWD_LENGTH,
   MAX_PEERS_UPDATE_ENTRIES,
 } from "./peer_limits.js";
 
 /**
- * Structured view of one mesh peer (plan/38). The `address` is the canonical
- * routing key; the other fields let a client group/label peers WITHOUT parsing
- * the address string. `pc` is undefined for local peers (filled cross-PC in
- * Fase 2). Returned by `list_peers` as `peers_detailed`.
+ * Runtime kind reported by a mesh peer (plan/180). Strictly informational so
+ * TUI statuslines and inspector dialogs can distinguish visible terminals from
+ * headless supervisor workers, persistent daemons, device daemons, and MCP
+ * bridges. Absent on older peers.
+ */
+export type PeerKind = "interactive" | "headless" | "daemon" | "device" | "mcp";
+
+/**
+ * Structured view of one mesh peer (plan/38, extended plan/180). The `address`
+ * is the canonical routing key; the other fields let a client group/label peers
+ * WITHOUT parsing the address string. `pc` is undefined for local peers (filled
+ * cross-PC in Fase 2). Returned by `list_peers` as `peers_detailed`.
  */
 export interface PeerInfo {
   /** Cross-PC label; undefined for a local peer. */
@@ -24,6 +34,12 @@ export interface PeerInfo {
   name: string;
   /** Canonical address — the broker's Map key and the `to`/`from` on the wire. */
   address: string;
+  /** Plan/180 — peer runtime kind (optional; absent on older peers). */
+  kind?: PeerKind;
+  /** Plan/180 — whether the peer is currently mid-turn (observability only). */
+  busy?: boolean;
+  /** Plan/180 — active model label, when known (observability only). */
+  model?: string;
 }
 
 /**
@@ -137,6 +153,10 @@ interface PeerConn {
   /** Canonical address `composeAddress({cwd, name})` — this conn's Map key and
    *  the value forced onto `env.from`. Empty until registered. */
   address: string;
+  /** Plan/180 — optional peer metadata (observability only; never gates routing). */
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
   socket: Socket;
   buf: string;
 }
@@ -180,6 +200,10 @@ interface RegisterMsg {
    *  Used by stable identities such as supervised daemons and session
    *  replacement, where a second registration is the same logical agent. */
   takeover?: boolean;
+  /** Plan/180 — optional peer metadata for TUI observability. */
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
 }
 
 interface RegisterAck {
@@ -197,11 +221,15 @@ interface RegisterAck {
 }
 
 interface SystemBody {
-  type: "peer_joined" | "peer_left" | "list_peers_reply";
+  type: "peer_joined" | "peer_left" | "peer_updated" | "list_peers_reply";
   /** Compat: carries the peer's ADDRESS (the Map key), not the bare name. */
   name?: string;
   /** Explicit address (plan/38) for clients that prefer the typed field. */
   address?: string;
+  /** Plan/180 — peer metadata on peer_joined / peer_updated events. */
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
   /** Addresses (legacy clients route by these). */
   peers?: string[];
   /** Structured roster (plan/38) — clients group by `cwd`/`pc` without parsing. */
@@ -399,6 +427,9 @@ export class Broker {
     conn.cwd = requestedCwd;
     conn.name = identity.name;
     conn.address = identity.address;
+    if (isValidPeerKind(req.kind)) conn.kind = req.kind;
+    if (typeof req.busy === "boolean") conn.busy = req.busy;
+    if (isValidPeerModel(req.model)) conn.model = req.model;
     // Candidate validity is established before a takeover evicts its prior
     // connection, so a rejected replacement cannot drop a healthy peer.
     if (identity.replaceAddress) this._dropPeerAt(identity.replaceAddress);
@@ -419,7 +450,14 @@ export class Broker {
 
     // Notify others (peer_joined broadcast). The field carries the ADDRESS.
     this._broadcastSystem(
-      { type: "peer_joined", name: conn.address, address: conn.address },
+      {
+        type: "peer_joined",
+        name: conn.address,
+        address: conn.address,
+        ...(conn.kind !== undefined ? { kind: conn.kind } : {}),
+        ...(conn.busy !== undefined ? { busy: conn.busy } : {}),
+        ...(conn.model !== undefined ? { model: conn.model } : {}),
+      },
       conn.address,
     );
   }
@@ -474,6 +512,9 @@ export class Broker {
       cwd: p.cwd,
       name: p.name,
       address: p.address,
+      ...(p.kind !== undefined ? { kind: p.kind } : {}),
+      ...(p.busy !== undefined ? { busy: p.busy } : {}),
+      ...(p.model !== undefined ? { model: p.model } : {}),
     }));
   }
 
@@ -647,6 +688,47 @@ export class Broker {
       const peer = this.peers.get(env.from);
       if (peer) {
         try { peer.socket.write(serialize(reply)); } catch { /* ignored */ }
+      }
+      return;
+    }
+    // Plan/180 — pure observability metadata update (kind / busy / model).
+    // Never gates delivery (plan/34 reliable delivery stays untouched); only
+    // updates the local PeerConn snapshot and broadcasts `peer_updated` on
+    // actual state transitions.
+    if (body.type === "peer_meta") {
+      const peer = this.peers.get(env.from);
+      if (!peer) return;
+      const meta = body as { kind?: unknown; busy?: unknown; model?: unknown };
+      let changed = false;
+      if (isValidPeerKind(meta.kind) && peer.kind !== meta.kind) {
+        peer.kind = meta.kind;
+        changed = true;
+      }
+      if (typeof meta.busy === "boolean" && peer.busy !== meta.busy) {
+        peer.busy = meta.busy;
+        changed = true;
+      }
+      if (meta.model === null) {
+        if (peer.model !== undefined) {
+          delete peer.model;
+          changed = true;
+        }
+      } else if (isValidPeerModel(meta.model) && peer.model !== meta.model) {
+        peer.model = meta.model;
+        changed = true;
+      }
+      if (changed) {
+        this._broadcastSystem(
+          {
+            type: "peer_updated",
+            name: peer.address,
+            address: peer.address,
+            ...(peer.kind !== undefined ? { kind: peer.kind } : {}),
+            ...(peer.busy !== undefined ? { busy: peer.busy } : {}),
+            ...(peer.model !== undefined ? { model: peer.model } : {}),
+          },
+          peer.address,
+        );
       }
       return;
     }
