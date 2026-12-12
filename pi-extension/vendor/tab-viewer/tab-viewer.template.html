@@ -265,6 +265,7 @@ body {
 .section     { fill: #5a6470; font-weight: 700; font-size: 10.5px; letter-spacing: 0.06em; }
 .section.guess { fill: #98a0aa; letter-spacing: 0; }
 .measure-num { fill: #98a0aa; font-size: 10.5px; font-weight: 600; }
+.measure-ref { fill: #8a94a0; font-size: 10.5px; font-weight: 600; font-style: italic; }
 .annotation  { fill: #666; font-size: 10.5px; font-style: italic; }
 .tuplet-bracket { stroke: #555; stroke-width: 1.1; fill: none; }
 .tuplet-num     { fill: #555; font-size: 10px; font-weight: 600; }
@@ -677,6 +678,256 @@ function computeMinTick(measure) {
   return isFinite(need) ? need : 0;
 }
 
+/* =====================================================================
+ * 3b. Repeats
+ * ===================================================================== */
+
+/* Three things happen to repeated material, all at load time and without a
+ * change to the file:
+ *
+ * - FOLD   Bars that repeat the bars right before them, and are the same
+ *          music down to ties, chords and ornaments, are written once
+ *          between repeat barlines (|: ... :|), with the bar numbers they
+ *          cover at the end. Only immediate repeats: a repeat sign cannot
+ *          point to an earlier place in the piece.
+ * - REFER  A bar that is the same music as an earlier, non-adjacent bar gets
+ *          a small "wie n" mark (same as bar n) and stays written out.
+ * - CHECK  A bar with the same notes and onsets as an earlier bar but other
+ *          durations, ties or ornaments is NOT a repeat: the two readings
+ *          disagree. Both get an amber hint, so the reader sees where the
+ *          pipeline should look again.
+ *
+ * The comparison ignores how the pipeline read a note (`check` and friends)
+ * and the section label, but not the chord in effect, annotations, ties or
+ * articulation: those are part of what is played. */
+
+const READ_META = new Set(['check', 'disagree', 'repaired', 'half']);
+const TIE_KEYS = ['tie', 'tie_from', 'hidden', 'legato'];
+const ORNAMENT_KEYS = ['stacc', 'ghost', 'paren', 'grace', 'tuplet', 'slide', 'slide_out', 'text'];
+const MAX_REPEAT_PERIOD = 4;      // a folded passage must still fit one system
+const MIN_NOTES_FOR_REPEAT = 2;   // a one-note bar matches far too easily
+
+function safeRaw(raw) {
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function rawEvents(raw) {
+  return Array.isArray(raw.events) ? raw.events : [];
+}
+
+/* The notes that define the bass line, in order: no rests, no double-stop
+ * secondaries (they share the primary's onset). */
+function noteEvents(raw) {
+  return rawEvents(raw).filter((e) => e && typeof e === 'object' && e.type === 'note' && !e.chord_with);
+}
+
+/* The music of one bar: every event without the reading metadata, plus what
+ * is written above and under it (the chord in effect at beat 1, mid-measure
+ * chord changes, annotations). */
+function contentKey(raw, effChord) {
+  const ev = rawEvents(raw).map((e) => {
+    if (!e || typeof e !== 'object') return null;
+    const o = {};
+    Object.keys(e).sort().forEach((k) => { if (!READ_META.has(k)) o[k] = e[k]; });
+    return o;
+  });
+  return JSON.stringify([ev, effChord, raw.chords == null ? null : raw.chords,
+    raw.annotations == null ? null : raw.annotations]);
+}
+
+/* Pitches and onsets only: what a near-miss shares with its twin. */
+function looseKey(raw) {
+  return JSON.stringify(noteEvents(raw).map((e) => [e.t, e.string, e.fret]));
+}
+
+function hasRepeatField(raw) {
+  return raw.repeat === 'start' || raw.repeat === 'end';
+}
+
+/* A bar that is folded away may have been read with a hint the kept bar
+ * lacks. Keep that hint on the kept bar, named after its bar, so nothing the
+ * pipeline doubted is lost. Returns the original object when nothing merges. */
+function mergeReadings(raws, idx, period, count, num) {
+  const raw = safeRaw(raws[idx]);
+  const ownEvents = rawEvents(raw);
+  const extraBar = [];
+  const extraEv = new Map();
+  for (let j = 1; j < count; j++) {
+    const twin = safeRaw(raws[idx + j * period]);
+    if (twin.check && [raw.check].concat(extraBar.map((x) => x.text)).indexOf(twin.check) < 0) {
+      extraBar.push({ n: num(idx + j * period), text: String(twin.check) });
+    }
+    rawEvents(twin).forEach((te, ei) => {
+      if (!te || !te.check) return;
+      const own = ownEvents[ei] && ownEvents[ei].check;
+      const seen = extraEv.get(ei) || [];
+      if (own === te.check || seen.some((x) => x.text === te.check)) return;
+      seen.push({ n: num(idx + j * period), text: String(te.check) });
+      extraEv.set(ei, seen);
+    });
+  }
+  if (!extraBar.length && !extraEv.size) return raws[idx];
+  const copy = Object.assign({}, raw);
+  if (extraBar.length) {
+    copy.check = (raw.check ? raw.check + ' | ' : '') + extraBar.map((x) => 'bar ' + x.n + ': ' + x.text).join(' | ');
+  }
+  if (extraEv.size) {
+    copy.events = ownEvents.map((e, ei) => (extraEv.has(ei)
+      ? Object.assign({}, e, { check: (e.check ? e.check + ' | ' : '') + extraEv.get(ei).map((x) => 'bar ' + x.n + ': ' + x.text).join(' | ') })
+      : e));
+  }
+  return copy;
+}
+
+/* Why two bars with the same notes are not the same music, or ''. */
+function nearMissReason(a, b) {
+  const na = noteEvents(a);
+  const nb = noteEvents(b);
+  const why = [];
+  if (na.some((e, i) => e.dur !== nb[i].dur)) why.push('the durations differ');
+  if (na.some((e, i) => TIE_KEYS.some((k) => !!e[k] !== !!nb[i][k]))) why.push('a tie or slur differs');
+  if (na.some((e, i) => ORNAMENT_KEYS.some((k) => e[k] !== nb[i][k]))) why.push('the articulation or an ornament differs');
+  if (why.indexOf('the durations differ') < 0) {
+    const rests = (r) => JSON.stringify(rawEvents(r).filter((e) => e && e.type === 'rest').map((e) => [e.t, e.dur]));
+    if (rests(a) !== rests(b)) why.push('the rests differ');
+  }
+  return why.join(' and ');
+}
+
+/* Returns { list, folds, fold, refs, near }:
+ *   list  the bars to render, in order, as { raw, orig } (orig = index in
+ *         the file's measure array)
+ *   folds [{ from, to, period, count }] by bar number
+ *   fold  Map(orig -> { start, end, count, last, group, size }) for the kept
+ *         bars of a fold
+ *   refs  Map(list index -> list index of the first identical earlier bar)
+ *   near  Map(list index -> hint text) */
+function analyseRepeats(raws) {
+  const n = raws.length;
+  const num = (i) => (raws[i] && raws[i].n != null ? raws[i].n : i + 1);
+
+  // The chord in effect at beat 1 of every bar, carried forward.
+  const effChord = [];
+  let chord = null;
+  raws.forEach((raw) => {
+    const r = safeRaw(raw);
+    const list = Array.isArray(r.chords) ? r.chords : [];
+    const beat1 = list.length && list[0] && list[0].name != null ? list[0].name
+      : (r.chord != null ? r.chord : null);
+    if (beat1 != null && beat1 !== '') chord = String(beat1);
+    effChord.push(chord);
+  });
+  const content = raws.map((raw, i) => contentKey(safeRaw(raw), effChord[i]));
+  const loose = raws.map((raw) => looseKey(safeRaw(raw)));
+  const noteCount = raws.map((raw) => noteEvents(safeRaw(raw)).length);
+  const marked = raws.map((raw) => hasRepeatField(safeRaw(raw)));
+
+  const list = [];
+  const folds = [];
+  const fold = new Map();
+  let i = 0;
+  while (i < n) {
+    // Tandem repeats starting at bar i: period p, played k times.
+    let best = null;
+    if (!marked[i]) {
+      for (let p = 1; p <= MAX_REPEAT_PERIOD && i + 2 * p <= n; p++) {
+        let inner = false;
+        for (let q = 0; q < p; q++) inner = inner || marked[i + q];
+        if (inner) break; // a repeat barline of the file inside: leave it alone
+        let k = 1;
+        for (;;) {
+          const base = i + k * p;
+          if (base + p > n) break;
+          let same = true;
+          for (let q = 0; q < p && same; q++) {
+            const b = base + q;
+            // A bar that would be folded away may not carry a section label
+            // or a repeat barline: both would vanish with the bar.
+            if (safeRaw(raws[b]).section || marked[b] || content[b] !== content[i + q]) same = false;
+          }
+          if (!same) break;
+          k++;
+        }
+        if (k >= 2) {
+          const cover = k * p;
+          // The smallest period wins a tie: A A A A is one bar four times,
+          // not two bars twice.
+          if (!best || cover > best.count * best.period) best = { period: p, count: k };
+        }
+      }
+    }
+    if (!best) {
+      list.push({ raw: raws[i], orig: i });
+      i++;
+      continue;
+    }
+    const group = folds.length;
+    const last = i + best.period * best.count - 1;
+    folds.push({ from: num(i), to: num(last), period: best.period, count: best.count });
+    for (let q = 0; q < best.period; q++) {
+      fold.set(i + q, {
+        start: q === 0, end: q === best.period - 1, count: best.count,
+        first: num(i), last: num(last), group, size: best.period,
+      });
+      list.push({ raw: mergeReadings(raws, i + q, best.period, best.count, num), orig: i + q });
+    }
+    i = last + 1;
+  }
+
+  // Files without bar numbers keep theirs although bars disappeared.
+  list.forEach((item) => {
+    if (!(item.raw && item.raw.n != null)) item.raw = Object.assign({}, safeRaw(item.raw), { n: num(item.orig) });
+  });
+
+  // References: the first bar with the same music that comes earlier.
+  const firstOf = new Map(); // content key -> index in `list`
+  const looseOf = new Map(); // loose key -> indices in `list`
+  list.forEach((item, li) => {
+    if (noteCount[item.orig] < MIN_NOTES_FOR_REPEAT) return;
+    const key = content[item.orig];
+    if (!firstOf.has(key)) firstOf.set(key, li);
+    const ls = looseOf.get(loose[item.orig]) || [];
+    ls.push(li);
+    looseOf.set(loose[item.orig], ls);
+  });
+  const refs = new Map();
+  list.forEach((item, li) => {
+    const key = content[item.orig];
+    if (noteCount[item.orig] >= MIN_NOTES_FOR_REPEAT && firstOf.get(key) !== li) refs.set(li, firstOf.get(key));
+  });
+
+  // Near-misses: bars with the same notes and onsets but other durations,
+  // ties or ornaments. Every bar of such a group names the others, so the
+  // hint reads the same forwards and backwards.
+  const near = new Map();
+  looseOf.forEach((members) => {
+    if (members.length < 2) return;
+    members.forEach((li) => {
+      const partners = [];
+      const reasons = [];
+      members.forEach((x) => {
+        if (x === li) return;
+        const why = nearMissReason(list[x].raw, list[li].raw);
+        if (!why) return; // differs only in harmony: nothing to re-read
+        partners.push(String(list[x].raw.n));
+        if (reasons.indexOf(why) < 0) reasons.push(why);
+      });
+      if (partners.length) {
+        near.set(li, 'Repeat check: same notes as ' + joinMeasures(partners) + ', but ' + reasons.join(' and ') + '.');
+      }
+    });
+  });
+  return { list, folds, fold, refs, near };
+}
+
+/* "measure 11" / "measures 11, 15 and 49" */
+function joinMeasures(numbers) {
+  if (numbers.length === 1) return 'measure ' + numbers[0];
+  const all = numbers.slice();
+  const last = all.pop();
+  return 'measures ' + all.join(', ') + ' and ' + last;
+}
+
 function buildModel(json, srcName) {
   const problems = [];
   if (!json || typeof json !== 'object') throw new Error('not a JSON object');
@@ -691,7 +942,26 @@ function buildModel(json, srcName) {
     problems.push({ m: null, msg: 'missing or invalid time signature, assuming 4/4' });
   }
   const measuresIn = Array.isArray(json.measures) ? json.measures : [];
-  const measures = measuresIn.map((raw, idx) => buildMeasure(raw, idx, time, tuning, problems));
+  // Repeats are resolved before the first parse: immediate ones folded,
+  // later twins referenced, near-misses flagged (analyseRepeats).
+  const rep = analyseRepeats(measuresIn);
+  const measures = rep.list.map((item, idx) => buildMeasure(item.raw, idx, time, tuning, problems));
+  measures.forEach((m, li) => {
+    const f = rep.fold.get(rep.list[li].orig);
+    const file = m.raw || {};
+    // |: and :| come from a fold here, or from the file's `repeat` field.
+    m.repStart = !!(f && f.start) || file.repeat === 'start';
+    m.repEnd = !!(f && f.end) || file.repeat === 'end';
+    if (f) {
+      m.repCount = f.count;      // times the passage is played
+      m.repFirst = f.first;      // first bar number it covers
+      m.repLast = f.last;        // last bar number it covers
+      m.repGroupId = f.group;    // passage stays in one system
+      m.repGroupSize = f.size;
+    }
+    if (rep.refs.has(li)) m.refTo = rep.list[rep.refs.get(li)].raw.n; // "wie n"
+    if (rep.near.has(li)) m.check = m.check ? m.check + ' | ' + rep.near.get(li) : rep.near.get(li);
+  });
   // Pipeline hints are counted once, for the status line.
   let hintMeasures = 0;
   let hintNotes = 0;
@@ -699,7 +969,9 @@ function buildModel(json, srcName) {
     if (m.check) hintMeasures++;
     hintNotes += m.segs.filter((s) => s.check).length;
   });
-  return { doc: json, tuning, time, measures, problems, hintMeasures, hintNotes, srcName: srcName || 'embedded sample' };
+  const repeats = { folds: rep.folds, refs: rep.refs.size, checks: rep.near.size };
+  return { doc: json, tuning, time, measures, problems, hintMeasures, hintNotes, repeats,
+    srcName: srcName || 'embedded sample' };
 }
 
 /* =====================================================================
@@ -734,8 +1006,9 @@ function packSystems(measures) {
     cur = []; curTicks = 0; curMin = 0;
   };
 
-  for (const m of measures) {
-    if (cur.length >= MAX_MEASURES) flush();
+  // One unit = a bar, or the bars of a folded passage: |: and :| belong
+  // into the same system, so a passage is never split.
+  const tickFor = (m) => {
     const count = cur.length + 1;
     const t2 = curTicks + m.innerTicks;
     const min2 = Math.max(curMin, m.minTick);
@@ -743,11 +1016,36 @@ function packSystems(measures) {
     // Stretch fit (capped), raised to the measures' minimum when needed,
     // and never below the floor: empty measures still get a readable width.
     const tick = Math.max(Math.min((avail - pads) / t2, TICK_CAP), min2, TICK_FLOOR);
-    const needed = tick * t2 + pads;
-    if (needed > avail + 0.5 && cur.length) flush(); // does not fit: new system
+    return { tick, needed: tick * t2 + pads, t2, min2 };
+  };
+  const put = (m, f) => {
     cur.push(m);
-    curTicks += m.innerTicks;
-    curMin = Math.max(curMin, m.minTick);
+    curTicks = f.t2;
+    curMin = f.min2;
+  };
+  const tally = () => {
+    curTicks = cur.reduce((s, m) => s + m.innerTicks, 0);
+    curMin = cur.reduce((s, m) => Math.max(s, m.minTick), 0);
+  };
+
+  for (let i = 0; i < measures.length;) {
+    const size = measures[i].repGroupSize || 1;
+    const unit = measures.slice(i, i + size);
+    i += size;
+    if (cur.length + unit.length > MAX_MEASURES) flush();
+    let split = -1; // index in `unit` of the first bar that did not fit
+    for (let u = 0; u < unit.length; u++) {
+      const f = tickFor(unit[u]);
+      if (f.needed > avail + 0.5 && cur.length) { split = u; break; } // does not fit
+      put(unit[u], f);
+    }
+    if (split >= 0) {
+      // Take the passage back out and start a fresh system with all of it.
+      cur.splice(cur.length - split, split);
+      tally();
+      flush();
+      unit.forEach((m) => put(m, tickFor(m)));
+    }
   }
   flush();
   return systems;
@@ -1016,7 +1314,7 @@ function drawMeasure(model, parent, m, sys, geo) {
     g.appendChild(svgEl('line', { class: 'tab-line', x1: m.x, y1: y, x2: m.x + m.w, y2: y }));
   }
 
-  drawBarlines(g, m, geo, raw);
+  drawBarlines(g, m, geo);
   drawHeader(g, m, sys);
   drawStemsAndBeams(model, g, m, geo);
 
@@ -1030,13 +1328,14 @@ function drawMeasure(model, parent, m, sys, geo) {
   drawAnnotations(g, m, sys, geo);
 }
 
-function drawBarlines(g, m, geo, raw) {
+function drawBarlines(g, m, geo) {
   const y1 = STAFF_TOP - 3;
   const y2 = geo.staffBottom + 3;
   const lx = m.x;
   const rx = m.x + m.w;
-  const startRepeat = raw.repeat === 'start';
-  const endRepeat = raw.repeat === 'end';
+  // From a fold (analyseRepeats) or from the file's `repeat` field.
+  const startRepeat = !!m.repStart;
+  const endRepeat = !!m.repEnd;
 
   if (startRepeat) {
     g.appendChild(svgEl('line', { class: 'barline', x1: lx, y1, x2: lx, y2 }));
@@ -1100,8 +1399,40 @@ function drawHeader(g, m, sys) {
     g.appendChild(t);
   });
 
+  const tail = repeatLabel(m);
+  if (tail) {
+    const t = svgEl('text', { class: 'measure-ref', x: m.x + m.w - (m.check ? 22 : 5), y: 16, 'text-anchor': 'end' });
+    t.textContent = tail;
+    const tip = svgEl('title', {});
+    tip.textContent = repeatTip(m);
+    t.appendChild(tip);
+    g.appendChild(t);
+  }
+
   // Pipeline validation hint on the measure: amber badge, tooltip = text.
   if (m.check) drawCheckBadge(g, m.x + m.w - 11, 11, m.check, m.n);
+}
+
+/* Right end of the header row, for repeated material (analyseRepeats):
+ * "wie 11" on a bar that is the same music as an earlier one, and on the
+ * last bar of a fold the bar numbers it covers, plus how often it is played
+ * when that is more than twice. */
+function repeatLabel(m) {
+  const parts = [];
+  if (m.refTo != null) parts.push('wie ' + m.refTo);
+  if (m.repEnd && m.repCount) parts.push(foldRange(m) + (m.repCount > 2 ? ' \u00d7' + m.repCount : ''));
+  return parts.join('\u2002\u2002');
+}
+
+function foldRange(m) {
+  return m.repFirst != null && m.repFirst !== m.repLast ? m.repFirst + '\u2013' + m.repLast : String(m.n);
+}
+
+function repeatTip(m) {
+  const tips = [];
+  if (m.refTo != null) tips.push('Same music as measure ' + m.refTo);
+  if (m.repEnd && m.repCount) tips.push('Measures ' + foldRange(m) + ' are identical: play them ' + m.repCount + ' times');
+  return tips.join('. ');
 }
 
 /* Small amber triangle with a "!". Never blocks rendering; it only says
@@ -1508,6 +1839,12 @@ function renderHeader(model) {
   bits.push('<span><b>Time</b> ' + esc(d.time || '4/4') + '</span>');
   if (d.key) bits.push('<span><b>Key</b> ' + esc(d.key) + '</span>');
   bits.push('<span><b>Tuning</b> ' + esc(model.tuning.join(' ')) + '</span>');
+  // What was folded, so the reader can find it on the sheet.
+  const folds = model.repeats ? model.repeats.folds : [];
+  if (folds.length) {
+    bits.push('<span><b>Repeats</b> ' + folds.map((f) =>
+      f.from + '\u2013' + f.to + (f.count > 2 ? ' \u00d7' + f.count : '')).join(', ') + '</span>');
+  }
   meta.innerHTML = bits.join('');
   document.title = (d.title ? d.title + ' - ' : '') + 'Bass TAB Viewer';
 }
@@ -1564,7 +1901,8 @@ function coarsePointer() {
   return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
 }
 
-/* One sentence about the pipeline's `check` hints, or '' when there are none. */
+/* One sentence about the hints (the pipeline's and the viewer's repeat
+ * checks), or '' when there are none. */
 function hintSummary(model) {
   if (!model.hintMeasures && !model.hintNotes) return '';
   const parts = [];
@@ -1572,7 +1910,7 @@ function hintSummary(model) {
   if (model.hintNotes) parts.push(model.hintNotes + ' note' + (model.hintNotes > 1 ? 's' : ''));
   // Touch has no hover, so a tap on a badge is the way to its text.
   const how = (window.matchMedia && window.matchMedia('(hover: none)').matches) ? 'tap' : 'hover on';
-  return 'Pipeline hints on ' + parts.join(' and ') + ' (' + how + ' an amber badge for details).';
+  return 'Hints on ' + parts.join(' and ') + ' (' + how + ' an amber badge for details).';
 }
 
 function loadJsonText(text, name) {
