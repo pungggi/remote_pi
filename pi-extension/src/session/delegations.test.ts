@@ -83,6 +83,25 @@ describe("DelegationTracker", () => {
     });
   });
 
+  test("consumes an early reply even if ACK settled as timeout", () => {
+    const tracker = new DelegationTracker();
+    const token = tracker.beginSend({
+      to: "peer-a",
+      body: "slow ack",
+      source: "agent_send",
+      now: 1000,
+    });
+    tracker.recordReply({ from: "peer-a", id: "r2", re: "wire-100", body: "done anyway" }, 1050);
+    tracker.settleSend(token, { ok: false, id: "wire-100", status: "timeout", error: "timeout", now: 6000 });
+    expect(tracker.list()[0]).toMatchObject({
+      id: "wire-100",
+      status: "completed",
+      completedAt: 1050,
+      replySummary: "done anyway",
+      replyCount: 1,
+    });
+  });
+
   test("markPeerLeft errors only in-flight delegations targeting that peer", () => {
     const tracker = new DelegationTracker();
     const t1 = tracker.beginSend({ to: "peer-a", body: "active task", source: "agent_send", now: 100 });

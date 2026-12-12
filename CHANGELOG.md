@@ -16,6 +16,24 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:
+  gives interactive Pi users immediate TUI visibility when headless supervisor
+  workers or mesh delegations are active, without manually calling `list_peers`
+  or `/remote-pi daemons`.
+  - **Statusline slot (`remote-pi:headless`)**: shows active headless workers,
+    daemon errors, and in-flight or failed delegations (for example
+    `🤖 2 headless (1 busy, 1 idle) · 1 deleg`), tinted with the active Pi theme
+    and hidden when idle.
+  - **Interactive dialog (`/remote-pi mesh`, shortcut `Alt+M`)**: opens a
+    floating overlay showing the current session, active local/remote mesh nodes
+    (distinguishing visible terminals, headless workers, daemons, device
+    daemons, and MCP bridges), active/recent delegations, and safe quick actions
+    (live refresh, two-step confirmed shutdown, clear finished delegations).
+  - **Backward-compatible metadata**: adds optional `kind`, `busy`, and `model`
+    fields on broker `PeerInfo`/`RegisterMsg` (plus `peer_meta` -> `peer_updated`
+    observability events) and optional `busy`, `agent_name`, and `model` fields
+    on supervisor `DaemonInfo`, while preserving Plan 34 reliable delivery and
+    Plan 143's thin-entry lazy boundary.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an

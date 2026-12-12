@@ -438,6 +438,8 @@ export function resetExtensionState(): void {
   // Plan/180 — clear headless/supervisor sync timers and observers.
   if (ext.headlessRefreshTimer !== null) clearInterval(ext.headlessRefreshTimer);
   if (ext.supervisorDebounceTimer !== null) clearTimeout(ext.supervisorDebounceTimer);
+  ext.delegationFooterUnsub?.();
+  ext.delegationFooterUnsub = null;
   ext.delegations.reset();
   ext.uiStateListeners.clear();
   ext.pendingHeadlessSpawns.clear();

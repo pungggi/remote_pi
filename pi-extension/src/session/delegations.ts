@@ -165,18 +165,16 @@ export class DelegationTracker {
       return;
     }
 
-    if (result.ok && result.status === "received") {
-      const early = this._takeEarlyReply(record.id, now);
-      if (early) {
-        record.status = "completed";
-        record.completedAt = early.at;
-        record.replyCount = 1;
-        record.replySummary = early.summary;
-        delete record.error;
-      } else {
-        record.status = "delivered";
-        delete record.error;
-      }
+    const early = result.id ? this._takeEarlyReply(record.id, now) : null;
+    if (early) {
+      record.status = "completed";
+      record.completedAt = early.at;
+      record.replyCount = 1;
+      record.replySummary = early.summary;
+      delete record.error;
+    } else if (result.ok && result.status === "received") {
+      record.status = "delivered";
+      delete record.error;
     } else {
       record.status = "error";
       record.completedAt = now;

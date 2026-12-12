@@ -481,8 +481,12 @@ async function _refreshSupervisorSnapshot(
     if (err instanceof SupervisorOfflineError) {
       ext.supervisorOnline = false;
       ext.supervisorDaemons = [];
-      _onMeshUiDataChanged(ctx);
+    } else {
+      // Unexpected failure (e.g. reply timeout on a wedged supervisor): mark
+      // unreachable so the inspector does not present stale data as fresh.
+      ext.supervisorOnline = false;
     }
+    _onMeshUiDataChanged(ctx);
   }
 }
 
@@ -4294,9 +4298,13 @@ async function _shutdownMeshNode(node: MeshNodeView): Promise<MeshDialogActionRe
       message: `Shutdown accepted by "${node.name}" (exits when current turn settles).`,
     };
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const hint = /timed out/i.test(detail)
+      ? " (the peer may still be shutting down — press r to refresh)"
+      : "";
     return {
       ok: false,
-      message: `Shutdown request to "${node.name}" failed: ${err instanceof Error ? err.message : String(err)}`,
+      message: `Shutdown request to "${node.name}" failed: ${detail}${hint}`,
     };
   }
 }
