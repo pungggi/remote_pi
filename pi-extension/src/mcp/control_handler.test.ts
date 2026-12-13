@@ -129,4 +129,32 @@ describe("handleMcpControlEnvelope", () => {
       error: "internal error: boom",
     });
   });
+
+  test("honors allow_remote_session_control:false kill-switch and rejects invalid agent values", async () => {
+    const listAgyModels = vi.fn();
+    const { peer, sent } = makePeer("C:\\repo@agy", "agy");
+    await handleMcpControlEnvelope(
+      peer,
+      { id: "req-kill", from: "C:\\other@pi" },
+      { op: "list_models", agent: "agy" },
+      { isAgyHost: true, allowRemoteSessionControl: false, listAgyModels },
+    );
+    expect(listAgyModels).not.toHaveBeenCalled();
+    expect((sent[0]!.body as RpControlResult).rp_control_result).toEqual({
+      ok: false,
+      action: "list_models",
+      error: "remote session control disabled on this peer (allow_remote_session_control:false)",
+    });
+
+    const { peer: p2, sent: s2 } = makePeer("C:\\repo@agy", "agy");
+    await handleMcpControlEnvelope(
+      p2,
+      { id: "req-bad-agent", from: "C:\\other@pi" },
+      { op: "list_models", agent: "bogus" as never },
+      { isAgyHost: true, listAgyModels },
+    );
+    expect(listAgyModels).not.toHaveBeenCalled();
+    expect((s2[0]!.body as RpControlResult).rp_control_result.ok).toBe(false);
+    expect((s2[0]!.body as RpControlResult).rp_control_result.action).toBe("list_models");
+  });
 });

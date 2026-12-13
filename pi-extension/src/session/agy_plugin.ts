@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -88,6 +89,13 @@ export function ensureAgyWorkspaceTrusted(
     }
   }
 
+  if (
+    existing["trustedWorkspaces"] !== undefined &&
+    !Array.isArray(existing["trustedWorkspaces"])
+  ) {
+    return false;
+  }
+
   const prevList = Array.isArray(existing["trustedWorkspaces"])
     ? existing["trustedWorkspaces"].filter((entry): entry is string => typeof entry === "string")
     : [];
@@ -96,8 +104,7 @@ export function ensureAgyWorkspaceTrusted(
   if (alreadyTrusted) return true;
 
   mkdirSync(dirname(settingsPath), { recursive: true });
-  writeFileSync(
-    settingsPath,
+  const payload =
     JSON.stringify(
       {
         ...existing,
@@ -105,9 +112,15 @@ export function ensureAgyWorkspaceTrusted(
       },
       null,
       2,
-    ) + "\n",
-    "utf8",
-  );
+    ) + "\n";
+  const tmpPath = `${settingsPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmpPath, payload, "utf8");
+    renameSync(tmpPath, settingsPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
   return true;
 }
 

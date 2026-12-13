@@ -30,6 +30,8 @@ export interface McpControlEnvelopeLike {
 export interface McpControlDeps {
   /** True when this MCP server is hosted by Antigravity (`agy`). */
   readonly isAgyHost: boolean;
+  /** Opt-out kill-switch mirroring `main.ts` (`allow_remote_session_control:false`). Defaults to true. */
+  readonly allowRemoteSessionControl?: boolean;
   /** Injectable for tests; defaults to `listAgyModels` from `actions/agent_models.ts`. */
   readonly listAgyModels?: () => Promise<AgyModelsResult>;
 }
@@ -70,6 +72,15 @@ export async function handleMcpControlEnvelope(
   };
 
   try {
+    if (deps.allowRemoteSessionControl === false) {
+      reply({
+        ok: false,
+        action: ctrl.op,
+        error: "remote session control disabled on this peer (allow_remote_session_control:false)",
+      });
+      return;
+    }
+
     const selfAddr = peer.address();
     const selfName = peer.name();
     if (env.from === selfAddr || env.from === selfName) {

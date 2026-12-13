@@ -14,10 +14,10 @@ try {
   [Environment]::Exit(2)
 }
 
-# Defense in depth: strip CR/LF/control chars so only a clean single line is typed.
+# Defense in depth: strip C0, DEL, and C1 control chars so only a clean single line is typed.
 $cleanChars = New-Object System.Text.StringBuilder
 foreach ($ch in $text.ToCharArray()) {
-  if ([int]$ch -ge 32) {
+  if (-not [char]::IsControl($ch)) {
     [void]$cleanChars.Append($ch)
   }
 }
@@ -137,5 +137,6 @@ try {
   $rc = [RemotePiConsoleWake]::Send($TargetPid, $cleanText)
   [Environment]::Exit($rc)
 } catch {
+  try { [Console]::Error.WriteLine($_.Exception.Message) } catch {}
   [Environment]::Exit(1)
 }

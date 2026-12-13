@@ -7776,7 +7776,11 @@ async function _cmdClaudeCli(args: string[]): Promise<void> {
   const mcpConfigPath = join(tmpdir(), `remote-pi-mesh-mcp-${process.pid}.json`);
   writeFileSync(mcpConfigPath, JSON.stringify({
     mcpServers: {
-      [SERVER_NAME]: { command: process.execPath, args: [meshServerPath] },
+      [SERVER_NAME]: {
+        command: process.execPath,
+        args: [meshServerPath],
+        env: { REMOTE_PI_MCP_HOST: "claude" },
+      },
     },
   }));
 

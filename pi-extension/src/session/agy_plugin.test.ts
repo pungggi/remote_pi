@@ -634,5 +634,11 @@ writeFileSync(${JSON.stringify(convPath2)}, JSON.stringify(c2, null, 2), "utf8")
     writeFileSync(settingsPath, "{ broken", "utf8");
     expect(ensureAgyWorkspaceTrusted(join(tempDir, "other"), settingsPath, "win32")).toBe(false);
     expect(readFileSync(settingsPath, "utf8")).toBe("{ broken");
+
+    // Non-array trustedWorkspaces is refused instead of silently replaced
+    const nonArray = JSON.stringify({ model: "keep-me", trustedWorkspaces: "not-an-array" }, null, 2);
+    writeFileSync(settingsPath, nonArray, "utf8");
+    expect(ensureAgyWorkspaceTrusted(join(tempDir, "other"), settingsPath, "win32")).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe(nonArray);
   });
 });

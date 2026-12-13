@@ -38,7 +38,9 @@ import { resolveAgyConfigDir, AGY_MESH_PLUGIN_NAME } from "./agy_plugin.js";
 import type { InboxStateRecord } from "../mcp/inbox_state.js";
 
 export const DEFAULT_COLD_START_GRACE_MS = 1_500;
+export const DEFAULT_TERMINAL_WAKE_COOLDOWN_MS = 4_000;
 const CONSOLE_WAKE_TIMEOUT_MS = 10_000;
+const MAX_STDERR_CAPTURE_BYTES = 256;
 
 export type TerminalWakeResult =
   | { readonly status: "woken" }
@@ -58,6 +60,7 @@ export type WakeAttemptOutcome =
 export interface AgyWakeState {
   readonly startedAt: number;
   lastColdStartWokenKey: string | null;
+  lastTerminalWakeAt: number | null;
 }
 
 export interface AgyWakeDeps {
@@ -66,6 +69,7 @@ export interface AgyWakeDeps {
   readonly hostPid?: number;
   readonly isAgyHost: boolean;
   readonly coldStartGraceMs?: number;
+  readonly terminalWakeCooldownMs?: number;
   readonly now?: () => number;
   readonly findConversation?: (
     inbox: Pick<InboxStateRecord, "cwd" | "ppid" | "name">,
@@ -83,21 +87,34 @@ export function createAgyWakeState(now = Date.now()): AgyWakeState {
   return {
     startedAt: now,
     lastColdStartWokenKey: null,
+    lastTerminalWakeAt: null,
   };
 }
 
 /**
  * Returns true when this MCP server process is running under Antigravity (`agy`).
+ * An explicit `REMOTE_PI_MCP_HOST` value always wins so e.g. a `claude` session
+ * launched inside an `agy`-named folder or shell is never misclassified.
  */
 export function isAgyMcpHost(
   baseAgentName: string,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (env["REMOTE_PI_MCP_HOST"]?.trim().toLowerCase() === "agy") return true;
+  const explicit = env["REMOTE_PI_MCP_HOST"]?.trim().toLowerCase();
+  if (explicit) return explicit === "agy";
   if (env["ANTIGRAVITY_LS_ADDRESS"] || env["ANTIGRAVITY_AGENTAPI_EXE"] || env["ANTIGRAVITY_CONVERSATION_ID"]) {
     return true;
   }
   return baseAgentName.toLowerCase() === "agy";
+}
+
+/**
+ * Strips C0 (0x00-0x1F), DEL (0x7F), and C1 (0x80-0x9F) control characters
+ * so terminal wake payloads are always a single safe line.
+ */
+export function sanitizeTerminalWakeText(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -138,11 +155,13 @@ function runSubprocessStatus(
   args: readonly string[],
   timeoutMs: number,
   env: NodeJS.ProcessEnv,
-): Promise<{ code: number | null; error?: Error; timedOut: boolean }> {
+  spawnFn: typeof spawn = spawn,
+): Promise<{ code: number | null; stderr: string; error?: Error; timedOut: boolean }> {
   return new Promise((resolvePromise) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (r: { code: number | null; error?: Error; timedOut: boolean }): void => {
+    let stderr = "";
+    const finish = (r: { code: number | null; stderr: string; error?: Error; timedOut: boolean }): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -150,23 +169,33 @@ function runSubprocessStatus(
     };
     let child;
     try {
-      child = spawn(command, [...args], {
+      child = spawnFn(command, [...args], {
         env,
-        stdio: "ignore",
+        stdio: ["ignore", "ignore", "pipe"],
         windowsHide: true,
       });
     } catch (err) {
-      finish({ code: null, error: err instanceof Error ? err : new Error(String(err)), timedOut: false });
+      finish({ code: null, stderr: "", error: err instanceof Error ? err : new Error(String(err)), timedOut: false });
       return;
     }
-    child.on("error", (err) => finish({ code: null, error: err, timedOut: false }));
-    child.on("close", (code) => finish({ code, timedOut: false }));
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderr.length < MAX_STDERR_CAPTURE_BYTES) {
+        stderr += chunk.toString().slice(0, MAX_STDERR_CAPTURE_BYTES - stderr.length);
+      }
+    });
+    child.on("error", (err) => finish({ code: null, stderr: stderr.trim(), error: err, timedOut: false }));
+    child.on("close", (code) => finish({ code, stderr: stderr.trim(), timedOut: false }));
     timer = setTimeout(() => {
       try { child.kill("SIGKILL"); } catch { /* already gone */ }
-      finish({ code: null, timedOut: true });
+      finish({ code: null, stderr: stderr.trim(), timedOut: true });
     }, timeoutMs);
     timer.unref?.();
   });
+}
+
+export interface WakeAgyTerminalDeps {
+  readonly spawn?: typeof spawn;
+  readonly scriptPath?: string | null;
 }
 
 /**
@@ -174,26 +203,35 @@ function runSubprocessStatus(
  * requiring window focus:
  * - Windows: attaches to `targetPid`'s console via `console_wake.ps1` and
  *   writes UTF-16 `KEY_EVENT_RECORD`s to `CONIN$` (base64-encoded transport).
- * - POSIX/Termux: when running inside tmux (`TMUX` env set), uses `tmux send-keys`.
+ * - POSIX/Termux: when running inside a tmux pane (`TMUX` and `TMUX_PANE` both
+ *   set), uses `tmux send-keys -t <pane> -l -- <cleanText>` + `Enter`.
  */
-export async function wakeAgyTerminal(opts: {
-  targetPid: number;
-  text: string;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-}): Promise<TerminalWakeResult> {
+export async function wakeAgyTerminal(
+  opts: {
+    targetPid: number;
+    text: string;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  },
+  deps: WakeAgyTerminalDeps = {},
+): Promise<TerminalWakeResult> {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
+  const spawnFn = deps.spawn ?? spawn;
+  const cleanText = sanitizeTerminalWakeText(opts.text);
+  if (!cleanText) {
+    return { status: "error", detail: "wake text is empty after sanitization" };
+  }
 
   if (platform === "win32") {
     if (!Number.isInteger(opts.targetPid) || opts.targetPid <= 0) {
       return { status: "no_console" };
     }
-    const scriptPath = resolveConsoleWakeScriptPath(env);
+    const scriptPath = deps.scriptPath !== undefined ? deps.scriptPath : resolveConsoleWakeScriptPath(env);
     if (!scriptPath) {
       return { status: "error", detail: "console_wake.ps1 not found" };
     }
-    const textBase64 = Buffer.from(opts.text, "utf8").toString("base64");
+    const textBase64 = Buffer.from(cleanText, "utf8").toString("base64");
     const res = await runSubprocessStatus(
       "powershell.exe",
       [
@@ -212,47 +250,62 @@ export async function wakeAgyTerminal(opts: {
       ],
       CONSOLE_WAKE_TIMEOUT_MS,
       env,
+      spawnFn,
     );
     if (res.timedOut) return { status: "error", detail: "console wake timed out" };
     if (res.error) return { status: "error", detail: res.error.message };
     if (res.code === 0) return { status: "woken" };
     if (res.code === 20) return { status: "busy_input" };
     if (res.code === 10 || res.code === 11) return { status: "no_console" };
-    return { status: "error", detail: `console_wake exited with code ${String(res.code)}` };
+    const suffix = res.stderr ? `: ${res.stderr}` : "";
+    return { status: "error", detail: `console_wake exited with code ${String(res.code)}${suffix}` };
   }
 
-  // POSIX / Termux: tmux pane injection when running inside a tmux session.
+  // POSIX / Termux: tmux pane injection requires explicit TMUX_PANE so we
+  // never inject into an unrelated active pane.
   const tmux = env["TMUX"]?.trim();
   if (tmux) {
-    const targetArgs = env["TMUX_PANE"]?.trim() ? ["-t", env["TMUX_PANE"].trim()] : [];
+    const pane = env["TMUX_PANE"]?.trim();
+    if (!pane) return { status: "no_console" };
     const textRes = await runSubprocessStatus(
       "tmux",
-      ["send-keys", ...targetArgs, "-l", opts.text],
+      ["send-keys", "-t", pane, "-l", "--", cleanText],
       CONSOLE_WAKE_TIMEOUT_MS,
       env,
+      spawnFn,
     );
     if (textRes.timedOut || textRes.error || textRes.code !== 0) {
-      return {
-        status: "error",
-        detail: textRes.error?.message ?? `tmux send-keys failed (code ${String(textRes.code)})`,
-      };
+      const detail = textRes.error?.message ?? (textRes.stderr || `tmux send-keys failed (code ${String(textRes.code)})`);
+      return { status: "error", detail };
     }
     const enterRes = await runSubprocessStatus(
       "tmux",
-      ["send-keys", ...targetArgs, "Enter"],
+      ["send-keys", "-t", pane, "Enter"],
       CONSOLE_WAKE_TIMEOUT_MS,
       env,
+      spawnFn,
     );
     if (enterRes.timedOut || enterRes.error || enterRes.code !== 0) {
-      return {
-        status: "error",
-        detail: enterRes.error?.message ?? `tmux Enter failed (code ${String(enterRes.code)})`,
-      };
+      const detail = enterRes.error?.message ?? (enterRes.stderr || `tmux Enter failed (code ${String(enterRes.code)})`);
+      return { status: "error", detail };
     }
     return { status: "woken" };
   }
 
   return { status: "unsupported" };
+}
+
+function releasePendingWake(conversationId: string): void {
+  const current = readConversationRecord(conversationId);
+  if (current && current.pendingWake?.pid === process.pid) {
+    writeConversationRecordSafe({
+      conversationId: current.conversationId,
+      workspacePath: current.workspacePath,
+      hostPid: current.hostPid,
+      state: current.state,
+      pendingWake: null,
+    });
+  }
 }
 
 /**
@@ -269,7 +322,9 @@ export async function attemptWakeForInbox(
 
   const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;
-  const now = (deps.now ?? Date.now)();
+  const nowFn = deps.now ?? Date.now;
+  const now = nowFn();
+  const cooldownMs = deps.terminalWakeCooldownMs ?? DEFAULT_TERMINAL_WAKE_COOLDOWN_MS;
   const hasAgentApiEnv = Boolean(env["ANTIGRAVITY_LS_ADDRESS"] || env["ANTIGRAVITY_AGENTAPI_EXE"]);
   const findConv = deps.findConversation ?? findConversationForInbox;
   const conv = findConv(inbox);
@@ -286,21 +341,38 @@ export async function attemptWakeForInbox(
   // 2. Idle conversation exists: prefer native agentapi (Hub/Desktop), else terminal wake (CLI).
   if (conv && conv.state === "idle") {
     const dedupKey = buildWakeDedupKey(conv.conversationId, lastMsgId, inbox.unreadCount);
-    if (conv.lastWokenKey === dedupKey || isPendingWakeActive(conv.pendingWake, dedupKey, now)) {
+    if (conv.lastWokenKey === dedupKey) {
       return { action: "already_woken" };
+    }
+    // Another watcher (e.g. Hub sidecar) holds an in-flight wake claim: retry
+    // later so a crashed/failed sidecar wake is still recovered.
+    if (isPendingWakeActive(conv.pendingWake, dedupKey, now)) {
+      return { action: "busy_retry" };
     }
 
     if (hasAgentApiEnv) {
       try {
         const wakeFn = deps.wakeViaAgentApi ?? maybeWakeIdleConversationForInbox;
         const woke = wakeFn(inbox, env);
-        return woke ? { action: "woken", via: "agentapi" } : { action: "already_woken" };
+        if (woke) return { action: "woken", via: "agentapi" };
+        // Re-read disk state: only stop retrying if another watcher already
+        // committed `lastWokenKey`; otherwise keep retrying (busy / in-flight).
+        const latest = readConversationRecord(conv.conversationId);
+        if (latest?.lastWokenKey === dedupKey) return { action: "already_woken" };
+        return { action: "busy_retry" };
       } catch (err) {
         return { action: "error_retry", detail: err instanceof Error ? err.message : String(err) };
       }
     }
 
     if (!deps.isAgyHost) return { action: "no_wake_channel" };
+
+    // Post-terminal-wake cooldown: prevents burst messages arriving while
+    // `console_wake.ps1` / `SessionStart` / `PreInvocation` are still settling
+    // from double-injecting into CONIN$.
+    if (state.lastTerminalWakeAt !== null && now - state.lastTerminalWakeAt < cooldownMs) {
+      return { action: "busy_retry" };
+    }
 
     const targetPid = deps.hostPid ?? (conv.hostPid > 0 ? conv.hostPid : (inbox.ppid ?? 0));
     // Claim pendingWake while injecting so concurrent watchers never double-wake.
@@ -313,26 +385,24 @@ export async function attemptWakeForInbox(
     });
 
     const termWake = deps.wakeViaTerminal ?? wakeAgyTerminal;
-    const res = await termWake({
-      targetPid,
-      text: buildTerminalWakeLine(inbox.unreadCount),
-      env,
-      platform,
-    });
+    let res: TerminalWakeResult | undefined;
+    try {
+      res = await termWake({
+        targetPid,
+        text: buildTerminalWakeLine(inbox.unreadCount),
+        env,
+        platform,
+      });
+    } finally {
+      if (res?.status !== "woken") {
+        releasePendingWake(conv.conversationId);
+      }
+    }
+
     if (res.status === "woken") {
+      state.lastTerminalWakeAt = nowFn();
       markConversationWoken(conv.conversationId, lastMsgId, inbox.unreadCount);
       return { action: "woken", via: "terminal_idle" };
-    }
-    // Release our pendingWake claim on non-woken outcome.
-    const current = readConversationRecord(conv.conversationId);
-    if (current && current.pendingWake?.pid === process.pid) {
-      writeConversationRecordSafe({
-        conversationId: current.conversationId,
-        workspacePath: current.workspacePath,
-        hostPid: current.hostPid,
-        state: current.state,
-        pendingWake: null,
-      });
     }
     if (res.status === "busy_input") return { action: "busy_retry" };
     if (res.status === "no_console" || res.status === "unsupported") {
@@ -352,6 +422,10 @@ export async function attemptWakeForInbox(
     return { action: "wait_cold_start", delayMs: Math.max(50, graceMs - elapsed) };
   }
 
+  if (state.lastTerminalWakeAt !== null && now - state.lastTerminalWakeAt < cooldownMs) {
+    return { action: "busy_retry" };
+  }
+
   const coldKey = `cold:${lastMsgId ?? ""}:${inbox.unreadCount}`;
   if (state.lastColdStartWokenKey === coldKey) {
     return { action: "already_woken" };
@@ -367,6 +441,7 @@ export async function attemptWakeForInbox(
   });
   if (res.status === "woken") {
     state.lastColdStartWokenKey = coldKey;
+    state.lastTerminalWakeAt = nowFn();
     return { action: "woken", via: "terminal_cold" };
   }
   if (res.status === "busy_input") return { action: "busy_retry" };

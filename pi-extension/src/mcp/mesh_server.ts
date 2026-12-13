@@ -202,6 +202,7 @@ function syncInboxState(messages: readonly InboxMessageLike[]): void {
   } else {
     _wakeErrorCount = 0;
     _wakeState.lastColdStartWokenKey = null;
+    _wakeState.lastTerminalWakeAt = null;
     clearWakeTimer();
   }
 }
@@ -569,6 +570,7 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
     if (ctrl) {
       void handleMcpControlEnvelope(node, env, ctrl, {
         isAgyHost: isAgyMcpHost(_baseAgentName),
+        allowRemoteSessionControl: loadLocalConfig(_cwd).allow_remote_session_control !== false,
       });
       return;
     }
