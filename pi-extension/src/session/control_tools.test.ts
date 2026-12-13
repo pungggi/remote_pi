@@ -388,3 +388,96 @@ describe("plan/173 agent parameter on the control tools", () => {
     expect(peer.request).toHaveBeenNthCalledWith(2, "pc2:C:\\proj@w1", { $rp_control: { op: "list_models" } }, expect.any(Number));
   });
 });
+
+describe("plan/181 list_models tiers, UTC windows, and filtered AGY inclusion", () => {
+  test("renders combined Pi + configured AGY sections with tiers, UTC window status, tags/notes, and hidden count", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = makeDeps({
+      dispatchLocal: vi.fn().mockResolvedValue({
+        type: "models_list",
+        in_reply_to: "x",
+        models: [
+          {
+            provider: "zai",
+            id: "glm-5.4",
+            name: "GLM-5.4",
+            reasoning: true,
+            context_window: 1_000_000,
+            vision: true,
+            tier: "strong",
+            tags: ["coding", "review"],
+          },
+          {
+            provider: "cheapestinference",
+            id: "deepseek-v4.1-flash",
+            name: "DeepSeek V4.1 Flash",
+            reasoning: true,
+            context_window: 128_000,
+            vision: false,
+            tier: "mid",
+            window_utc: "17-01",
+            in_window: false,
+            note: "Flat-rate evening slot",
+          },
+        ],
+        current: {
+          provider: "zai",
+          id: "glm-5.4",
+          name: "GLM-5.4",
+          reasoning: true,
+          context_window: 1_000_000,
+          vision: true,
+          tier: "strong",
+          tags: ["coding", "review"],
+        },
+        agy_available: true,
+        agy_models: [
+          {
+            provider: "anthropic",
+            id: "claude-opus-5-5-high",
+            name: "Claude Opus 5.5 (High)",
+            reasoning: false,
+            context_window: 0,
+            vision: false,
+            tier: "frontier",
+            tags: ["architecture"],
+          },
+        ],
+        agy_hidden_count: 19,
+      } as ServerMessage),
+    });
+    registerSessionControlTools(pi, deps);
+
+    const r = await call(tools.get("list_models")!, {});
+    const text = (r.content as { text: string }[])[0].text;
+    expect(text).toContain("## Pi (headless:true supported)");
+    expect(text).toContain("- zai/glm-5.4 — GLM-5.4  [strong]  (coding, review)  ← current");
+    expect(text).toContain("- cheapestinference/deepseek-v4.1-flash — DeepSeek V4.1 Flash  [mid]  [outside window 17-01 UTC]  (Flat-rate evening slot)");
+    expect(text).toContain('## AGY (agent:"agy", visible terminal only)');
+    expect(text).toContain("- anthropic/claude-opus-5-5-high — Claude Opus 5.5 (High)  [frontier]  (architecture)");
+    expect(text).toContain("19 unconfigured/hidden AGY models omitted");
+  });
+
+  test("forwards explicit agent:'pi' and include_all:true on local and remote calls", async () => {
+    const { pi, tools } = makeMockPi();
+    const peer = makeMockPeer();
+    const dispatchLocal = vi.fn().mockResolvedValue({
+      type: "models_list",
+      in_reply_to: "x",
+      models: [],
+    } as ServerMessage);
+    registerSessionControlTools(pi, makeDeps({ getPeer: () => peer, dispatchLocal }));
+
+    await call(tools.get("list_models")!, { agent: "pi", include_all: true });
+    expect(dispatchLocal).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "list_models", agent: "pi", include_all: true }),
+    );
+
+    await call(tools.get("list_models")!, { target: "pc2:C:\\proj@w1", agent: "agy", include_all: true });
+    expect(peer.request).toHaveBeenCalledWith(
+      "pc2:C:\\proj@w1",
+      { $rp_control: { op: "list_models", agent: "agy", include_all: true } },
+      expect.any(Number),
+    );
+  });
+});

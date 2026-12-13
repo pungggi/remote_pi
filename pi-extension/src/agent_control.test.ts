@@ -143,6 +143,46 @@ describe("plan/173 agent selector on $rp_control", () => {
     expect(String(r.body.rp_control_result.error)).toBe("boom");
   });
 
+  test("plan/181: list_models {agent:'agy'} filters unconfigured AGY models when models.json exists unless include_all:true", async () => {
+    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const cfgPath = join(process.env["REMOTE_PI_HOME"]!, ".pi", "piper", "models.json");
+    mkdirSync(join(process.env["REMOTE_PI_HOME"]!, ".pi", "piper"), { recursive: true });
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        models: {
+          "agy:claude-opus-5-5-high": { tier: "frontier", tags: ["review"] },
+        },
+      }),
+      "utf8",
+    );
+    try {
+      const twoModels = [
+        ...AGY_MODELS,
+        { id: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)", provider: "anthropic", reasoning: false, context_window: 0, vision: false },
+      ];
+      main._setPiForTest({ stub: true });
+      vi.mocked(listAgyModels).mockResolvedValue({ ok: true, models: twoModels });
+
+      const peer = await run({ op: "list_models", agent: "agy" }, true);
+      const res = lastReply(peer).body.rp_control_result;
+      expect(res.ok).toBe(true);
+      expect((res.models as Array<{ id: string; tier?: string }>).map((m) => [m.id, m.tier])).toEqual([
+        ["claude-opus-5-5-high", "frontier"],
+      ]);
+      expect(res.agy_hidden_count).toBe(1);
+
+      const peerAll = await run({ op: "list_models", agent: "agy", include_all: true }, true);
+      const resAll = lastReply(peerAll).body.rp_control_result;
+      expect(resAll.ok).toBe(true);
+      expect(resAll.models).toHaveLength(2);
+      expect(resAll.agy_hidden_count).toBeUndefined();
+    } finally {
+      rmSync(cfgPath, { force: true });
+    }
+  });
+
   test("spawn_worktree refuses AGY headless before it touches git", async () => {
     main._setPiForTest({ stub: true });
     const peer = await run({ op: "spawn_worktree", agent: "agy", headless: true });

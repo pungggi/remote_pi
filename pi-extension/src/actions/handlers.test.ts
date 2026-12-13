@@ -405,6 +405,48 @@ describe("handleListModels", () => {
     ]);
   });
 
+  test("enriches Pi models with profiles, sorts by tier, hides hidden:true unless include_all", async () => {
+    const fastModel: SdkModelLike = {
+      id: "local-fast",
+      name: "Local Fast",
+      provider: "strata",
+      reasoning: false,
+      contextWindow: 65_536,
+    };
+    const hiddenModel: SdkModelLike = {
+      id: "old-model",
+      name: "Old",
+      provider: "legacy",
+      reasoning: false,
+      contextWindow: 8_000,
+    };
+    const reg = fakeRegistry([fastModel, hiddenModel, sampleModel]);
+    const ctx: ActionCtx = { getModel: () => sampleModel };
+    const profiles = {
+      models: {
+        "strata/local-fast": { tier: "fast" as const, tags: ["local"] },
+        "anthropic/claude-opus-4-7": { tier: "frontier" as const, note: "Best reasoning" },
+        "legacy/old-model": { hidden: true },
+      },
+    };
+    const sender = makeSender();
+    await handleListModels(ctx, reg, sender, { type: "list_models", id: "r6" }, { profiles });
+    const reply = sender.sent[0];
+    expect(reply.type).toBe("models_list");
+    if (reply.type !== "models_list") throw new Error("type guard");
+    expect(reply.models.map((m) => m.id)).toEqual(["claude-opus-4-7", "local-fast"]);
+    expect(reply.models[0]).toMatchObject({ tier: "frontier", note: "Best reasoning" });
+    expect(reply.current).toMatchObject({ id: "claude-opus-4-7", tier: "frontier" });
+    expect(reply.pi_hidden_count).toBe(1);
+
+    const senderAll = makeSender();
+    await handleListModels(ctx, reg, senderAll, { type: "list_models", id: "r7", include_all: true }, { profiles });
+    const replyAll = senderAll.sent[0];
+    if (replyAll.type !== "models_list") throw new Error("type guard");
+    expect(replyAll.models).toHaveLength(3);
+    expect(replyAll.pi_hidden_count).toBeUndefined();
+  });
+
   test("registry refresh failure surfaces as error envelope", async () => {
     const reg: ActionModelRegistry = {
       refresh: () => { throw new Error("models.json malformed"); },

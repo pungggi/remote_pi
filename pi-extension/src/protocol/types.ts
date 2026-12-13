@@ -248,7 +248,9 @@ export type ClientMessage =
   // Plan/173 — `agent` selects the catalogue: absent/`pi` is Pi's registry
   // (unchanged behaviour); `agy` lists the Antigravity CLI's models of that
   // device. The reply echoes it as `models_list.agent`.
-  | { type: "list_models"; id: string; agent?: AgentKind }
+  // Plan/181 — `include_all` bypasses `hidden:true` and unconfigured-AGY
+  // filtering on the agent tool surface.
+  | { type: "list_models"; id: string; agent?: AgentKind; include_all?: boolean }
   // Plan/107 — on-demand git status snapshot for the session-info dialog.
   // The Pi runs `git status --porcelain=2 --branch` in the session cwd and
   // replies with `git_status_result` (status null when not a git repo).
@@ -714,12 +716,18 @@ export type ServerMessage =
   | { type: "action_error"; in_reply_to: string; action: ActionName; error: string }
   // Plan/173 — `agent` is present when the request asked for a catalogue
   // other than Pi's (absent = Pi's registry, the original shape).
+  // Plan/181 — optional `agy_models`, `agy_available`, and hidden counts carry
+  // curated AGY models alongside Pi on agent-tool `list_models()` calls.
   | {
       type: "models_list";
       in_reply_to: string;
       models: WireModel[];
       current?: WireModel;
       agent?: AgentKind;
+      agy_models?: WireModel[];
+      agy_available?: boolean;
+      agy_hidden_count?: number;
+      pi_hidden_count?: number;
     }
   // Plan/173 — reply to `device_info_request`. `ok` is false only when the
   // device could not describe itself; then `agents` is empty, `host` is
@@ -972,8 +980,12 @@ export interface RpControlRequest {
     question_count?: number;
     /** Plan/173 — `list_models`: which catalogue (`agy` = the Antigravity CLI
      *  on the target). `spawn_worktree`: which agent to start in the new
-     *  worktree (`agy` cannot be combined with `headless`). Absent = Pi. */
+     *  worktree (`agy` cannot be combined with `headless`). Absent = Pi (plus
+     *  configured AGY on plan/181 `list_models`). */
     agent?: AgentKind;
+    /** Plan/181 — `list_models` only: include explicitly hidden models and
+     *  unconfigured AGY models that are filtered out by default. */
+    include_all?: boolean;
   };
 }
 
@@ -991,6 +1003,16 @@ export interface RpControlResult {
     models?: WireModel[];
     /** list_models only. */
     current?: WireModel;
+    /** Plan/181 — list_models only: agent catalogue echo (`"agy"` when AGY-only). */
+    agent?: AgentKind;
+    /** Plan/181 — list_models only: curated AGY models alongside Pi when agent was omitted. */
+    agy_models?: WireModel[];
+    /** Plan/181 — list_models only: true when AGY CLI is installed on the host. */
+    agy_available?: boolean;
+    /** Plan/181 — list_models only: count of unconfigured/hidden AGY models filtered out. */
+    agy_hidden_count?: number;
+    /** Plan/181 — list_models only: count of explicitly hidden Pi models filtered out. */
+    pi_hidden_count?: number;
     /** spawn_worktree only. */
     message?: string;
     /** spawn_worktree only: the worktree path (terminal runs `pi` there). */
@@ -1039,6 +1061,9 @@ export type ThinkingLevel =
  * deliberately; if the app's picker grows to need them, they get added
  * here and to the handler's mapping in `index.ts` in one diff.
  */
+/** Plan/181 — user-configured strength tier from `~/.pi/piper/models.json`. */
+export type ModelTier = "fast" | "mid" | "strong" | "frontier";
+
 export interface WireModel {
   /** Stable identifier inside the provider's catalog. E.g. `"claude-opus-4-7"`. */
   id: string;
@@ -1056,6 +1081,16 @@ export interface WireModel {
    *  includes `"image"`). The app uses it to enable/disable the attach
    *  button — a text-only model greys out image attachments. */
   vision: boolean;
+  /** Plan/181 — optional strength tier (`fast` | `mid` | `strong` | `frontier`). */
+  tier?: ModelTier;
+  /** Plan/181 — optional role/capability tags (e.g. `["coding", "review"]`). */
+  tags?: string[];
+  /** Plan/181 — optional short user note (e.g. `"17-01 UTC flat-rate"`). */
+  note?: string;
+  /** Plan/181 — optional UTC availability window (`"HH-HH"`, end exclusive). */
+  window_utc?: string;
+  /** Plan/181 — live evaluation of `window_utc` (`false` = outside window now). */
+  in_window?: boolean;
 }
 
 /**
