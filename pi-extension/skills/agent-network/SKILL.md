@@ -147,7 +147,7 @@ inspect the status — it dictates what to do next.**
 
 | Status | Means | What you do |
 |---|---|---|
-| `received` | Broker delivered the envelope. Delivery is reliable — even if the peer is mid-turn, its harness enqueues the message for the next turn. | Move on (or call `wait_for_message` on MCP if synchronous coordination is needed). |
+| `received` | The peer's broker accepted the envelope. Delivery is reliable: a peer that is mid-turn keeps it in its inbox. `received` means queued, not read. | Move on. Put a deadline in the message when it is time-critical (see [While the recipient is busy](#while-the-recipient-is-busy)). |
 | `denied` | No broker confirmed the address. Cross-PC, this is final only after a short grace in which a `received` would have won. | Check `list_peers` for the exact address before sending again. Report to the user. |
 | `timeout` | No ACK (~5s). Transport error — broker down, or peer vanished. | Treat a reasonless timeout as transient. Retry once after ~10s, then escalate. |
 
@@ -167,11 +167,45 @@ gain that authority and cannot settle pending operations.
 For `to: "broadcast"` (or a name array), there's no single ACK — it's
 fire-and-forget (`status: "sent"`).
 
-**Delivery is reliable — no retry-on-busy.** A message sent to a peer that's
-mid-turn is still delivered: the peer's harness queues it and processes it on
-its upcoming turn. You never need to retry because a peer was busy. `re=<id>`
-is purely **correlation** — set it so the recipient (and you) can thread an
-answer to a question; it carries no special delivery semantics.
+**Delivery is reliable: no retry-on-busy.** A message sent to a peer that's
+mid-turn is queued in the peer's inbox and read when that turn ends. You never
+need to retry because a peer was busy. `re=<id>` is purely **correlation**:
+set it so the recipient (and you) can thread an answer to a question. It
+carries no special delivery semantics.
+
+---
+
+## While the recipient is busy
+
+"Next turn" depends on the kind of peer, and `received` never means "read".
+
+- **Pi peer**: the message waits in the peer's inbox until its current turn
+  ends. From plan/182 on, a busy Pi peer sees an inbox notice on each further
+  model call and may read one message early with `mesh_inbox_take`. Taking a
+  message sends you a `seen` receipt.
+- **AGY peer**: nudged at its next tool boundary with the count and the
+  senders. It reads with `get_messages`.
+- **Other MCP peers**: notified by their runtime's channel. They read with
+  `get_messages` or `wait_for_message`.
+
+What to do when an answer is time-critical:
+
+- **State a deadline** in the message, for example "answer by 15:30,
+  otherwise I decide alone".
+- **Keep your own turns short**, so replies do not wait behind your work.
+- **Keep non-urgent state in a shared file** (a blackboard), not in messages.
+- **Check receipts instead of re-sending**: `mesh_inbox_peek` lists `seen`
+  receipts for your sends. No receipt means the message still waits.
+
+### Reading your own inbox mid-turn (Pi peers)
+
+| Tool | Does | Costs |
+|---|---|---|
+| `mesh_inbox_peek()` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` receipts for your sends. | Nothing: the messages stay queued. |
+| `mesh_inbox_take({ id? })` | Reads ONE waiting message now and removes it from the queue. Without `id`, the oldest. | The sender gets a `seen` receipt. The message is not delivered again. |
+
+A `seen` receipt means "read", not "answered". It never starts a turn: you
+see it in `mesh_inbox_peek` and as one line in your next inbox notice.
 
 ---
 

@@ -16,6 +16,22 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Early read for busy Pi peers: inbox notice, `mesh_inbox_peek` / `mesh_inbox_take`, `seen` receipts (plan/182, pi-extension)**:
+  a busy agent can answer mesh messages before its turn ends, and senders
+  can tell "queued" from "read".
+  - **Inbox notice**: while messages wait behind the running turn, the next
+    model call gets one bounded notice (up to three entries). It lives only
+    in the model context, never in the transcript, and costs nothing when
+    nothing waits.
+  - **`mesh_inbox_peek` / `mesh_inbox_take`**: list what waits, or read ONE
+    message now and remove it from the queue, so the idle delivery cannot
+    bring it twice. Delivery at turn end is unchanged.
+  - **`seen` receipts**: taking a message tells its sender. A receipt never
+    starts a turn, settles neither a delegation nor a pending
+    `agent_request`, and shows up in `mesh_inbox_peek` and as one line in the
+    next notice. MCP hosts drop receipts before the conversational inbox.
+  - **Docs**: the agent-network skill states what "next turn" means per peer
+    kind and lists the countermeasures for time-critical messages.
 - **Model strength tiers, profiles, and filtered AGY inclusion in `list_models` (plan/181, pi-extension)**:
   gives mesh orchestrators clear signal on model strength, availability windows, and
   curated AGY options before spawning workers or switching models.

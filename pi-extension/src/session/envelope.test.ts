@@ -4,6 +4,7 @@ import {
   envelope,
   EnvelopeError,
   hasTransportErrorType,
+  isSeenReceipt,
   isUuid,
   parse,
   serialize,
@@ -147,5 +148,25 @@ describe("parse rejects malformed envelopes", () => {
   });
   test("missing body", () => {
     expect(() => parse(JSON.stringify({ from: "a", to: "b", id: uuidv7(), re: null }))).toThrow(/body/);
+  });
+});
+
+describe("isSeenReceipt (plan/182)", () => {
+  const id = uuidv7();
+
+  test("accepts a seen body that answers a real message id", () => {
+    expect(isSeenReceipt({ type: "seen" }, id)).toBe(true);
+    expect(isSeenReceipt({ type: "seen", extra: 1 }, id)).toBe(true);
+    expect(isSeenReceipt(Object.create(null, { type: { value: "seen" } }) as object, id)).toBe(true);
+  });
+
+  test("rejects other bodies, a missing or malformed re, and non-objects", () => {
+    expect(isSeenReceipt({ type: "reply" }, id)).toBe(false);
+    expect(isSeenReceipt({ type: "seen" }, null)).toBe(false);
+    expect(isSeenReceipt({ type: "seen" }, "not-a-uuid")).toBe(false);
+    expect(isSeenReceipt([{ type: "seen" }], id)).toBe(false);
+    expect(isSeenReceipt("seen", id)).toBe(false);
+    expect(isSeenReceipt(null, id)).toBe(false);
+    expect(isSeenReceipt(undefined, undefined)).toBe(false);
   });
 });

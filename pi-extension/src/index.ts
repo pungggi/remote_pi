@@ -44,6 +44,8 @@ import { ext, CTRL_PREFIX } from "./extension-state.js";
 export type { RemoteState, RelayConnectivity } from "./extension-state.js";
 import type { BufferMsg, ExtensionState } from "./extension-state.js";
 import { registerAgentTools } from "./session/tools.js";
+import { registerInboxTools } from "./session/inbox_tools.js";
+import { formatInboxNotice, inboxNoticeMessage, type InboxNoticeMessage } from "./session/inbox_text.js";
 import { cliVersionLine, isVersionFlag } from "./version.js";
 import { registerSessionControlTools } from "./session/control_tools.js";
 import { ensureGlobalDirs, skillsDir } from "./session/global_config.js";
@@ -144,6 +146,21 @@ function _isPureDataContextMessage(message: unknown): boolean {
     && typeof m.customType === "string"
     && m.customType.startsWith("remote-pi:")
     && m.display === false;
+}
+
+/**
+ * Plan/182 — the inbox notice for one model call, or null when no mesh
+ * message waits. Reads the delivery controller bound to `pi` without
+ * creating one, so an idle session pays one Map lookup. The receipt line is
+ * shown once: rendering it marks the receipts read.
+ */
+function _inboxNoticeFor(pi: ExtensionAPI): InboxNoticeMessage | null {
+  const snapshot = ext.meshDelivery.find(pi)?.waiting();
+  if (!snapshot) return null;
+  const unread = ext.seenReceipts.unreadCount();
+  const notice = inboxNoticeMessage(formatInboxNotice(snapshot, unread));
+  if (unread > 0) ext.seenReceipts.markAllRead();
+  return notice;
 }
 
 function _filterInternalMessagesFromContext<T>(messages: T[] | undefined): T[] {
@@ -437,6 +454,12 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // Plan/180: pass ext.delegations so outgoing sends are tracked in-memory
   // for the statusline indicator and Mesh Inspector dialog.
   registerAgentTools(pi, () => ext.meshNode?.peer() ?? null, ext.delegations);
+  // Plan/182 — early read for a busy agent: `mesh_inbox_peek` / `mesh_inbox_take`.
+  registerInboxTools(pi, {
+    getController: () => ext.meshDelivery.find(pi),
+    getPeer: () => ext.meshNode?.peer() ?? null,
+    receipts: ext.seenReceipts,
+  });
 
   // Plan/161 — session-control tools (compact / reset / model / spawn),
   //  local (self) + remote (peer target via $rp_control envelopes).
@@ -468,9 +491,15 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // every provider request; the actual Android image still reaches the model via
   // the paired sendUserMessage call. Inline: the filter is light AND the SDK
   // requires the return value synchronously.
-  pi.on("context", (event) => ({
-    messages: _filterInternalMessagesFromContext(event.messages),
-  }));
+  pi.on("context", (event) => {
+    const messages = _filterInternalMessagesFromContext(event.messages);
+    // Plan/182 — a busy agent learns that mesh messages wait behind its
+    // turn. The notice is appended here, on the way to the model, so it is
+    // never written to the transcript. Nothing waits: same result as before.
+    const notice = _inboxNoticeFor(pi);
+    if (!notice) return { messages };
+    return { messages: [...messages, notice as unknown as (typeof messages)[number]] };
+  });
 
   // Tool calls execute without prompting the remote user. The Pi SDK has no
   // native `requiresApproval` per tool, and a hardcoded gate (Bash/Edit/Write)

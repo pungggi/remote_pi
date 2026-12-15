@@ -100,6 +100,50 @@ No cross-PC o relay entrega o envelope às conexões do PC alvo que anunciam o e
 
 ---
 
+## Inbox access while busy and `seen` receipts (plan/182)
+
+`received` means queued. A busy Pi peer keeps the message in a per-session
+FIFO and reads it when its turn ends (plan/150). Plan/182 adds an early-read
+path and changes nothing about that default.
+
+**Tools (Pi peers)**
+
+- `mesh_inbox_peek` lists the FIFO (id, sender, age, preview) without
+  changing it.
+- `mesh_inbox_take({ id? })` removes one envelope from the FIFO and hands it
+  to the agent mid-turn. Without `id`, the oldest. A taken envelope is never
+  delivered a second time.
+
+**Inbox notice**: while the FIFO is not empty, the peer's next model call gets
+one notice with up to three entries. It exists only in the model context: it
+is not written to the transcript and costs nothing when the FIFO is empty.
+
+**`seen` receipt**: `mesh_inbox_take` answers each taken envelope with a
+normal envelope to the exact `from` the message carried:
+
+```json
+{ "type": "seen" }
+```
+
+`re` is set to the taken message's `id`.
+
+| Rule | Meaning |
+|---|---|
+| Informational only | Any peer can send one. Nothing gates on it. |
+| Means "read", not "answered" | A content reply is a separate envelope. |
+| Never starts a turn | A Pi peer records it and drops it before the inbox. |
+| Not a reply | It settles neither a delegation (plan/180) nor a pending `agent_request`. |
+| Not durable | Kept in memory for the session, newest 50. |
+| Only on `take` | Normal delivery at idle sends no receipt. |
+
+- **Old Pi peers** (before plan/182) deliver the small JSON body as an
+  ordinary message at their next turn.
+- **MCP hosts** (AGY) drop receipts before the conversational inbox.
+- **Cross-PC** uses the same envelope. The receipt goes to the `from` the
+  message carried, as ACKs do.
+
+---
+
 ## Cross-PC routing
 
 Hoje cross-PC é mediado pelo relay (não P2P direto — fica pra futuro).

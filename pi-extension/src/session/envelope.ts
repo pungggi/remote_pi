@@ -63,6 +63,24 @@ export function asTransportErrorBody(
 }
 
 /**
+ * Plan/182 — true for a `seen` receipt: the recipient's agent read the
+ * message with id `re` early (with `mesh_inbox_take`). A receipt is
+ * informational only, because any peer can send one. Callers record or drop
+ * it; it must never start a turn, enter an inbox, settle a delegation, or
+ * resolve a pending `request()`.
+ */
+export function isSeenReceipt(body: unknown, re: unknown): re is string {
+  return (
+    typeof re === "string"
+    && isUuid(re)
+    && body !== null
+    && typeof body === "object"
+    && !Array.isArray(body)
+    && (body as Record<string, unknown>)["type"] === "seen"
+  );
+}
+
+/**
  * Generates a UUID v7 — time-ordered, monotonically increasing within the
  * same millisecond. Format:
  *   <48-bit ts ms><4-bit ver=7><12-bit rand><2-bit var=10><62-bit rand>

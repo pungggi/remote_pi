@@ -37,6 +37,7 @@ import type { FileIndex } from "./session/file_index.js";
 import type { ExtensionUiBridge } from "./extension_ui_bridge.js";
 import { MeshDeliveryRegistry } from "./session/mesh_delivery.js";
 import { DelegationTracker } from "./session/delegations.js";
+import { SeenReceipts } from "./session/receipts.js";
 import { createOriginState, type OriginState } from "./session/message_origins.js";
 import type { Ed25519Keypair } from "./pairing/crypto.js";
 import type { JournaledFrame, QueuedMessageItem, ThinkingLevel, WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
@@ -234,6 +235,8 @@ export interface ExtensionState {
   meshDelivery: MeshDeliveryRegistry;
   /** Plan/180 — in-memory tracker for outgoing mesh delegations (zero context bloat). */
   delegations: DelegationTracker;
+  /** Plan/182 — in-memory `seen` receipts for our sends (informational only). */
+  seenReceipts: SeenReceipts;
   /** Plan/180 — latest structured peer roster from the local broker. */
   peersDetailed: PeerInfo[];
   /** Plan/180 — latest supervisor daemon snapshot (interactive TUI only). */
@@ -359,6 +362,7 @@ export const ext: ExtensionState = {
   meshJoinGeneration: 0,
   meshDelivery: new MeshDeliveryRegistry(),
   delegations: new DelegationTracker(),
+  seenReceipts: new SeenReceipts(),
   peersDetailed: [],
   supervisorDaemons: [],
   supervisorOnline: null,
@@ -441,6 +445,7 @@ export function resetExtensionState(): void {
   ext.delegationFooterUnsub?.();
   ext.delegationFooterUnsub = null;
   ext.delegations.reset();
+  ext.seenReceipts.clear();
   ext.uiStateListeners.clear();
   ext.pendingHeadlessSpawns.clear();
   Object.assign(ext, {
@@ -488,6 +493,7 @@ export function resetExtensionState(): void {
     meshJoinGeneration: 0,
     meshDelivery: ext.meshDelivery,
     delegations: ext.delegations,
+    seenReceipts: ext.seenReceipts,
     peersDetailed: [],
     supervisorDaemons: [],
     supervisorOnline: null,

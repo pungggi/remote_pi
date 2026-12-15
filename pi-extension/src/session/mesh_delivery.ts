@@ -1,7 +1,17 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MeshEnvelope } from "../extension-state.js";
+import { NOTICE_PREVIEW_CHARS, bodyPreview, type InboxSnapshot } from "./inbox_text.js";
 
 export type MeshDrainContext = Pick<ExtensionContext, "isIdle">;
+
+/**
+ * Plan/182 — one queued envelope plus the moment it arrived. The age drives
+ * the inbox notice a busy agent sees on its next model call.
+ */
+interface PendingEntry {
+  env: MeshEnvelope;
+  at: number;
+}
 export type MeshDeliveryErrorHandler = (message: string) => void;
 
 type MeshWakeRequest = {
@@ -13,7 +23,7 @@ type MeshWakeRequest = {
 const MESH_WAKE_START_TIMEOUT_MS = 1_000;
 const MESH_IDLE_RECHECK_MS = 10;
 
-function meshMessageForAgent(env: MeshEnvelope) {
+export function meshMessageForAgent(env: MeshEnvelope) {
   const bodyText = typeof env.body === "string" ? env.body : JSON.stringify(env.body);
   const header = `[agent-network] message from "${env.from}" (id=${env.id}${env.re ? `, re=${env.re}` : ""}):`;
   const footer = env.re
@@ -43,7 +53,7 @@ function meshWakeMessage() {
  * outgoing in-memory queue, matching the existing non-durable ACK contract.
  */
 export class MeshDeliveryController {
-  private pending: MeshEnvelope[] = [];
+  private pending: PendingEntry[] = [];
   private scheduled = false;
   private lifecycleGeneration = 0;
   private agentRunActive = false;
@@ -99,9 +109,44 @@ export class MeshDeliveryController {
 
   deliver(env: MeshEnvelope): boolean {
     if (this.disposed) return false;
-    this.pending.push(env);
+    this.pending.push({ env, at: Date.now() });
     this.scheduleDrain();
     return true;
+  }
+
+  /**
+   * Plan/182 — read-only view of the FIFO, oldest first, for the inbox
+   * notice and `mesh_inbox_peek`. `null` when nothing waits, so the context
+   * hook can return without allocating.
+   */
+  waiting(
+    now: number = Date.now(),
+    previewChars: number = NOTICE_PREVIEW_CHARS,
+  ): InboxSnapshot | null {
+    if (this.disposed || this.pending.length === 0) return null;
+    const items = this.pending.map((entry) => ({
+      id: entry.env.id,
+      from: entry.env.from,
+      re: entry.env.re,
+      ageMs: Math.max(0, now - entry.at),
+      preview: bodyPreview(entry.env.body, previewChars),
+    }));
+    return { count: items.length, oldestAgeMs: items[0]!.ageMs, items };
+  }
+
+  /**
+   * Plan/182 — hands one waiting envelope to the agent that is still
+   * mid-turn and removes it from the FIFO. Synchronous, so it cannot
+   * interleave with the drain's splice: a taken envelope is never delivered
+   * a second time. The oldest when `id` is null; the rest keep their order.
+   */
+  take(id: string | null): MeshEnvelope | null {
+    if (this.disposed) return null;
+    const index = id === null
+      ? (this.pending.length > 0 ? 0 : -1)
+      : this.pending.findIndex((entry) => entry.env.id === id);
+    if (index < 0) return null;
+    return this.pending.splice(index, 1)[0]?.env ?? null;
   }
 
   dispose(): void {
@@ -259,8 +304,8 @@ export class MeshDeliveryController {
       const batch = this.pending.splice(0);
       let submitted = 0;
       try {
-        for (const env of batch) {
-          this.pi.sendMessage(meshMessageForAgent(env), { triggerTurn: false });
+        for (const entry of batch) {
+          this.pi.sendMessage(meshMessageForAgent(entry.env), { triggerTurn: false });
           submitted += 1;
         }
       } catch (error) {
@@ -296,6 +341,14 @@ export class MeshDeliveryRegistry {
       this.controllers.set(pi, controller);
     }
     return controller;
+  }
+
+  /**
+   * Plan/182 — the controller bound to `pi`, or null. Never creates one: the
+   * context hook calls this on every model call.
+   */
+  find(pi: ExtensionAPI): MeshDeliveryController | null {
+    return this.controllers.get(pi) ?? null;
   }
 
   activate(pi: ExtensionAPI): MeshDeliveryController {

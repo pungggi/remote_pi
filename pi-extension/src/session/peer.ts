@@ -9,6 +9,7 @@ import {
   parse,
   serialize,
   EnvelopeError,
+  isSeenReceipt,
 } from "./envelope.js";
 import {
   joinOrLead,
@@ -671,6 +672,14 @@ export class SessionPeer {
           }
         }
       }
+      return;
+    }
+
+    // Plan/182 — a `seen` receipt carries `re` = the id of a message of ours,
+    // which may still have a pending `request()`. It acknowledges early
+    // reading and is not the reply: never let it resolve that request.
+    if (isSeenReceipt(env.body, env.re)) {
+      this._dispatchToHandlers(env);
       return;
     }
 
