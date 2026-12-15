@@ -27,6 +27,13 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     alongside Pi in separate `## Pi` and `## AGY` sections when AGY is installed,
     filtering out unconfigured AGY models by default (with a hidden-count hint and
     `include_all: true` opt-in). Mobile app pickers keep their single-agent lists.
+  - **Resilient profiles and AGY probe**: a `models.json` that cannot be
+    parsed keeps the AGY allowlist active (instead of silently listing every
+    AGY model again) and logs what is wrong with the file. A failing AGY CLI
+    no longer degrades without a log line when `list_models()` builds its
+    AGY section.
+  - **Window labels**: `list_models` output says `[in window 17-01 UTC]` for a
+    window that is open right now and `[outside window …]` for a closed one.
 - **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:
   gives interactive Pi users immediate TUI visibility when headless supervisor
   workers or mesh delegations are active, without manually calling `list_peers`

@@ -142,6 +142,10 @@ function sanitizeProfile(raw: unknown): ModelProfile | null {
 /**
  * Loads `~/.pi/piper/models.json`. Missing or malformed files resolve cleanly
  * to `{ models: {} }` so `list_models` never fails on config typos.
+ *
+ * `exists` reports whether the FILE is present. A file that cannot be parsed
+ * therefore keeps the AGY allowlist active (with an empty map) instead of
+ * silently switching the filter off; the parse error goes to the log.
  */
 export function loadModelProfiles(filePath: string = modelProfilesPath()): ModelProfilesConfig {
   if (!existsSync(filePath)) return { models: {}, exists: false };
@@ -163,8 +167,11 @@ export function loadModelProfiles(filePath: string = modelProfilesPath()): Model
       if (profile !== null) models[cleanKey] = profile;
     }
     return { models, exists: true };
-  } catch {
-    return { models: {}, exists: false };
+  } catch (err) {
+    console.warn(
+      `[remote-pi] event=model_profiles_invalid path=${filePath} error=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
+    );
+    return { models: {}, exists: true };
   }
 }
 

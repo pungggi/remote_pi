@@ -419,6 +419,27 @@ describe("plan/181 list_models tiers, UTC windows, and filtered AGY inclusion", 
             in_window: false,
             note: "Flat-rate evening slot",
           },
+          {
+            provider: "zai",
+            id: "glm-4.6-air",
+            name: "GLM 4.6 Air",
+            reasoning: false,
+            context_window: 128_000,
+            vision: false,
+            tier: "fast",
+            window_utc: "17-01",
+            in_window: true,
+          },
+          {
+            provider: "strata",
+            id: "strata-flash",
+            name: "Strata Flash",
+            reasoning: false,
+            context_window: 200_000,
+            vision: false,
+            tier: "fast",
+            window_utc: "08-16",
+          },
         ],
         current: {
           provider: "zai",
@@ -456,6 +477,12 @@ describe("plan/181 list_models tiers, UTC windows, and filtered AGY inclusion", 
     expect(text).toContain('## AGY (agent:"agy", visible terminal only)');
     expect(text).toContain("- anthropic/claude-opus-5-5-high — Claude Opus 5.5 (High)  [frontier]  (architecture)");
     expect(text).toContain("19 unconfigured/hidden AGY models omitted");
+
+    // ai-review #175: the window label is three-way. An OPEN window says so,
+    // a closed one says "outside", and no status stays the plain "window".
+    expect(text).toContain("- zai/glm-4.6-air — GLM 4.6 Air  [fast]  [in window 17-01 UTC]");
+    expect(text).toContain("- strata/strata-flash — Strata Flash  [fast]  [window 08-16 UTC]");
+    expect(text).not.toContain("in window 08-16");
   });
 
   test("forwards explicit agent:'pi' and include_all:true on local and remote calls", async () => {

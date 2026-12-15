@@ -6002,6 +6002,10 @@ export function _dispatchSessionAction(
       //   - `agent: "pi"` returns Pi models only.
       // On the mobile app surface (`!forAgentTool`), each request stays
       // strictly single-agent (Pi or AGY) so the app picker never mixes lists.
+      // The allowlist is agent-tool only: the app picker keeps the full AGY
+      // list minus explicit `hidden: true` entries (plan/181).
+      // Neither AGY reply carries `current`: AGY runs as a separate CLI
+      // process, so the Pi session's current model is never an AGY model.
       const forAgentTool = opts?.forAgentTool === true;
       const includeAll = msg.include_all === true;
       const profiles = loadModelProfiles();
@@ -6054,7 +6058,12 @@ export function _dispatchSessionAction(
           .then(async (hasAgy) => {
             if (!hasAgy) return {};
             const r = await listAgyModels();
-            if (!r.ok) return { agy_available: true };
+            if (!r.ok) {
+              // AGY is optional context here: the Pi list still answers, but a
+              // signed-out or timing-out AGY must stay diagnosable in the log.
+              console.warn(`[remote-pi] event=agy_models_unavailable reason=${r.message}`);
+              return { agy_available: true };
+            }
             const filtered = enrichAndFilterModels("agy", r.models, profiles, {
               includeAll,
               filterUnconfigured: true,
@@ -6066,7 +6075,14 @@ export function _dispatchSessionAction(
               ...(filtered.hiddenCount > 0 ? { agy_hidden_count: filtered.hiddenCount } : {}),
             };
           })
-          .catch(() => ({}))
+          .catch((err: unknown) => {
+            // A throw must not fail the Pi list, but it must not be invisible
+            // either: a broken AGY install is otherwise undiagnosable.
+            console.warn(
+              `[remote-pi] event=agy_models_failed error=${err instanceof Error ? err.message : String(err)}`,
+            );
+            return {};
+          })
         : Promise.resolve({});
 
       void Promise.all([_resolveRegistry(lmCtx), agyExtraPromise])

@@ -16,7 +16,7 @@ vi.mock("./actions/agent_models.js", () => ({
   probeAgy: vi.fn(),
 }));
 
-import { listAgyModels } from "./actions/agent_models.js";
+import { listAgyModels, probeAgy } from "./actions/agent_models.js";
 
 type MainModule = typeof import("./main.js");
 
@@ -180,6 +180,39 @@ describe("plan/173 agent selector on $rp_control", () => {
       expect(resAll.agy_hidden_count).toBeUndefined();
     } finally {
       rmSync(cfgPath, { force: true });
+    }
+  });
+
+  test("plan/181: a failing AGY never costs the Pi list its answer and is logged, not swallowed", async () => {
+    main._setPiForTest({ stub: true });
+    vi.mocked(probeAgy).mockResolvedValue(true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const settled = async () => {
+      // The combined path chains probe -> list -> enrich next to the registry
+      // resolution, so one macrotask is not enough to guarantee the reply.
+      const peer = await run({ op: "list_models" });
+      for (let i = 0; i < 500 && peer.sent.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      return lastReply(peer).body.rp_control_result;
+    };
+    try {
+      // `agy models` fails softly: AGY counts as available, the reason is logged.
+      vi.mocked(listAgyModels).mockResolvedValue({ ok: false, message: "Please sign in" });
+      const res = await settled();
+      expect(res.ok).toBe(true);
+      expect(res.agy_available).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/event=agy_models_unavailable reason=Please sign in/));
+
+      // `agy models` throws: same guarantee for the Pi list, other event name.
+      vi.mocked(listAgyModels).mockRejectedValue(new Error("boom"));
+      const resThrow = await settled();
+      expect(resThrow.ok).toBe(true);
+      expect(resThrow.agy_available).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/event=agy_models_failed error=boom/));
+    } finally {
+      warn.mockRestore();
+      vi.mocked(probeAgy).mockReset();
     }
   });
 

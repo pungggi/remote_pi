@@ -118,9 +118,14 @@ function formatModelAnnotations(m: FormattableModel): string {
   let suffix = "";
   if (m.tier) suffix += `  [${m.tier}]`;
   if (m.window_utc) {
+    // `in_window` is a snapshot taken when the list is built. Agents pick
+    // models on it, so an OPEN window is labeled as such instead of being
+    // indistinguishable from "no status known".
     suffix += m.in_window === false
       ? `  [outside window ${m.window_utc} UTC]`
-      : `  [window ${m.window_utc} UTC]`;
+      : m.in_window === true
+        ? `  [in window ${m.window_utc} UTC]`
+        : `  [window ${m.window_utc} UTC]`;
   }
   const tagText = m.tags && m.tags.length > 0 ? m.tags.join(", ") : "";
   const noteText = m.note?.trim() ?? "";

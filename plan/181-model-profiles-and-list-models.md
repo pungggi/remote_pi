@@ -11,8 +11,9 @@ Orchestrator agents call `list_models` before delegating work via `spawn_worktre
 
 - **Tier-based strength scale**: Models are rated with four clear tiers: `fast`, `mid`, `strong`, `frontier`. Within each section, `list_models` sorts strongest-first (`frontier` -> `strong` -> `mid` -> `fast` -> unranked).
 - **User-editable config file (`~/.pi/piper/models.json`)**: Profiles live on disk (overridable via `REMOTE_PI_MODELS_CONFIG` or `REMOTE_PI_HOME`), never hardcoded, because models, quotas, and personal preferences change often.
-- **Unconfigured AGY models are filtered out by default**: On the agent `list_models` tool, AGY acts as an allowlist backed by `models.json` — only configured, non-hidden AGY models are listed unless `include_all: true` is passed. A single-line hint reports how many unconfigured AGY models were hidden.
+- **Unconfigured AGY models are filtered out by default**: On the agent `list_models` tool, AGY acts as an allowlist backed by `models.json` — only configured, non-hidden AGY models are listed unless `include_all: true` is passed. A single-line hint reports how many unconfigured AGY models were hidden. The allowlist applies to the agent tool only: the mobile app picker keeps the full AGY list minus explicit `hidden: true` entries, because the phone is the human's picker, not an orchestrator's shortlist.
 - **Combined Pi + AGY default on the agent tool**: Calling `list_models()` with no `agent` parameter shows Pi models and (when AGY is installed on that host) configured AGY models in separate labeled sections (`## Pi` and `## AGY`). Passing `agent: "pi"` or `agent: "agy"` filters to one runtime.
+- **No `current` marker on AGY lists**: AGY runs as a separate CLI process, so the Pi session's current model is never an AGY model and the extension does not track which model an `agy` terminal runs. `models_list { agent: "agy" }` therefore leaves `current` unset (it is optional on the wire, and the renderer only marks a provider/id match).
 - **Backward-compatible wire contract**: Every new field on `WireModel`, `models_list`, and `rp_control_result` is optional (`tier`, `tags`, `note`, `window_utc`, `in_window`, `agent`, `agy_models`, `agy_hidden_count`, `pi_hidden_count`, `agy_available`). The mobile app's model picker keeps its per-agent lists without mixing AGY into Pi.
 
 ## Expected structure
@@ -21,7 +22,7 @@ Orchestrator agents call `list_models` before delegating work via `spawn_worktre
 - `pi-extension/src/protocol/types.ts`: Optional profile fields on `WireModel`, optional `include_all` on `ListModelsMessage`/`RpControlRequest`, optional `agy_models`/`agy_hidden_count`/`pi_hidden_count`/`agy_available` on `models_list`/`RpControlResult`.
 - `pi-extension/src/actions/handlers.ts`: Enrich Pi models and `current` in `handleListModels`, filtering explicit `hidden: true` entries unless `include_all: true`.
 - `pi-extension/src/main.ts`: Combine Pi + filtered AGY on agent-tool / `$rp_control` `list_models` calls (omitting AGY when `agent: "pi"` or when AGY is not installed); keep mobile-app `list_models` strictly per-agent.
-- `pi-extension/src/session/control_tools.ts` & `pi-extension/src/mcp/mesh_server.ts`: Add `include_all?: boolean`, render `[tier]`, `[outside window … UTC]`, tags/notes, section headers, and hidden-count hints via shared `formatModelsCatalog`.
+- `pi-extension/src/session/control_tools.ts` & `pi-extension/src/mcp/mesh_server.ts`: Add `include_all?: boolean`, render `[tier]`, `[in window … UTC]` / `[outside window … UTC]`, tags/notes, section headers, and hidden-count hints via shared `formatModelsCatalog`.
 - `pi-extension/skills/agent-network/SKILL.md`: Document tiers, `include_all`, and `~/.pi/piper/models.json`.
 
 ## Steps

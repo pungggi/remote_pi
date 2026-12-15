@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -153,7 +153,7 @@ describe("loadModelProfiles", () => {
     try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
-  test("loads valid config, ignores invalid fields, and degrades cleanly on missing/corrupt files", () => {
+  test("loads valid config, ignores invalid fields, and degrades cleanly on a missing file", () => {
     const missing = join(tempDir, "does-not-exist.json");
     expect(loadModelProfiles(missing)).toEqual({ models: {}, exists: false });
 
@@ -179,10 +179,34 @@ describe("loadModelProfiles", () => {
     expect(loaded.models["bad/tier"]).toEqual({});
     expect(loaded.models["agy:allow-only"]).toEqual({});
 
-    const corrupt = join(tempDir, "corrupt.json");
-    writeFileSync(corrupt, "{ broken json", "utf8");
-    expect(loadModelProfiles(corrupt)).toEqual({ models: {}, exists: false });
-
     expect(modelProfilesPath({ REMOTE_PI_MODELS_CONFIG: valid })).toBe(valid);
+  });
+
+  test("a corrupt file keeps the AGY allowlist active and logs what is wrong with it", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const corrupt = join(tempDir, "corrupt.json");
+      writeFileSync(corrupt, "{ broken json", "utf8");
+
+      // The file exists, so `exists` must not turn the allowlist OFF: that
+      // would silently bring back every unranked AGY model (ai-review #175).
+      const config = loadModelProfiles(corrupt);
+      expect(config).toEqual({ models: {}, exists: true });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/event=model_profiles_invalid/);
+
+      // Consequence: each AGY model counts as unconfigured and is reported as
+      // hidden, which points the agent at models.json / include_all.
+      const models = [wm("google", "gemini-4-neon-high"), wm("anthropic", "claude-opus-5-5-high")];
+      expect(enrichAndFilterModels("agy", models, config, { filterUnconfigured: true })).toEqual({
+        models: [],
+        hiddenCount: 2,
+      });
+      // A broken file never drops Pi models, and include_all still shows all.
+      expect(enrichAndFilterModels("pi", models, config).models).toHaveLength(2);
+      expect(enrichAndFilterModels("agy", models, config, { includeAll: true }).models).toHaveLength(2);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
