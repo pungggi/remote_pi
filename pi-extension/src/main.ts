@@ -135,7 +135,8 @@ import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWor
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
 import { handleDeviceInfo } from "./actions/device_info.js";
-import { listAgyModels } from "./actions/agent_models.js";
+import { listAgyModels, probeAgy } from "./actions/agent_models.js";
+import { enrichAndFilterModels, loadModelProfiles } from "./actions/model_profiles.js";
 import { buildAgentCommand } from "./actions/launch.js";
 import { parseAgentKind } from "./protocol/agent_selection.js";
 import { handleListProjects } from "./projects/handlers.js";
@@ -5853,6 +5854,7 @@ type SessionActionMsg =
 export function _dispatchSessionAction(
   sender: ActionReplySender,
   msg: SessionActionMsg,
+  opts?: { forAgentTool?: boolean },
 ): void {
   // Same guard the router enforced ahead of the switch for these actions —
   // kept here so the mesh control path gets identical no-Pi semantics.
@@ -5992,17 +5994,37 @@ export function _dispatchSessionAction(
       handleThinkingSet(ext.pi, sender, msg);
       break;
     case "list_models": {
-      // Plan/173 — AGY's catalogue comes from the CLI on this device, not
-      // from Pi's registry. It is answered here, through the same sender, so
-      // the app path and the mesh control path stay one dispatch.
+      // Plan/173 + Plan/181 — AGY's catalogue comes from the CLI on this
+      // device, enriched with ~/.pi/piper/models.json profiles. On the agent
+      // tool surface (`forAgentTool: true`):
+      //   - `agent: "agy"` returns configured AGY models only (unless `include_all: true`).
+      //   - `agent: undefined` returns Pi models PLUS configured AGY models when AGY is installed.
+      //   - `agent: "pi"` returns Pi models only.
+      // On the mobile app surface (`!forAgentTool`), each request stays
+      // strictly single-agent (Pi or AGY) so the app picker never mixes lists.
+      // The allowlist is agent-tool only: the app picker keeps the full AGY
+      // list minus explicit `hidden: true` entries (plan/181).
+      // Neither AGY reply carries `current`: AGY runs as a separate CLI
+      // process, so the Pi session's current model is never an AGY model.
+      const forAgentTool = opts?.forAgentTool === true;
+      const includeAll = msg.include_all === true;
+      const profiles = loadModelProfiles();
+      const now = new Date();
+
       if (msg.agent === "agy") {
         void listAgyModels().then((r) => {
           if (r.ok) {
+            const filtered = enrichAndFilterModels("agy", r.models, profiles, {
+              includeAll,
+              filterUnconfigured: forAgentTool && profiles.exists === true,
+              now,
+            });
             sender.send({
               type: "models_list",
               in_reply_to: msg.id,
-              models: r.models,
+              models: filtered.models,
               agent: "agy",
+              ...(filtered.hiddenCount > 0 ? { agy_hidden_count: filtered.hiddenCount } : {}),
             });
           } else {
             sender.send({
@@ -6024,9 +6046,49 @@ export function _dispatchSessionAction(
         });
         break;
       }
+
       const lmCtx = (ext.lastEventCtx ?? ext.lastCtx) as ActionCtx | null;
-      void _resolveRegistry(lmCtx)
-        .then((reg) => handleListModels(lmCtx, reg, sender, msg))
+      const includeAgy = forAgentTool && msg.agent === undefined;
+      const agyExtraPromise: Promise<{
+        agy_models?: WireModel[];
+        agy_available?: boolean;
+        agy_hidden_count?: number;
+      }> = includeAgy
+        ? probeAgy()
+          .then(async (hasAgy) => {
+            if (!hasAgy) return {};
+            const r = await listAgyModels();
+            if (!r.ok) {
+              // AGY is optional context here: the Pi list still answers, but a
+              // signed-out or timing-out AGY must stay diagnosable in the log.
+              console.warn(`[remote-pi] event=agy_models_unavailable reason=${r.message}`);
+              return { agy_available: true };
+            }
+            const filtered = enrichAndFilterModels("agy", r.models, profiles, {
+              includeAll,
+              filterUnconfigured: true,
+              now,
+            });
+            return {
+              agy_available: true,
+              agy_models: filtered.models,
+              ...(filtered.hiddenCount > 0 ? { agy_hidden_count: filtered.hiddenCount } : {}),
+            };
+          })
+          .catch((err: unknown) => {
+            // A throw must not fail the Pi list, but it must not be invisible
+            // either: a broken AGY install is otherwise undiagnosable.
+            console.warn(
+              `[remote-pi] event=agy_models_failed error=${err instanceof Error ? err.message : String(err)}`,
+            );
+            return {};
+          })
+        : Promise.resolve({});
+
+      void Promise.all([_resolveRegistry(lmCtx), agyExtraPromise])
+        .then(([reg, extraFields]) =>
+          handleListModels(lmCtx, reg, sender, msg, { profiles, now, extraFields }),
+        )
         .catch((err) => {
           // Mirror handleListModels' error envelope on registry-resolution
           // failure so the client gets a reply (no unhandled rejection).
@@ -6091,7 +6153,7 @@ export function _runSessionAction(msg: SessionActionMessage): Promise<ServerMess
         resolve(reply);
       },
     };
-    _dispatchSessionAction(sink, msg);
+    _dispatchSessionAction(sink, msg, { forAgentTool: true });
   });
 }
 
@@ -6263,8 +6325,14 @@ export function _synthesizeSessionAction(
     case "session_new":
       return { type: "session_new", id };
     case "list_models":
-      // Plan/173 — the envelope's `agent` selects the catalogue.
-      return { type: "list_models", id, ...(ctrl.agent === "agy" ? { agent: "agy" as const } : {}) };
+      // Plan/173 + Plan/181 — preserve explicit `agent` ("pi" or "agy") and
+      // `include_all`; omitted `agent` yields combined Pi + configured AGY.
+      return {
+        type: "list_models",
+        id,
+        ...(ctrl.agent === "agy" || ctrl.agent === "pi" ? { agent: ctrl.agent } : {}),
+        ...(ctrl.include_all === true ? { include_all: true } : {}),
+      };
     case "session_shutdown":
       return { type: "session_shutdown", id, defer_if_busy: true };
     case "model_set":
@@ -6405,6 +6473,11 @@ async function _handleControlEnvelopeInner(
               action: ctrl.op,
               models: sm.models as WireModel[],
               ...(sm.current ? { current: sm.current as WireModel } : {}),
+              ...(sm.agent ? { agent: sm.agent } : {}),
+              ...(sm.agy_models ? { agy_models: sm.agy_models as WireModel[] } : {}),
+              ...(sm.agy_available !== undefined ? { agy_available: sm.agy_available } : {}),
+              ...(sm.agy_hidden_count !== undefined ? { agy_hidden_count: sm.agy_hidden_count } : {}),
+              ...(sm.pi_hidden_count !== undefined ? { pi_hidden_count: sm.pi_hidden_count } : {}),
             });
           } else if (sm.type === "error") {
             reply({ ok: false, action: ctrl.op, error: sm.message });
@@ -6416,7 +6489,7 @@ async function _handleControlEnvelopeInner(
           }
         },
       };
-      _dispatchSessionAction(sink, msg);
+      _dispatchSessionAction(sink, msg, { forAgentTool: true });
       return;
     }
     case "spawn_worktree": {

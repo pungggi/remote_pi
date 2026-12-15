@@ -319,7 +319,7 @@ agent's (pass a `list_peers` address verbatim):
 | `session_compact {target?}` | Compacts the target's context (summarize + truncate). |
 | `session_reset {target?}` | Fresh context in the SAME process — wipes the conversation. Destructive; deliberate use only. |
 | `model_set {provider, model_id, target?}` | Switches the target's model (live + persisted default). `list_models` first — each peer has its OWN registry. |
-| `list_models {target?}` | Lists a peer's available models + its current one. |
+| `list_models {target?, agent?, include_all?}` | Lists available Pi models plus configured AGY models on the target host, annotated with strength tiers (`fast`/`mid`/`strong`/`frontier`), tags/notes, and UTC windows from `~/.pi/piper/models.json`. Unconfigured AGY models are filtered out unless `include_all:true`. |
 | `spawn_worktree {branch?, base?, provider?, model_id?, headless?, target?}` | Creates a git worktree and starts a fresh `pi` session there (visible terminal, optional `--model provider/model_id`). `headless:true` (plan/167) spawns an INVISIBLE transient worker under the Piper supervisor instead — same mesh behavior, no window. |
 | `session_shutdown {target?}` (plan/166) | Gracefully ENDS a session's process. The reply goes out first; the exit lands when the target's current turn settles (busy sessions accept it deferred). Uncommitted work stays in the worktree. For workers that finished their task; prefer `session_reset` to keep the process alive. |
 

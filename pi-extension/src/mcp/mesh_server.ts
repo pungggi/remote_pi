@@ -47,7 +47,7 @@ import { extractRpControl, handleMcpControlEnvelope } from "./control_handler.js
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
 import { resolveRelayUrl } from "../config.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
-import { formatModelLines } from "../session/control_tools.js";
+import { formatModelsCatalog, type FormattableModel } from "../session/control_tools.js";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -373,8 +373,13 @@ interface ControlResultBody {
   ok: boolean;
   action: string;
   error?: string;
-  models?: Array<{ id: string; name: string; provider: string }>;
-  current?: { id: string; provider: string };
+  models?: FormattableModel[];
+  current?: FormattableModel;
+  agent?: "pi" | "agy";
+  agy_models?: FormattableModel[];
+  agy_available?: boolean;
+  agy_hidden_count?: number;
+  pi_hidden_count?: number;
   message?: string;
   path?: string;
   branch?: string;
@@ -449,8 +454,20 @@ async function controlRequest(target: string, ctrl: Record<string, unknown>) {
     };
   }
   if (res.action === "list_models") {
-    const lines = formatModelLines(res.models ?? [], res.current);
-    return { content: [{ type: "text" as const, text: lines.length > 0 ? lines.join("\n") : "(no models available)" }] };
+    return {
+      content: [{
+        type: "text" as const,
+        text: formatModelsCatalog({
+          models: res.models ?? [],
+          current: res.current,
+          agent: res.agent,
+          agy_models: res.agy_models,
+          agy_available: res.agy_available,
+          agy_hidden_count: res.agy_hidden_count,
+          pi_hidden_count: res.pi_hidden_count,
+        }),
+      }],
+    };
   }
   if (res.action === "spawn_worktree") {
     return {
@@ -495,13 +512,19 @@ mcp.registerTool("model_set", {
 
 mcp.registerTool("list_models", {
   description:
-    "List the models available to a remote peer plus its current model. agent:'agy' lists the " +
-    "Antigravity CLI's models on that machine instead of Pi's registry (plan/173).",
+    "List the models available to a remote peer plus its current model, strength tiers " +
+    "(fast/mid/strong/frontier), UTC windows, and curated AGY models from ~/.pi/piper/models.json. " +
+    "Omit agent for Pi + configured AGY; pass agent:'pi' or agent:'agy' to filter; pass include_all:true to include unconfigured/hidden models.",
   inputSchema: {
     target: z.string().describe("Peer address from list_peers, echoed verbatim"),
-    agent: z.enum(["pi", "agy"]).optional().describe("'agy' for the Antigravity CLI's catalogue on that machine (default: Pi's registry)"),
+    agent: z.enum(["pi", "agy"]).optional().describe("Optional filter: 'pi' or 'agy' (omit for Pi + configured AGY)"),
+    include_all: z.boolean().optional().describe("Include explicitly hidden and unconfigured AGY models (default: false)"),
   },
-}, async ({ target, agent }) => controlRequest(target, { op: "list_models", ...(agent === "agy" ? { agent } : {}) }));
+}, async ({ target, agent, include_all }) => controlRequest(target, {
+  op: "list_models",
+  ...(agent ? { agent } : {}),
+  ...(include_all === true ? { include_all: true } : {}),
+}));
 
 mcp.registerTool("spawn_worktree", {
   description: "Create a git worktree on a remote peer's machine and start a fresh `pi` session there (visible terminal, auto-joins the mesh). Optional model via the standard --model flag. headless:true spawns an invisible transient worker under the Piper supervisor instead of a terminal window (requires the supervisor on the target machine).",
