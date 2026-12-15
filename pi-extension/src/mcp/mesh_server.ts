@@ -35,10 +35,15 @@ import {
   type InboxMessageLike,
 } from "./inbox_state.js";
 import {
-  buildWakeDedupKey,
-  findConversationForInbox,
-  maybeWakeIdleConversationForInbox,
+  pruneDeadConversations,
+  removeConversationsForHost,
 } from "../session/conversation_registry.js";
+import {
+  attemptWakeForInbox,
+  createAgyWakeState,
+  isAgyMcpHost,
+} from "../session/agy_wake.js";
+import { extractRpControl, handleMcpControlEnvelope } from "./control_handler.js";
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
 import { resolveRelayUrl } from "../config.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
@@ -106,60 +111,73 @@ process.on("uncaughtException", (err) => {
 
 let _mesh: MeshNode | null = null;
 let _inboxStatePath: string | null = null;
-let _fallbackWakeTimer: ReturnType<typeof setTimeout> | null = null;
-let _fallbackWakeErrorCount = 0;
+let _wakeTimer: ReturnType<typeof setTimeout> | null = null;
+let _wakeInFlight = false;
+let _wakeErrorCount = 0;
+const _wakeState = createAgyWakeState();
 
-function clearFallbackWakeTimer(): void {
-  if (_fallbackWakeTimer) {
-    clearTimeout(_fallbackWakeTimer);
-    _fallbackWakeTimer = null;
+function clearWakeTimer(): void {
+  if (_wakeTimer) {
+    clearTimeout(_wakeTimer);
+    _wakeTimer = null;
   }
 }
 
-function scheduleFallbackAgentApiWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
+function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
   if (_shuttingDown) return;
-  if (!process.env["ANTIGRAVITY_LS_ADDRESS"] && !process.env["ANTIGRAVITY_AGENTAPI_EXE"]) {
-    return;
-  }
-  clearFallbackWakeTimer();
-  _fallbackWakeTimer = setTimeout(() => {
-    _fallbackWakeTimer = null;
+  if (!isAgyMcpHost(_baseAgentName)) return;
+  clearWakeTimer();
+  _wakeTimer = setTimeout(() => {
+    _wakeTimer = null;
     if (_shuttingDown || inbox.count() === 0) return;
-    try {
-      const states = readUnreadInboxStates([_canonCwd]);
-      const mine = states.find((s) => s.pid === process.pid);
-      if (!mine || mine.unreadCount <= 0) return;
-
-      const woken = maybeWakeIdleConversationForInbox(mine);
-      _fallbackWakeErrorCount = 0;
-      if (woken) return;
-
-      // Reschedule while the conversation still has un-woken unread messages
-      // (e.g. currently `busy`, or a sidecar's `pendingWake` is in flight) so
-      // we recover if the turn ends in `USER_CANCELLED` or the sidecar fails.
-      const conv = findConversationForInbox(mine);
-      if (!conv) return;
-      const lastMsgId =
-        mine.lastMessageId ??
-        (mine.preview.length > 0 ? (mine.preview[mine.preview.length - 1]?.id ?? null) : null);
-      const dedupKey = buildWakeDedupKey(conv.conversationId, lastMsgId, mine.unreadCount);
-      if (conv.lastWokenKey !== dedupKey && inbox.count() > 0 && !_shuttingDown) {
-        scheduleFallbackAgentApiWake(DIRECT_WAKE_BUSY_RETRY_MS);
-      }
-    } catch {
-      // Transient agentapi failure / language server restart: retry up to
-      // MAX_FALLBACK_WAKE_ERROR_RETRIES while messages remain unread.
-      _fallbackWakeErrorCount++;
-      if (
-        _fallbackWakeErrorCount <= MAX_FALLBACK_WAKE_ERROR_RETRIES &&
-        inbox.count() > 0 &&
-        !_shuttingDown
-      ) {
-        scheduleFallbackAgentApiWake(DIRECT_WAKE_BUSY_RETRY_MS);
-      }
+    if (_wakeInFlight) {
+      scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+      return;
     }
+    _wakeInFlight = true;
+    void (async () => {
+      try {
+        const states = readUnreadInboxStates([_canonCwd]);
+        const mine = states.find((s) => s.pid === process.pid);
+        if (!mine || mine.unreadCount <= 0) return;
+
+        const outcome = await attemptWakeForInbox(mine, _wakeState, {
+          isAgyHost: isAgyMcpHost(_baseAgentName),
+          hostPid: process.ppid,
+        });
+        if (outcome.action === "woken" || outcome.action === "already_woken") {
+          _wakeErrorCount = 0;
+          return;
+        }
+        if (outcome.action === "wait_cold_start") {
+          _wakeErrorCount = 0;
+          if (inbox.count() > 0 && !_shuttingDown) scheduleAgyWake(outcome.delayMs);
+          return;
+        }
+        if (outcome.action === "busy_retry") {
+          _wakeErrorCount = 0;
+          if (inbox.count() > 0 && !_shuttingDown) scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+          return;
+        }
+        if (outcome.action === "error_retry") {
+          _wakeErrorCount += 1;
+          logErr(`agy wake attempt ${_wakeErrorCount} failed: ${outcome.detail}`);
+          if (_wakeErrorCount <= MAX_FALLBACK_WAKE_ERROR_RETRIES && inbox.count() > 0 && !_shuttingDown) {
+            scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+          }
+        }
+      } catch (err) {
+        _wakeErrorCount += 1;
+        logErr(`agy wake error (${_wakeErrorCount}): ${err instanceof Error ? err.message : String(err)}`);
+        if (_wakeErrorCount <= MAX_FALLBACK_WAKE_ERROR_RETRIES && inbox.count() > 0 && !_shuttingDown) {
+          scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+        }
+      } finally {
+        _wakeInFlight = false;
+      }
+    })();
   }, delayMs);
-  _fallbackWakeTimer.unref?.();
+  _wakeTimer.unref?.();
 }
 
 function syncInboxState(messages: readonly InboxMessageLike[]): void {
@@ -179,11 +197,13 @@ function syncInboxState(messages: readonly InboxMessageLike[]): void {
   }
   _inboxStatePath = path;
   if (messages.length > 0) {
-    _fallbackWakeErrorCount = 0;
-    scheduleFallbackAgentApiWake();
+    _wakeErrorCount = 0;
+    scheduleAgyWake();
   } else {
-    _fallbackWakeErrorCount = 0;
-    clearFallbackWakeTimer();
+    _wakeErrorCount = 0;
+    _wakeState.lastColdStartWokenKey = null;
+    _wakeState.lastTerminalWakeAt = null;
+    clearWakeTimer();
   }
 }
 
@@ -543,6 +563,18 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
   node.onMessage((env) => {
     if (env.from === "broker" || env.from.endsWith(":broker")) return;
 
+    // Intercept `$rp_control` frames BEFORE conversational inbox delivery so
+    // remote session-control requests (list_models, session_*, model_set, …)
+    // never leak into the user inbox or stall callers on the 30 s timeout.
+    const ctrl = extractRpControl(env.body);
+    if (ctrl) {
+      void handleMcpControlEnvelope(node, env, ctrl, {
+        isAgyHost: isAgyMcpHost(_baseAgentName),
+        allowRemoteSessionControl: loadLocalConfig(_cwd).allow_remote_session_control !== false,
+      });
+      return;
+    }
+
     const msg: InboxMessageLike = {
       from: env.from,
       body: env.body,
@@ -654,6 +686,8 @@ async function tryJoinMesh(): Promise<void> {
 
   try {
     await node.connect();
+    // Prune dead-PID conversation records left over by previous ephemeral runs.
+    pruneDeadConversations();
     // Sidecar sync is last-but-non-throwing; only flip the "up" flags once
     // everything that the join contract needs has succeeded — otherwise the
     // catch below would release the lock while _joined=true suppresses retries.
@@ -698,9 +732,13 @@ function shutdown(): void {
   if (_shuttingDown) return;
   _shuttingDown = true;
   if (_lockRetryTimer) { clearTimeout(_lockRetryTimer); _lockRetryTimer = null; }
-  clearFallbackWakeTimer();
+  clearWakeTimer();
   inbox.close();
   removeInboxState(_inboxStatePath);
+  // Clean up ephemeral conversation records owned by this host (e.g. `agy -p`)
+  // and sweep any stale dead-PID entries.
+  removeConversationsForHost(process.ppid, _canonCwd);
+  pruneDeadConversations();
   try { _lock?.release(); } catch { /* OS frees the UDS lock on exit anyway */ }
   const node = _mesh;
   _mesh = null;

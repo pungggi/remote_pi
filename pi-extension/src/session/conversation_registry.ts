@@ -243,6 +243,84 @@ export function listLiveConversations(): ConversationRecord[] {
 }
 
 /**
+ * Prunes any conversation registry files whose owning `hostPid` is no longer
+ * alive (e.g. after `agy -p` exits or a session crashes). Returns the number
+ * of files removed.
+ */
+export function pruneDeadConversations(): number {
+  const dir = conversationsDir();
+  if (!existsSync(dir)) return 0;
+
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) continue;
+    const fullPath = join(dir, entry);
+    try {
+      const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as Partial<ConversationRecord>;
+      if (typeof parsed.hostPid === "number" && !isProcessAlive(parsed.hostPid)) {
+        removeConversationRecord(fullPath);
+        removed += 1;
+      }
+    } catch {
+      /* ignore malformed or racing temp file */
+    }
+  }
+  return removed;
+}
+
+/**
+ * Removes conversation registry files owned by `hostPid` (optionally scoped to
+ * `workspacePath`). Called during `mesh_server` shutdown when the host `agy`
+ * process exits (for example ephemeral `agy -p` runs), so stale records do not
+ * linger until a future `listLiveConversations()` scan.
+ */
+export function removeConversationsForHost(
+  hostPid: number,
+  workspacePath?: string,
+): number {
+  if (!Number.isInteger(hostPid) || hostPid <= 0) return 0;
+  const dir = conversationsDir();
+  if (!existsSync(dir)) return 0;
+
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+
+  const normWs = workspacePath ? normalizeWorkspacePath(workspacePath) : null;
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) continue;
+    const fullPath = join(dir, entry);
+    try {
+      const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as Partial<ConversationRecord>;
+      if (parsed.hostPid !== hostPid) continue;
+      if (
+        normWs !== null &&
+        typeof parsed.workspacePath === "string" &&
+        normalizeWorkspacePath(parsed.workspacePath) !== normWs
+      ) {
+        continue;
+      }
+      removeConversationRecord(fullPath);
+      removed += 1;
+    } catch {
+      /* ignore malformed or racing file */
+    }
+  }
+  return removed;
+}
+
+/**
  * Finds the active Antigravity conversation corresponding to an inbox record.
  *
  * Matches by canonicalized `workspacePath` AND session host PID (`hostPid === inbox.ppid`)
