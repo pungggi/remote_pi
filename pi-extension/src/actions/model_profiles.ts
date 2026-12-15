@@ -153,7 +153,16 @@ export function loadModelProfiles(filePath: string = modelProfilesPath()): Model
     const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
     if (!raw.trim()) return { models: {}, exists: true };
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { models: {}, exists: true };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      // Valid JSON, wrong shape (an array, a number, null). Logged like a
+      // parse error: the allowlist is active with an empty map, so every AGY
+      // model counts as unconfigured and the cause must be findable.
+      const shape = parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed;
+      console.warn(
+        `[remote-pi] event=model_profiles_invalid path=${filePath} error=expected an object at the root, got ${shape}`,
+      );
+      return { models: {}, exists: true };
+    }
     const root = parsed as Record<string, unknown>;
     const rawModels =
       root["models"] && typeof root["models"] === "object" && !Array.isArray(root["models"])

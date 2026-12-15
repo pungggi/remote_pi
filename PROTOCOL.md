@@ -306,6 +306,50 @@ as before.
 `wt`, `window`, `tmux` or `none`. On a failure the reply is `ok:false` with an
 empty `agents` list and a `message`.
 
+### Model profiles: tiers, windows, and curated AGY (plan/181)
+
+`~/.pi/piper/models.json` on the Pi host gives models a strength tier, an
+optional UTC availability window, tags, and a note. Every field below is
+optional. A peer or app that predates plan/181 ignores it, and a host without
+profiles sends exactly the old shape.
+
+| Field | On | Meaning |
+|---|---|---|
+| `tier` | a model in `models_list` / `rp_control_result` | `fast`, `mid`, `strong`, or `frontier` |
+| `window_utc`, `in_window` | the same | A `"HH-HH"` UTC window (end exclusive, may wrap overnight) and whether it was open when the list was built |
+| `tags`, `note` | the same | Hints from the profile, such as `["coding", "review"]` and a short note |
+| `include_all` | `list_models` and `$rp_control` `list_models` | Also list the models the profile hides |
+| `agent` | `list_models` | `"agy"` asks for AGY models only, `"pi"` for Pi models only |
+| `agy_models`, `agy_available`, `agy_hidden_count` | `models_list` / `rp_control_result` | An agent-tool call without `agent` adds the configured AGY models as a separate list |
+| `pi_hidden_count` | the same | How many Pi models the profile hid |
+
+- **Strongest first.** A list is sorted `frontier` > `strong` > `mid` > `fast` >
+  unranked. Models in the same tier keep their original order.
+- **AGY is an allowlist for agents.** On the agent `list_models` tool, AGY
+  models without a profile entry are left out of the default answer. The
+  hidden count says how many, and `include_all: true` lists them.
+- **The app picker is unchanged.** The mobile app keeps one list per agent and
+  ignores the profile fields. It will read them when it starts to show tiers.
+
+```json
+// Agent tool, no agent named: Pi models plus the configured AGY models
+{ "type": "list_models", "id": "<uuid>" }
+{
+  "type": "models_list", "in_reply_to": "<uuid>",
+  "models": [
+    { "id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash",
+      "provider": "cheapestinference", "tier": "mid", "window_utc": "17-01",
+      "in_window": true, "note": "Flat-rate evening slot" }
+  ],
+  "agy_available": true,
+  "agy_models": [
+    { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)",
+      "provider": "anthropic", "tier": "frontier" }
+  ],
+  "agy_hidden_count": 19
+}
+```
+
 ### Device daemon control (plan/168)
 
 Verbos de reparo para o daemon always-on, roteados pra room `device` como

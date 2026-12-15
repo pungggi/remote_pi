@@ -209,4 +209,21 @@ describe("loadModelProfiles", () => {
       warn.mockRestore();
     }
   });
+
+  test("a wrong-shape file is logged like a corrupt one and keeps the allowlist active", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const arrayFile = join(tempDir, "array.json");
+      writeFileSync(arrayFile, JSON.stringify(["zai/glm-5.4"]), "utf8");
+      expect(loadModelProfiles(arrayFile)).toEqual({ models: {}, exists: true });
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/event=model_profiles_invalid .*got array/);
+
+      const numberFile = join(tempDir, "number.json");
+      writeFileSync(numberFile, "42", "utf8");
+      expect(loadModelProfiles(numberFile)).toEqual({ models: {}, exists: true });
+      expect(String(warn.mock.calls[1]?.[0])).toMatch(/got number/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
