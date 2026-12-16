@@ -15,7 +15,7 @@ export const NOTICE_PREVIEW_CHARS = 100;
 export const NOTICE_MAX_LINES = 3;
 /** Preview length in `mesh_inbox_peek` output: enough to decide. */
 export const PEEK_PREVIEW_CHARS = 160;
-/** Entries `mesh_inbox_peek` prints with a preview. The rest are ids only. */
+/** Entries `mesh_inbox_peek` prints with a preview. The rest are only counted. */
 export const PEEK_MAX_ITEMS = 20;
 
 /** Read-only view of one waiting envelope. `preview` is empty when the caller did not ask for it. */

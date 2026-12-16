@@ -137,7 +137,7 @@ export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void 
 
       const env = controller.take(id);
       if (!env) {
-        const error = controller.waiting() === null
+        const error = controller.waiting(Date.now(), 0, 0) === null
           ? "Inbox is empty: no mesh message is waiting."
           : `No waiting message has id "${id}". Call mesh_inbox_peek for the current ids.`;
         return textResult(error, { taken: false, error } satisfies TakeDetails);

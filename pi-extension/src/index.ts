@@ -159,19 +159,27 @@ function _isPureDataContextMessage(message: unknown): boolean {
  * Plan/182 — the inbox notice for one model call, or null when there is
  * nothing to say: no mesh message waits and no receipt is unread. Reads the
  * delivery controller bound to `pi` without creating one, so an idle session
- * pays one Map lookup. Receipts stay unread until the agent peeks or the turn
- * ends (see the `agent_end` handler), so their line repeats for the rest of
- * a turn instead of flashing by once.
+ * pays one Map lookup. A receipt stays unread until the agent peeks or the
+ * turn ends in which a model call showed it (see the `agent_end` handler),
+ * so its line repeats for the rest of that turn instead of flashing by once.
  */
 function _inboxNoticeFor(pi: ExtensionAPI): InboxNoticeMessage | null {
   const snapshot = ext.meshDelivery
     .find(pi)?.waiting(Date.now(), NOTICE_PREVIEW_CHARS, NOTICE_MAX_LINES);
-  if (snapshot) {
-    return inboxNoticeMessage(formatInboxNotice(snapshot, ext.seenReceipts.unreadCount()));
-  }
-  // A sender learns that its message was read early, even while nothing else waits.
   const unread = ext.seenReceipts.unreadCount();
-  return unread > 0 ? inboxNoticeMessage(formatReceiptNotice(unread)) : null;
+  const shownMessages = unread > 0 ? ext.seenReceipts.unreadMessageCount() : 0;
+  let content: string | null = null;
+  if (snapshot) {
+    content = formatInboxNotice(snapshot, shownMessages);
+  } else if (unread > 0) {
+    // A sender learns that its message was read early, even while nothing else waits.
+    content = formatReceiptNotice(shownMessages);
+  }
+  if (content === null) return null;
+  // What this call renders may be retired when the turn ends. A receipt that
+  // no model call rendered stays unread, so the next turn gets to show it.
+  if (unread > 0) ext.seenReceipts.markShown();
+  return inboxNoticeMessage(content);
 }
 
 function _filterInternalMessagesFromContext<T>(messages: T[] | undefined): T[] {
@@ -605,8 +613,9 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   });
   pi.on("agent_end", (_event, ctx) => {
     // Plan/182 — the receipt line of the inbox notice lasts for one turn: it
-    // repeats on every model call until the agent peeks or the turn ends.
-    ext.seenReceipts.markAllRead();
+    // repeats on every model call until the agent peeks or the turn ends. Only
+    // receipts that a model call showed are retired here.
+    ext.seenReceipts.settleTurn();
     if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onAgentEnd(pi, ctx)); return; }
     flushPendingReceivedImagePreviews();  // empty pre-relay — kept for fidelity
     ext.turnText = "";

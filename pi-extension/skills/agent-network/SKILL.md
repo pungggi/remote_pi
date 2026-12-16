@@ -185,7 +185,7 @@ carries no special delivery semantics.
   model call and may read one message early with `mesh_inbox_take`. Taking a
   message sends you a `seen` receipt.
 - **AGY peer**: nudged at its next tool boundary with the count, the
-  senders, and a preview of up to three messages (#177). It reads with
+  senders, and a preview of up to three messages (plan/182). It reads with
   `get_messages`.
 - **Other MCP peers**: notified by their runtime's channel. They read with
   `get_messages` or `wait_for_message`.
@@ -210,7 +210,7 @@ What to do when an answer is time-critical:
 
 A `seen` receipt means "read early", not "answered". It never starts a turn:
 `mesh_inbox_peek` lists it, and the inbox notice carries one line about it
-until you peek or your turn ends.
+until you peek or the turn in which it was shown ends.
 
 ---
 

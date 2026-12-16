@@ -55,6 +55,43 @@ describe("SeenReceipts (plan/182)", () => {
     expect(receipts.list(10).map((receipt) => receipt.id)).toEqual(["m-2"]);
   });
 
+  test("unreadMessageCount counts messages, not readers", () => {
+    const receipts = new SeenReceipts();
+    receipts.record("m-1", "/w@a", 1);
+    receipts.record("m-1", "/w@b", 2);
+    receipts.record("m-2", "/w@a", 3);
+    expect(receipts.unreadCount()).toBe(3);
+    expect(receipts.unreadMessageCount()).toBe(2);
+    receipts.markAllRead();
+    expect(receipts.unreadMessageCount()).toBe(0);
+  });
+
+  test("the end of a turn retires only receipts that a model call showed", () => {
+    const receipts = new SeenReceipts();
+    receipts.record("m-1", "/w@reader", 1_000);
+    receipts.markShown();
+    // Arrives after the last model call of the turn: never shown.
+    receipts.record("m-2", "/w@reader", 2_000);
+
+    expect(receipts.settleTurn()).toBe(1);
+    expect(receipts.unreadCount()).toBe(1);
+    expect(receipts.list(3_000).map((receipt) => receipt.id)).toEqual(["m-1", "m-2"]);
+
+    // The next turn shows it; the end of that turn retires it.
+    receipts.markShown();
+    expect(receipts.settleTurn()).toBe(1);
+    expect(receipts.unreadCount()).toBe(0);
+    expect(receipts.settleTurn()).toBe(0);
+  });
+
+  test("a receipt shown and then read by peek is not retired twice", () => {
+    const receipts = new SeenReceipts();
+    receipts.record("m-1", "/w@reader", 1_000);
+    receipts.markShown();
+    expect(receipts.markAllRead()).toBe(1);
+    expect(receipts.settleTurn()).toBe(0);
+  });
+
   test("ages never go negative and clear empties everything", () => {
     const receipts = new SeenReceipts();
     receipts.record("m-1", "/w@a", 5_000);

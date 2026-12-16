@@ -134,8 +134,8 @@ taken message with a reserved key, like `$rp_control`, and `re` stays `null`:
 | Means "read early", not "answered" | Only `mesh_inbox_take` sends it. A message read at the end of the recipient's turn sends none. |
 | Never starts a turn | A Pi peer records it and drops it before the inbox. |
 | Not a reply | It settles neither a delegation (plan/180) nor a pending `agent_request`. |
-| Not durable | Kept in memory for the session, newest 50, one entry per message and reader. |
-| Shown until read | `mesh_inbox_peek` lists it. The inbox notice carries one line about it until the agent peeks or its turn ends. |
+| Not durable | Kept in memory per process, newest 50, one entry per message and reader. |
+| Shown until read | `mesh_inbox_peek` lists it. The inbox notice carries one line about it until the agent peeks or the turn in which it was shown ends. |
 
 - **Old Pi peers** (before plan/182) deliver the small JSON body as an
   ordinary message at their next turn. Because `re` is `null`, they neither

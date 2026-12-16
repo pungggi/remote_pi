@@ -1457,13 +1457,15 @@ describe("agent-network mesh delivery", () => {
       // Empty inbox, no receipt: nothing.
       expect(notices(a)).toEqual(history);
 
-      // Empty inbox, one unread receipt: one line, on every call of the turn.
+      // Empty inbox, unread receipts from two readers of one message: one
+      // line about one message, on every call of the turn.
       ext.seenReceipts.record(N1, "/work/repo/worker", Date.now());
+      ext.seenReceipts.record(N1, "/work/repo/reviewer", Date.now());
       expect(notices(a)).toHaveLength(2);
       expect(lastNotice(a)).toBe(
         "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
       );
-      expect(ext.seenReceipts.unreadCount()).toBe(1);
+      expect(ext.seenReceipts.unreadCount()).toBe(2);
       expect(notices(a)).toHaveLength(2);
 
       // With a waiting message the receipt rides along.
@@ -1476,8 +1478,12 @@ describe("agent-network mesh delivery", () => {
       ext.seenReceipts.markAllRead();
       expect(lastNotice(a)).not.toContain("Seen by");
 
-      // The end of the turn clears them too.
+      // The end of the turn retires only what a model call showed. A receipt
+      // that arrived after the last call stays unread and is shown next turn.
       ext.seenReceipts.record(N3, "/work/repo/worker", Date.now());
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      expect(ext.seenReceipts.unreadCount()).toBe(1);
+      expect(lastNotice(a)).toContain("Seen by its recipient: 1 of your messages");
       a.handler("agent_end")({ type: "agent_end" }, aCtx);
       expect(ext.seenReceipts.unreadCount()).toBe(0);
     });

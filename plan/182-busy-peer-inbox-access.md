@@ -234,8 +234,10 @@ blackboard file (F), the full receipt chain (`handled`, `message_status`,
 
 ## Risks and limits
 
-- **Cost of the notice**: at most about 120 tokens per model call, and only
-  while messages wait.
+- **Cost of the notice**: up to three lines with id and preview, about 300
+  tokens in the worst case with long addresses (about 130 for one message),
+  and only while messages wait. While a receipt is unread, one short sentence
+  is added, also when nothing waits.
 - **Long generations are not interrupted.** The notice shows at the next
   model call, the same limit steer has.
 - **Receipts can be forged.** They are informational only.
@@ -268,7 +270,9 @@ silently.
    every model call until the agent peeks or the turn ends, and it is a
    notice of its own while the inbox is empty. Reason: shown once, it was
    gone before a stateless model could act on it, and a sender's inbox is
-   usually empty.
+   usually empty. Only a receipt that a model call showed is retired at the
+   end of the turn. One that arrived after the last model call is shown in
+   the next turn.
 3. **Bounds**: `mesh_inbox_peek` prints at most 20 messages with a preview.
    The notice and the FIFO compute previews only for what they show.
 
