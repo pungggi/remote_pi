@@ -137,6 +137,14 @@ try {
   "stub relay-health server up: $stubUp"
   if (-not $stubUp) { 'ABORT: no copy was started'; $script:failed += 1; throw 'abort' }
 
+  # --- The real console pattern, checked as text: the shortcut's console yes, a hand-typed or foreign command no ---
+  'Console pattern (text check against the script default)'
+  $consolePattern = [regex]::Match($src, '(?m)^\$StrataConsolePattern\s*=\s*''([^'']+)''').Groups[1].Value
+  Expect 'the default pattern is found in the script' ($consolePattern.Length -gt 0)
+  Expect 'it matches the console the shortcut opens (cmd /k "D:\Strata\start-180k.cmd")' ('C:\Windows\System32\cmd.exe /k "D:\Strata\start-180k.cmd"' -match $consolePattern)
+  Expect 'it does not match a hand-typed cmd /c start-180k.cmd' (-not ('C:\Windows\System32\cmd.exe /c start-180k.cmd' -match $consolePattern))
+  Expect 'it does not match another script of the same prefix' (-not ('C:\Windows\System32\cmd.exe /k "D:\Strata\start-180k.cmd.bak"' -match $consolePattern))
+
   # --- Case A: server down, no process -> one start, cooldown holds ---
   'Case A: health fails, no process -> one start, cooldown holds'
   # A cycle takes about 5 s here (the pipe probe of a missing supervisor
@@ -166,7 +174,7 @@ try {
   # --- Case G: the cap on starts without an answer ---
   'Case G: starts in a row are capped, and health returns lifts the cap'
   Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
-  $g = Make-Copy 'g' @{ StrataCooldownSec = '4'; StrataMaxStarts = '2'; StrataHealthUrl = "'http://127.0.0.1:18097/v1/models'" } 14
+  $g = Make-Copy 'g' @{ StrataCooldownSec = '4'; StrataMaxStarts = '2'; StrataHealthUrl = "'http://127.0.0.1:18097/v1/models'" } 40
   Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $g + '"') | Out-Null
   Start-Sleep -Seconds 26
   $gLog1 = @(Get-Content -LiteralPath (Join-Path $tmp 'g.log') -ErrorAction SilentlyContinue)
@@ -175,11 +183,18 @@ try {
   $stub2 = Start-Stub 18097
   $started += $stub2
   Start-Sleep -Seconds 14
+  $gMid = @(Get-Content -LiteralPath (Join-Path $tmp 'g.log') -ErrorAction SilentlyContinue)
+  Expect 'health OK is reported once the stub answers' (@($gMid | Where-Object { $_ -match 'strata=OK' }).Count -ge 1)
+  # Health gone again: the cap lifts with health, so two more starts and a
+  # SECOND give-up line (the log promises "until health OK").
+  Stop-Process -Id $stub2.Id -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 34
   $gMine = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like ('*' + $g + '*') })
   foreach ($m in $gMine) { Stop-Process -Id $m.ProcessId -Force -ErrorAction SilentlyContinue }
   $gLog = Log-Of 'g'
-  $gLog | Where-Object { $_ -match 'strata' } | ForEach-Object { '    ' + $_ }
-  Expect 'health OK is reported once the stub answers' (@($gLog | Where-Object { $_ -match 'strata=OK' }).Count -ge 1)
+  $gLog | Where-Object { $_ -match 'strata: ' } | ForEach-Object { '    ' + $_ }
+  Expect 'after health returned the cap starts over: two more starts' ((Count-Starts) -eq 4)
+  Expect 'the second give-up is announced again' (@($gLog | Where-Object { $_ -match '2 Starts ohne Antwort' }).Count -eq 2)
   Start-Sleep -Seconds 2
 
   # --- Case D: health comes back while the copy waits with a process present ---

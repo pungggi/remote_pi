@@ -34,7 +34,9 @@ hook in the extension, autostart of Strata at login.
    watchdog does not start again, so a slow load never becomes a start loop.
    Five starts in a row without a healthy answer end the trying until
    health returns, so a missing shortcut cannot open a window every three
-   minutes forever.
+   minutes forever. This cap covers starts without a process only: a
+   present but silent server is replaced again and again (decision 3),
+   its console closed each time.
 3. **Process but silent: the port tells loading from busy.** Both parts of
    a launch count as present: the server (`serve.server --port 8080`) and
    its runtime host (`strata_control.runtime --host launch-…` of this
@@ -43,8 +45,12 @@ hook in the extension, autostart of Strata at login.
    a listener that does not answer it is busy with a long request, or
    wedged: `$StrataMaxFailBusy` cycles (60, about thirty minutes), because a
    running request must not be cut short. Then the whole tree goes (host
-   with server) together with the console the shortcut opened, and it
-   starts again.
+   with server) together with the console the shortcut opened (matched on
+   `cmd /k …start-180k.cmd` at the end of the command line), and it starts
+   again.
+   Live check of 2026-12-16: the server opens its port only once the model
+   is loaded (port closed with both processes up, open and loaded 40 s
+   later), so a loading server is always under the shorter limit.
 4. **The test runs copies.** A copy of the script runs under another mutex
    name, with its own log and cycle limit, and cut off from this host:
    relay and supervisor paths point to nothing, the supervisor pipe and
@@ -94,3 +100,7 @@ hook in the extension, autostart of Strata at login.
   5).
 - **The pattern is host specific.** Another machine needs its own shortcut
   and process pattern, like the other paths in the script.
+- **An elevated server can hide.** A process started with higher rights may
+  not show its command line to the watchdog and then reads as absent, which
+  can lead to a second start after the cooldown. The shortcut is not
+  started elevated, so this does not happen today.

@@ -44,7 +44,9 @@
 #     same console as a double click), then keep hands off for
 #     $StrataCooldownSec so a slow start never becomes a start loop.
 #     $StrataMaxStarts starts in a row without an answer end the trying
-#     until health returns.
+#     until health returns. This cap covers starts WITHOUT a process (a
+#     missing or failing start); a present but silent server is replaced
+#     again and again, its console closed each time.
 #   - PROCESS BUT SILENT -> a loading server has no listener yet and gets
 #     $StrataMaxFail cycles (about 10 min after the cooldown); a server
 #     whose port still accepts connections is busy or wedged and gets
@@ -76,7 +78,7 @@ $StrataHealthUrl   = 'http://127.0.0.1:8080/v1/models'
 $StrataHost        = '127.0.0.1'
 $StrataPort        = 8080
 $StrataStartLnk    = 'C:\Users\Alessandro\Desktop\Strata Qwen4-35B 180K - Start.lnk'
-$StrataConsolePattern = 'start-180k'   # the cmd /k console the shortcut opened
+$StrataConsolePattern = '/k\s+"?[^"]*\\start-180k\.cmd"?\s*$'   # the cmd /k console the shortcut opened, anchored to the end of the command line
 # Both parts of THIS launch count as present: the server (serve.server
 # --port 8080) and its runtime host (strata_control.runtime --host
 # launch-rx-9070-…). A host whose server is still loading or restarting must
@@ -85,7 +87,7 @@ $StrataProcPattern = 'serve\.server.*--port\s+8080|strata_control\.runtime.*--ho
 $StrataMaxFail     = 20    # cycles with a process and no listener: about 10 min after the cooldown, then kill + start
 $StrataMaxFailBusy = 60    # cycles with a process whose port still accepts: about 30 min (a long request must finish)
 $StrataCooldownSec = 180   # min seconds between two starts (the model loads for about two)
-$StrataMaxStarts   = 5     # starts in a row without a healthy answer, then no more starts until health returns
+$StrataMaxStarts   = 5     # starts WITHOUT a process in a row without a healthy answer, then no more starts until health returns
 # Test hooks: a test copy overrides these (bogus pipe, nothing-matching
 # pattern, a cycle limit) next to the relay and supervisor paths above.
 $SupPipeName       = ''    # '' = remote-pi-supervisor-<user>
@@ -338,6 +340,8 @@ while ($true) {
   if ($strataOk) {
     $failStrata = 0
     $strataStarts = 0
+    # A later give-up must be announced again: the log promises "until health OK".
+    $script:strataGaveUp = $false
   }
   elseif (((Get-Date) - $lastStrataStart).TotalSeconds -lt $StrataCooldownSec) {
     $strataTxt = 'start'   # just started: the model is loading, do not start again
