@@ -36,15 +36,24 @@
 #
 # Plan/185 — third watch: the local model server (Strata on 127.0.0.1:8080).
 # The device daemon answers with a local model, so a dead server means a
-# silent daemon. Rules:
+# silent daemon. Rules (owner, 2026-12-16: always keep it alive; there is
+# no pause, the Stop shortcut is overruled within one cycle):
 #   - HEALTH-FIRST, like the relay: while /v1/models answers, nothing is
 #     started, whatever the process list says.
 #   - NO PROCESS -> start once through the owner's shortcut (it opens the
 #     same console as a double click), then keep hands off for
 #     $StrataCooldownSec so a slow start never becomes a start loop.
-#   - PROCESS BUT SILENT -> the model may still be loading; after
-#     $StrataMaxFail cycles (10 min) kill it and start again.
-#   - A watchdog test runs under another mutex name ($MutexName).
+#     $StrataMaxStarts starts in a row without an answer end the trying
+#     until health returns.
+#   - PROCESS BUT SILENT -> a loading server has no listener yet and gets
+#     $StrataMaxFail cycles (about 10 min after the cooldown); a server
+#     whose port still accepts connections is busy or wedged and gets
+#     $StrataMaxFailBusy (about 30 min), because a long request must not be
+#     cut short. Then the whole tree goes (runtime host with its server)
+#     and the console the shortcut opened, and it starts again.
+#   - A watchdog test runs copies under other mutex names with its own
+#     relay and supervisor paths, pipe and process pattern ($SupPipeName,
+#     $SupProcPattern, $MaxCycles).
 $ErrorActionPreference = 'Continue'
 
 # ── Config ────────────────────────────────────────────────────────────────
@@ -64,14 +73,25 @@ $StaleSec         = 300   # daemon heartbeats every 60 s; 5 min = 5 missed ticks
 $BounceCooldownSec = 600   # min seconds between supervisor bounces
 # Plan/185 — local model server (Strata) for the device daemon
 $StrataHealthUrl   = 'http://127.0.0.1:8080/v1/models'
+$StrataHost        = '127.0.0.1'
+$StrataPort        = 8080
 $StrataStartLnk    = 'C:\Users\Alessandro\Desktop\Strata Qwen4-35B 180K - Start.lnk'
-# Both parts of a launch count as present: the server (serve.server --port 8080)
-# and its runtime host (strata_control.runtime --host launch-…). A host whose
-# server is still loading or restarting must not get a second launch.
-$StrataProcPattern = 'serve\.server.*--port\s+8080|strata_control\.runtime.*--host launch-'
-$StrataMaxFail     = 20    # 20 x 30 s = 10 min to load the model, then kill + start
+$StrataConsolePattern = 'start-180k'   # the cmd /k console the shortcut opened
+# Both parts of THIS launch count as present: the server (serve.server
+# --port 8080) and its runtime host (strata_control.runtime --host
+# launch-rx-9070-…). A host whose server is still loading or restarting must
+# not get a second launch; a launch on another port is not ours.
+$StrataProcPattern = 'serve\.server.*--port\s+8080|strata_control\.runtime.*--host launch-rx-9070-ud-q4_k_xl-180k'
+$StrataMaxFail     = 20    # cycles with a process and no listener: about 10 min after the cooldown, then kill + start
+$StrataMaxFailBusy = 60    # cycles with a process whose port still accepts: about 30 min (a long request must finish)
 $StrataCooldownSec = 180   # min seconds between two starts (the model loads for about two)
-$MutexName         = 'Local\PiperWatchdog'   # a test run uses another name
+$StrataMaxStarts   = 5     # starts in a row without a healthy answer, then no more starts until health returns
+# Test hooks: a test copy overrides these (bogus pipe, nothing-matching
+# pattern, a cycle limit) next to the relay and supervisor paths above.
+$SupPipeName       = ''    # '' = remote-pi-supervisor-<user>
+$SupProcPattern    = 'supervisord\.js'
+$MaxCycles         = 0     # 0 = run forever
+$MutexName         = 'Local\PiperWatchdog'
 
 function Log([string]$msg) {
   $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
@@ -111,7 +131,7 @@ function Invoke-SupervisorStatus {
   # $null when unreachable / wedged / malformed — callers use it BOTH as
   # the liveness proof AND as the source of the device child pid.
   $user = ($env:USERNAME -replace '[^A-Za-z0-9_.-]', '_')
-  $pipeName = "remote-pi-supervisor-$user"
+  $pipeName = if ($SupPipeName) { $SupPipeName } else { "remote-pi-supervisor-$user" }
   $client = $null
   try {
     $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
@@ -135,7 +155,7 @@ function Get-SupervisorProcess {
   # node running dist/bin/supervisord.js — matched by command line, the
   # process name alone (node.exe) is ambiguous on this host.
   Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'supervisord\.js' }
+    Where-Object { $_.CommandLine -match $SupProcPattern }
 }
 function Stop-Supervisor {
   Get-SupervisorProcess | ForEach-Object {
@@ -171,10 +191,41 @@ function Test-Strata {
   } catch { return $false }
 }
 function Get-StrataProcess {
-  # The server is a python interpreter started with `-m serve.server`; the
-  # process name alone (python.exe) is ambiguous on this host.
+  # The server is a python interpreter started with `-m serve.server`, under a
+  # runtime host started with `-m strata_control.runtime`; the process name
+  # alone (python.exe) is ambiguous on this host.
   Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match $StrataProcPattern }
+}
+function Test-StrataPortOpen {
+  # A listener that accepts a connection means the server process is up (busy
+  # or wedged); no listener means it is still loading or gone. Decides which
+  # limit applies, so a long request is never cut short.
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $ar = $client.BeginConnect($StrataHost, $StrataPort, $null, $null)
+    if (-not $ar.AsyncWaitHandle.WaitOne(1000)) { return $false }
+    $client.EndConnect($ar)
+    return $true
+  } catch { return $false } finally { try { $client.Close() } catch { } }
+}
+function Stop-Strata {
+  # The runtime host owns the server process: its tree goes first (taskkill
+  # /T takes the children), then a server that survived on its own, then the
+  # console the shortcut opened (cmd /k), so consoles do not pile up.
+  $procs = @(Get-StrataProcess)
+  $order = @($procs | Where-Object { $_.CommandLine -match 'strata_control\.runtime' }) +
+           @($procs | Where-Object { $_.CommandLine -notmatch 'strata_control\.runtime' })
+  foreach ($p in $order) {
+    if (-not (Get-CimInstance Win32_Process -Filter ("ProcessId=" + $p.ProcessId) -ErrorAction SilentlyContinue)) { continue }
+    Log "strata: kill tree pid=$($p.ProcessId)"
+    $null = & taskkill.exe /PID $p.ProcessId /T /F 2>&1
+  }
+  Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match $StrataConsolePattern } | ForEach-Object {
+      Log "strata: close console pid=$($_.ProcessId)"
+      $null = & taskkill.exe /PID $_.ProcessId /T /F 2>&1
+    }
 }
 function Start-Strata {
   # The owner's shortcut: cmd /k D:\Strata\start-180k.cmd, a visible console
@@ -194,6 +245,8 @@ $failSup   = 0
 $lastBounce = [datetime]::MinValue   # plan/168 — staleness-bounce rate limit
 $failStrata = 0                     # plan/185 — health fails while the process exists
 $lastStrataStart = [datetime]::MinValue
+$strataStarts = 0                    # plan/185 — starts in a row without a healthy answer
+$cycle = 0                           # plan/185 — a test copy stops after $MaxCycles
 Log "watchdog gestartet (pid=$PID; alle ${IntervalSec}s; restart nach $MaxFail fails)"
 
 while ($true) {
@@ -277,37 +330,50 @@ while ($true) {
 
   # ── Strata / local model (plan/185) ──
   # Health-first: an answering server is left alone. Without a process the
-  # shortcut is used once and then hands stay off for the cooldown. A
-  # process that stays silent gets $StrataMaxFail cycles to load the model.
+  # shortcut is used once and then hands stay off for the cooldown. With a
+  # process, the port tells loading (no listener) from busy (listener, slow
+  # answer); each has its own limit before the tree is replaced.
   $strataOk = Test-Strata
   $strataTxt = 'OK'
   if ($strataOk) {
     $failStrata = 0
+    $strataStarts = 0
   }
   elseif (((Get-Date) - $lastStrataStart).TotalSeconds -lt $StrataCooldownSec) {
     $strataTxt = 'start'   # just started: the model is loading, do not start again
   }
   elseif (-not (Get-StrataProcess)) {
-    Log 'strata: health FAIL + Prozess fehlt -> starte (plan/185)'
-    $null = Start-Strata
-    $lastStrataStart = Get-Date
-    $failStrata = 0
     $strataTxt = 'FAIL'
+    if ($strataStarts -ge $StrataMaxStarts) {
+      if (-not $script:strataGaveUp) {
+        Log "strata: $StrataMaxStarts Starts ohne Antwort -> keine weiteren Starts, bis health OK ist"
+        $script:strataGaveUp = $true
+      }
+    } else {
+      Log ('strata: health FAIL + Prozess fehlt -> starte ({0}/{1}) (plan/185)' -f ($strataStarts + 1), $StrataMaxStarts)
+      $null = Start-Strata
+      $lastStrataStart = Get-Date
+      $failStrata = 0
+      $strataStarts += 1
+    }
   }
   else {
+    $portOpen = Test-StrataPortOpen
+    $limit = if ($portOpen) { $StrataMaxFailBusy } else { $StrataMaxFail }
+    $strataTxt = if ($portOpen) { 'busy' } else { 'FAIL' }
     $failStrata++
-    $strataTxt = 'FAIL'
-    if ($failStrata -eq 1) { Log "strata: health FAIL, Prozess da (Modell laedt? wartet bis $StrataMaxFail Zyklen)" }
-    if ($failStrata -ge $StrataMaxFail) {
+    if ($failStrata -eq 1) {
+      Log ('strata: health FAIL, Prozess da ({0}), wartet bis {1} Zyklen' -f `
+        $(if ($portOpen) { 'Port offen, keine Antwort: beschaeftigt oder wedged' } else { 'kein Listener: Modell laedt?' }), $limit)
+    }
+    if ($failStrata -ge $limit) {
       Log "strata: $failStrata fails mit Prozess -> kill + restart (plan/185)"
-      Get-StrataProcess | ForEach-Object {
-        Log "strata: kill python pid=$($_.ProcessId)"
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-      }
+      Stop-Strata
       Start-Sleep -Seconds 2
       $null = Start-Strata
       $lastStrataStart = Get-Date
       $failStrata = 0
+      $strataStarts += 1
       $strataTxt = 'start'
     }
   }
@@ -320,4 +386,9 @@ while ($true) {
     $(if ($supOk) { 'OK' } else { 'FAIL' }), $devAgeTxt, $strataTxt)
 
   Start-Sleep -Seconds $IntervalSec
+  $cycle++
+  if ($MaxCycles -gt 0 -and $cycle -ge $MaxCycles) {
+    Log "watchdog: $MaxCycles Zyklen erreicht -> exit (Test)"
+    break
+  }
 }
