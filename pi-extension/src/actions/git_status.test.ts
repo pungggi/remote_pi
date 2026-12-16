@@ -3,6 +3,7 @@ import {
   getGitStatusSnapshot,
   mainRepositoryRoot,
   repositoryLabel,
+  resolveMainRepositoryRoot,
 } from "./git_status.js";
 import type { GitRunner } from "./git_status.js";
 
@@ -135,5 +136,17 @@ describe("mainRepositoryRoot", () => {
       mainRepositoryRoot("/src/repo/sub", "/src/repo/.git/modules/sub"),
     ).toBe("/src/repo/sub");
     expect(mainRepositoryRoot(null, null)).toBeNull();
+  });
+
+  test("resolveMainRepositoryRoot queries toplevel and common-dir", async () => {
+    const calls: string[][] = [];
+    const run: GitRunner = async (_cwd, args) => {
+      calls.push(args);
+      if (args.includes("--show-toplevel")) return "/w/repo-wt\n";
+      if (args.includes("--git-common-dir")) return "/src/repo/.git\n";
+      throw new Error(`unexpected: ${args.join(" ")}`);
+    };
+    expect(await resolveMainRepositoryRoot("/w/repo-wt", run)).toBe("/src/repo");
+    expect(calls).toHaveLength(2);
   });
 });

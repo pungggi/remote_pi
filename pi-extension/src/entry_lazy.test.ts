@@ -10,6 +10,8 @@
  * load when the last test explicitly commands it.
  */
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -127,6 +129,10 @@ describe("thin-entry lazy boundary (plan/143)", () => {
     // session_shutdown with nothing live tears down inline.
     expect((handlers.get("session_shutdown")!({} as never, fakeCtx as never) as Promise<void>)).toBeInstanceOf(Promise);
     expect(ext.disposed).toBe(true);
+
+    // Plan/184 — a session that never calls the blackboard tools creates no board dir or file.
+    const bbDir = join(process.env["REMOTE_PI_HOME"]!, ".pi", "piper", "blackboard");
+    expect(existsSync(bbDir)).toBe(false);
 
     expect(harness.count).toBe(0);
   });

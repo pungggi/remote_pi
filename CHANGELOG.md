@@ -16,6 +16,14 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Project blackboard for Pi sessions (plan/184 PR1, pi-extension)**:
+  adds a machine-local, per-project shared board (`~/.pi/piper/blackboard/<repo>-<hash>.json`,
+  shared across all worktrees of the main git repository, or per working
+  directory outside git) with locked read-modify-write + atomic rename, 200
+  entries / 4000-char text / 64-char key & topic limits, and three Pi tools
+  (`blackboard_read`, `blackboard_put`, `blackboard_update` for
+  `claim`/`release`/`done`/`reopen`/`remove`). The `agent-network` skill now
+  documents the tools and usage rules.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
