@@ -5733,6 +5733,7 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     ext.meshNode === null
   );
 
+  let stopQueuePresence: (() => void) | null = null;
   try {
     const assigned = await peer.connect();
     // The candidate stays local until connect resolves. Shutdown, stop, or a
@@ -5748,11 +5749,13 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // any turn-state or queue change that landed while `peer.connect()` was pending.
     const queuePublisher = throttleLatest((depth: number) => peer.updateMeta({ queue: depth }));
     const unsubscribeQueue = joinedOwner?.onDepthChange(queuePublisher.push);
-    ext.stopQueuePresence?.();
-    ext.stopQueuePresence = () => {
+    const stopOwnQueuePresence = (): void => {
       unsubscribeQueue?.();
       queuePublisher.dispose();
     };
+    stopQueuePresence = stopOwnQueuePresence;
+    ext.stopQueuePresence?.();
+    ext.stopQueuePresence = stopOwnQueuePresence;
     peer.updateMeta({
       busy: ext.agentRunActive,
       ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
@@ -5796,6 +5799,14 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // again from `_cmdStart`).
     _attachBridgeIfReady();
   } catch (err) {
+    // Detach only this candidate's own queue subscription (if the try threw
+    // after subscribing); a late pre-connect failure must not clear a newer
+    // candidate's live `ext.stopQueuePresence`.
+    if (stopQueuePresence) {
+      stopQueuePresence();
+      if (ext.stopQueuePresence === stopQueuePresence) ext.stopQueuePresence = null;
+      stopQueuePresence = null;
+    }
     // Close on every failure path, not just the superseded one. A failed leader
     // election leaves this MeshNode owning the broker socket, so skipping close
     // would keep an idle session brokering the machine's mesh while it reports
