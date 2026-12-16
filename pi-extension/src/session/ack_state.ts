@@ -1,4 +1,5 @@
 import { formatAge } from "./inbox_text.js";
+import { isValidBusySince, isValidQueueDepth } from "./peer_limits.js";
 
 /**
  * Plan/182 — what the sender's tool text says about the target's load, from
@@ -35,6 +36,21 @@ function nothingOrUnknown(queue: number | undefined): string | null {
 }
 
 /**
+ * The ACK's presence fields reduced to the well-formed ones, with the rules
+ * the wire parser applies (`asAckBody`): `busy` is a boolean, `busy_since` a
+ * positive safe integer and only while busy, `queue` a safe integer of zero or
+ * more. The sentence and the raw tail both read this, so they cannot disagree
+ * on a malformed field.
+ */
+function validPresence(ack: AckPresence): AckPresence {
+  return {
+    ...(typeof ack.busy === "boolean" ? { busy: ack.busy } : {}),
+    ...(ack.busy === true && isValidBusySince(ack.busy_since) ? { busy_since: ack.busy_since } : {}),
+    ...(isValidQueueDepth(ack.queue) ? { queue: ack.queue } : {}),
+  };
+}
+
+/**
  * What to tell the sender about a delivered message. Never null: an idle
  * target with an empty inbox is said out loud, because the bare text cannot be
  * told apart from a target that published nothing.
@@ -43,19 +59,20 @@ export function describePeerLoad(
   ack: AckPresence,
   now: number = Date.now(),
 ): PeerLoadNote {
-  const waiting = ack.queue !== undefined && ack.queue > 0 ? queuedAhead(ack.queue) : null;
+  const { busy, busy_since: busySince, queue } = validPresence(ack);
+  const waiting = queue !== undefined && queue > 0 ? queuedAhead(queue) : null;
 
-  if (ack.busy === true) {
-    const since = ack.busy_since !== undefined
-      ? `peer busy since ${formatAge(Math.max(0, now - ack.busy_since))}`
+  if (busy === true) {
+    const since = busySince !== undefined
+      ? `peer busy since ${formatAge(Math.max(0, now - busySince))}`
       : "peer busy";
     // A busy peer with an empty inbox still reads this one only after its
     // turn, so the empty queue is part of the answer rather than silence.
-    const ahead = waiting ?? nothingOrUnknown(ack.queue);
+    const ahead = waiting ?? nothingOrUnknown(queue);
     return { known: true, text: ahead ? `${since}, ${ahead}` : since };
   }
-  if (ack.busy === false) {
-    const ahead = waiting ?? nothingOrUnknown(ack.queue);
+  if (busy === false) {
+    const ahead = waiting ?? nothingOrUnknown(queue);
     return { known: true, text: ahead ? `peer idle, ${ahead}` : "peer idle" };
   }
   return {
@@ -67,17 +84,15 @@ export function describePeerLoad(
 /**
  * The ACK's presence fields exactly as delivered, for a model that wants the
  * numbers and not the phrase: ` [busy=true busy_since=1734000000000 queue=2]`.
- * Only fields the ACK carried are listed; empty when it carried none.
+ * Only well-formed fields are listed (see `validPresence`); empty when the
+ * ACK carried none.
  */
 export function rawPresence(ack: AckPresence): string {
+  const { busy, busy_since: busySince, queue } = validPresence(ack);
   const parts: string[] = [];
-  if (typeof ack.busy === "boolean") parts.push(`busy=${ack.busy}`);
-  if (typeof ack.busy_since === "number" && Number.isFinite(ack.busy_since)) {
-    parts.push(`busy_since=${ack.busy_since}`);
-  }
-  if (typeof ack.queue === "number" && Number.isFinite(ack.queue)) {
-    parts.push(`queue=${ack.queue}`);
-  }
+  if (busy !== undefined) parts.push(`busy=${busy}`);
+  if (busySince !== undefined) parts.push(`busy_since=${busySince}`);
+  if (queue !== undefined) parts.push(`queue=${queue}`);
   return parts.length > 0 ? ` [${parts.join(" ")}]` : "";
 }
 

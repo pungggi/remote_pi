@@ -63,6 +63,23 @@ describe("agent_send ACK presence (plan/182 PR2)", () => {
     for (const key of ["busy", "busy_since", "queue"]) expect(details).not.toHaveProperty(key);
   });
 
+  test("partial presence keeps the caveat and still shows the queue", async () => {
+    const { text, details } = await agentSend({ status: "received", id: "i", target: "backend", queue: 2 })();
+    expect(text).toBe(`${BARE} (busy state unknown, 2 queued ahead of yours) [queue=2]`);
+    expect(details).toMatchObject({ queue: 2 });
+    expect(details).not.toHaveProperty("busy");
+  });
+
+  test("the re= suffix and the re round trip survive the idle and unknown forms", async () => {
+    const idle = await agentSend({ status: "received", id: "i", target: "backend", busy: false, queue: 1 })("re-9");
+    expect(idle.text).toBe(
+      'Delivered to "backend" (re=re-9) — peer idle, 1 queued ahead of yours. [busy=false queue=1]',
+    );
+    expect(idle.details).toMatchObject({ status: "received", ok: true });
+    const unknown = await agentSend({ status: "received", id: "i", target: "backend", queue: 0 })("re-9");
+    expect(unknown.text).toBe(`${BARE.replace('"backend"', '"backend" (re=re-9)')} (busy state unknown) [queue=0]`);
+  });
+
   test("received is never turned into a failure by the presence fields", async () => {
     const busy = await agentSend({ status: "received", id: "i", target: "backend", busy: true, queue: 9 })();
     expect(busy.details).toMatchObject({ status: "received", ok: true });

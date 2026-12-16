@@ -42,5 +42,10 @@ describe("formatMeshAckResult", () => {
     const unknown = formatMeshAckResult("backend", { status: "received", id: "id", target: "backend" });
     expect(resultText(unknown)).toBe("Delivered to backend (busy state unknown)");
     expect(unknown.isError).toBeUndefined();
+
+    const partial = formatMeshAckResult("backend", { status: "received", id: "id", target: "backend", queue: 2 });
+    expect(resultText(partial)).toBe("Delivered to backend (busy state unknown, 2 queued ahead of yours) [queue=2]");
+    const idleNoQueue = formatMeshAckResult("backend", { status: "received", id: "id", target: "backend", busy: false });
+    expect(resultText(idleNoQueue)).toBe("Delivered to backend — peer idle. [busy=false]");
   });
 });
