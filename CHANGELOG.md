@@ -22,6 +22,13 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   was no longer alive, `removed-on-shutdown` when the host exited. A line
   carries the process, the conversation, its last sign of life and the
   moment the record went. Before, a session that ended left no trace.
+- **Watchdog dispatches the review sweep inside the slot** (plan/186,
+  pi-extension script). GitHub delivers the schedule of `pungggi/ai-review`
+  about once a day at a random hour, so `piper-watchdog.ps1` now dispatches
+  the central sweep itself: inside 16:00 to 00:00 UTC, once per quarter
+  hour, never while the previous run is still going. The heartbeat line
+  ends with `sweep=off|idle|sent|done|running`, or `FAIL*n`/`gh?*n` with the
+  number of failed attempts in that quarter hour.
 - **Watchdog keeps the local model server up** (plan/185, pi-extension
   script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
   every cycle and starts it through the owner's shortcut when no process is
