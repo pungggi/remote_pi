@@ -423,6 +423,10 @@ function buildPreviewEntries(orderedItems) {
   return entries;
 }
 
+function isLeadUrgent(entries, orderedItems) {
+  return entries.length > 0 ? entries[0].urgent : orderedItems[0]?.urgent === true;
+}
+
 /**
  * The nudge with its preview block. A block that would push the nudge past
  * the size cap loses its last lines first; without any it is the plain text.
@@ -432,9 +436,7 @@ function buildPreviewEntries(orderedItems) {
  */
 function buildPreInvocationNudge(prefixText, callToAction, orderedItems) {
   const entries = buildPreviewEntries(orderedItems);
-  const leadIsUrgent =
-    entries.length > 0 ? entries[0].urgent : orderedItems[0]?.urgent === true;
-  const baseText = `${leadIsUrgent ? "URGENT — " : "📨 "}${prefixText}`;
+  const baseText = `${isLeadUrgent(entries, orderedItems) ? "URGENT — " : "📨 "}${prefixText}`;
   let lines = entries.map((e) => e.line);
   while (lines.length > 0) {
     const text = `${baseText}\nPreview:\n${lines.join("\n")}\n${callToAction}`;
@@ -499,8 +501,10 @@ async function main() {
     `[remote-pi mesh] You have ${total} unread mesh message(s) waiting${fromPart}.`;
   const callToAction =
     "Call `get_messages` on the `remote-pi-mesh` MCP server now to read and handle them.";
-  // The Stop path keeps the count and the senders, without content.
-  const msgText = `📨 ${coreText} ${callToAction}`;
+  // The Stop path keeps the count and the senders, without content, while
+  // sharing the URGENT lead marker when an urgent message leads the queue.
+  const leadUrgent = isLeadUrgent(buildPreviewEntries(ordered), ordered);
+  const msgText = `${leadUrgent ? "URGENT — " : "📨 "}${coreText} ${callToAction}`;
   const wokenKey = conversationId ? `${conversationId}:${lastMsgId ?? ""}:${total}` : null;
 
   if (eventName === "PreInvocation") {

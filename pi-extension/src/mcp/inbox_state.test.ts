@@ -282,4 +282,49 @@ describe("inbox_state", () => {
     expect(records[0]!.preview[0]!.urgent).toBe(true);
     expect(records[0]!.preview[1]!.urgent).toBeUndefined();
   });
+
+  test("waitForMessage orders urgent before ordinary within a from/re filter without dropping unmatched messages", async () => {
+    const inbox = new MeshInbox();
+    inbox.push(sampleMsg({ id: "other-peer", from: "peer-z", re: "t1", body: { text: "skip", $rp_interrupt: true } }));
+    inbox.push(sampleMsg({ id: "ord-match-1", from: "peer-a", re: "t1", body: "first match" }));
+    inbox.push(sampleMsg({ id: "other-re", from: "peer-a", re: "t2", body: "wrong thread" }));
+    inbox.push(sampleMsg({ id: "urg-match", from: "peer-a", re: "t1", body: { text: "urgent match", $rp_interrupt: true } }));
+    inbox.push(sampleMsg({ id: "ord-match-2", from: "peer-a", re: "t1", body: "second match" }));
+
+    const res = await inbox.waitForMessage({ from: "peer-a", re: "t1", timeoutMs: 500 });
+    expect(res.status).toBe("received");
+    expect(res.messages.map((m) => m.id)).toEqual(["urg-match", "ord-match-1", "ord-match-2"]);
+
+    // Non-matching messages stay in inbox and still preserve urgent-first ordering.
+    expect(inbox.drainAll().map((m) => m.id)).toEqual(["other-peer", "other-re"]);
+  });
+
+  test("writeInboxState keeps an urgent message arriving after >5 ordinary ones at the front of preview", () => {
+    const cwd = join(tempHome, "proj-many");
+    const ordinary = [1, 2, 3, 4, 5, 6].map((n) =>
+      sampleMsg({ id: `ord-${n}`, from: `peer-${n}`, body: `routine ${n}` }),
+    );
+    const lateUrgent = sampleMsg({
+      id: "urg-7",
+      from: "peer-boss",
+      body: { text: "critical", $rp_interrupt: true },
+    });
+
+    writeInboxState({
+      cwd,
+      name: "worker",
+      address: `${cwd}@worker`,
+      pid: process.pid,
+      messages: [...ordinary, lateUrgent],
+    });
+
+    const records = readUnreadInboxStates([cwd]);
+    expect(records).toHaveLength(1);
+    expect(records[0]!.unreadCount).toBe(7);
+    expect(records[0]!.lastMessageId).toBe("urg-7");
+    expect(records[0]!.preview).toHaveLength(5);
+    expect(records[0]!.preview[0]!.id).toBe("urg-7");
+    expect(records[0]!.preview[0]!.urgent).toBe(true);
+    expect(records[0]!.preview.slice(1).map((p) => p.id)).toEqual(["ord-1", "ord-2", "ord-3", "ord-4"]);
+  });
 });

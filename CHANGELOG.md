@@ -24,7 +24,7 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   (`blackboard_read`, `blackboard_put`, `blackboard_update` for
   `claim`/`release`/`done`/`reopen`/`remove`). The `agent-network` skill now
   documents the tools and usage rules.
-- **Priority interrupts for busy Pi and AGY mesh peers (plan/183, PR1+PR2, pi-extension)**:
+- **Priority interrupts for busy Pi and MCP mesh peers (plan/183, PR1+PR2, pi-extension)**:
   urgent `agent_send({ ..., interrupt: true })` messages reach a busy Pi peer
   after its current tool batch and before its next model call, without aborting
   running work, and prioritize urgent messages for MCP/AGY hosts.

@@ -197,16 +197,28 @@ describe("agent_send interrupt parameter (plan/183 PR2)", () => {
       re: "r-1",
     });
 
-    // Unicast omitted / false -> never sets $rp_interrupt
-    await executeAgentSend(mock.target, { to: "/repo@pi", body: { task: "normal" } });
+    // Unicast omitted / false -> never sets $rp_interrupt and strips spoofed key
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: { task: "normal", $rp_interrupt: true },
+    });
     expect(mock.sent.at(-1)?.body).toEqual({ task: "normal" });
-    await executeAgentSend(mock.target, { to: "/repo@pi", body: { task: "normal2" }, interrupt: false });
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: { task: "normal2", $rp_interrupt: true },
+      interrupt: false,
+    });
     expect(mock.sent.at(-1)?.body).toEqual({ task: "normal2" });
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: "$rp_interrupt plain",
+    });
+    expect(mock.sent.at(-1)?.body).toBe("$rp_interrupt plain");
 
-    // Broadcast even with interrupt: true -> never sets $rp_interrupt
+    // Broadcast even with interrupt: true or spoofed key -> never sets $rp_interrupt
     const bcast = await executeAgentSend(mock.target, {
       to: "broadcast",
-      body: { task: "everyone" },
+      body: { task: "everyone", $rp_interrupt: true },
       interrupt: true,
     });
     expect(bcast.content[0].text).toBe("Broadcast sent");
@@ -216,8 +228,10 @@ describe("agent_send interrupt parameter (plan/183 PR2)", () => {
       body: { task: "everyone" },
       re: null,
     });
+  });
 
-    // Target with interrupts off surfaces notice cleanly via ACK formatting
+  test("executeAgentSend reports interrupts-off caveat when target ACK carries interrupt=false", async () => {
+    const mock = mockMesh();
     mock.nextInterrupt = false;
     const ackRes = await executeAgentSend(mock.target, {
       to: "/repo@pi",
@@ -225,5 +239,6 @@ describe("agent_send interrupt parameter (plan/183 PR2)", () => {
       interrupt: true,
     });
     expect(ackRes.content[0].text).toContain("Target has interrupts off; message waits as an ordinary one.");
+    expect(ackRes.content[0].text).toContain("[busy=false interrupt=false]");
   });
 });

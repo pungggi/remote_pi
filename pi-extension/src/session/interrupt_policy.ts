@@ -37,6 +37,19 @@ export function withInterruptKey(body: unknown): Record<string, unknown> {
   return { message: body, [INTERRUPT_BODY_KEY]: true };
 }
 
+/**
+ * Removes `$rp_interrupt` from a plain object body without mutating it, so a
+ * caller-supplied key cannot trigger a steer when `interrupt` is omitted/false
+ * or on `broadcast` / `agent_request`. Non-object bodies are returned untouched.
+ */
+export function withoutInterruptKey<T>(body: T): T {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return body;
+  const record = body as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, INTERRUPT_BODY_KEY)) return body;
+  const { [INTERRUPT_BODY_KEY]: _removed, ...rest } = record;
+  return rest as T;
+}
+
 /** Builds the body of a `steered` receipt for `messageId`. */
 export function steeredReceiptBody(messageId: string): { [STEERED_RECEIPT_KEY]: string } {
   return { [STEERED_RECEIPT_KEY]: messageId };

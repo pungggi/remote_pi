@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withInterruptKey } from "../session/interrupt_policy.js";
+import { withInterruptKey, withoutInterruptKey } from "../session/interrupt_policy.js";
 import type { AckResult } from "../session/peer.js";
 import { formatMeshAckResult, type MeshAckResult } from "./mesh_result.js";
 
@@ -49,11 +49,11 @@ export async function executeAgentSend(
   }
   try {
     if (to === "broadcast") {
-      await mesh.send(to, body, re ?? null);
+      await mesh.send(to, withoutInterruptKey(body), re ?? null);
       return { content: [{ type: "text" as const, text: "Broadcast sent" }] };
     }
     const isInterrupt = interrupt === true;
-    const outgoingBody = isInterrupt ? withInterruptKey(body) : body;
+    const outgoingBody = isInterrupt ? withInterruptKey(body) : withoutInterruptKey(body);
     const ack = await mesh.sendWithAck(to, outgoingBody, re ?? null);
     return formatMeshAckResult(to, ack, isInterrupt);
   } catch (e) {

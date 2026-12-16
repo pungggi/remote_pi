@@ -515,6 +515,152 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     expect(lines[3]).toBe(`[from ${workspace}@normal1]: first routine task`);
     expect(lines[4]).toBe(`[from ${workspace}@normal2]: second routine task`);
     expect(urgentNudge.length).toBeLessThanOrEqual(1_200);
+
+    // Multi-record merge: urgent message in record B is listed before ordinary in record A.
+    const multiWs = join(tempDir, "multi-record-repo");
+    writeInboxState({
+      cwd: multiWs,
+      name: "agy",
+      address: `${multiWs}@agy`,
+      ppid: process.pid,
+      messages: [
+        {
+          id: "rec-a-1",
+          from: `${multiWs}@fromA`,
+          body: "ordinary in record A",
+          re: null,
+          at: "2026-10-31T18:00:00.000Z",
+        },
+      ],
+    });
+    writeInboxState({
+      cwd: multiWs,
+      name: "agy#2",
+      address: `${multiWs}@agy#2`,
+      ppid: process.pid,
+      messages: [
+        {
+          id: "rec-b-1",
+          from: `${multiWs}@fromB`,
+          body: { text: "urgent in record B", $rp_interrupt: true },
+          re: null,
+          at: "2026-10-31T18:00:01.000Z",
+        },
+      ],
+    });
+    const multiRun = spawnSync(process.execPath, [paths.hookScriptPath], {
+      input: JSON.stringify({ conversationId: convId, workspacePaths: [multiWs], invocationNum: 2 }),
+      encoding: "utf8",
+      env: { ...process.env, REMOTE_PI_HOME: tempDir },
+    });
+    expect(multiRun.status).toBe(0);
+    const multiMsg = (JSON.parse(multiRun.stdout.trim()) as { injectSteps: Array<{ ephemeralMessage: string }> })
+      .injectSteps[0]!.ephemeralMessage;
+    const multiLines = multiMsg.split("\n");
+    expect(multiLines[0]!.startsWith("URGENT")).toBe(true);
+    expect(multiLines[0]).toContain(`${multiWs}@fromB, ${multiWs}@fromA`);
+    expect(multiLines[2]).toContain(`[from ${multiWs}@fromB]:`);
+    expect(multiLines[3]).toContain(`[from ${multiWs}@fromA]:`);
+
+    // Stop continuation starts with URGENT when urgent leads, and envelope mark when ordinary.
+    const stopUrgent = spawnSync(process.execPath, [paths.hookScriptPath, "--event=Stop"], {
+      input: JSON.stringify({ conversationId: convId, workspacePaths: [multiWs], terminationReason: "NO_TOOL_CALL" }),
+      encoding: "utf8",
+      env: { ...process.env, REMOTE_PI_HOME: tempDir },
+    });
+    expect(stopUrgent.status).toBe(0);
+    const stopUrgentJson = JSON.parse(stopUrgent.stdout.trim()) as { decision?: string; reason?: string };
+    expect(stopUrgentJson.decision).toBe("continue");
+    expect(stopUrgentJson.reason?.startsWith("URGENT")).toBe(true);
+    expect(stopUrgentJson.reason).toContain(`${multiWs}@fromB, ${multiWs}@fromA`);
+
+    const ordWs = join(tempDir, "ordinary-stop-repo");
+    writeInboxState({
+      cwd: ordWs,
+      name: "agy",
+      address: `${ordWs}@agy`,
+      ppid: process.pid,
+      messages: [
+        {
+          id: "ord-only",
+          from: `${ordWs}@worker`,
+          body: "normal update",
+          re: null,
+          at: "2026-10-31T18:00:00.000Z",
+        },
+      ],
+    });
+    const stopNormal = spawnSync(process.execPath, [paths.hookScriptPath, "--event=Stop"], {
+      input: JSON.stringify({ conversationId: convId, workspacePaths: [ordWs], terminationReason: "NO_TOOL_CALL" }),
+      encoding: "utf8",
+      env: { ...process.env, REMOTE_PI_HOME: tempDir },
+    });
+    expect(stopNormal.status).toBe(0);
+    const stopNormalJson = JSON.parse(stopNormal.stdout.trim()) as { decision?: string; reason?: string };
+    expect(stopNormalJson.decision).toBe("continue");
+    expect(stopNormalJson.reason?.startsWith("📨 ")).toBe(true);
+  });
+
+  test("watcher.mjs idle wake starts with URGENT when the first preview item is urgent and normal otherwise", () => {
+    const configDir = join(tempDir, ".gemini", "config");
+    const paths = ensureAgyMeshPluginInstalled({ configDir });
+    const workspace = join(tempDir, "watcher-urgent-repo");
+    const convId = "conv-watcher-urgent";
+    const callsLogPath = join(tempDir, "watcher-urgent-calls.jsonl");
+    const mockExe = join(tempDir, "watcher_urgent_mock.mjs");
+    writeFileSync(
+      mockExe,
+      `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(callsLogPath)}, JSON.stringify(process.argv.slice(2)) + "\\n", "utf8");
+`,
+      "utf8",
+    );
+
+    const stopIdle = spawnSync(process.execPath, [paths.hookScriptPath, "--event=Stop"], {
+      input: JSON.stringify({
+        conversationId: convId,
+        workspacePaths: [workspace],
+        terminationReason: "USER_CANCELLED",
+      }),
+      encoding: "utf8",
+      env: { ...process.env, REMOTE_PI_HOME: tempDir },
+    });
+    expect(stopIdle.status).toBe(0);
+
+    writeInboxState({
+      cwd: workspace,
+      name: "agy",
+      address: `${workspace}@agy`,
+      ppid: process.pid,
+      messages: [
+        {
+          id: "u-ord-1",
+          from: `${workspace}@norm`,
+          body: "normal first",
+          re: null,
+          at: "2026-10-31T18:00:00.000Z",
+        },
+        {
+          id: "u-urg-1",
+          from: `${workspace}@boss`,
+          body: { text: "wake urgently", $rp_interrupt: true },
+          re: null,
+          at: "2026-10-31T18:00:01.000Z",
+        },
+      ],
+    });
+    const r = spawnSync(process.execPath, [paths.sidecarScriptPath, "--once"], {
+      encoding: "utf8",
+      env: { ...process.env, REMOTE_PI_HOME: tempDir, ANTIGRAVITY_AGENTAPI_EXE: mockExe },
+    });
+    expect(r.status).toBe(0);
+    const calls = readFileSync(callsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![3]!.startsWith("URGENT")).toBe(true);
+    expect(calls[0]![3]!).toContain(`${workspace}@boss, ${workspace}@norm`);
   });
 
   test("shell-wrapped mesh_hook.mjs records session host PID (not transient shell PID) even before MCP inbox exists", () => {
