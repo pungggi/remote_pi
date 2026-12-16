@@ -144,7 +144,7 @@ Each message carries: `from`, `to`, `id`, `re`, and `body`.
 
 ## Sending: `agent_send` returns an ACK status
 
-`agent_send({ to, body, re? })` is how you talk to peers. Every **unicast**
+`agent_send({ to, body, re?, interrupt? })` is how you talk to peers. Every **unicast**
 call returns a status telling you what happened at the recipient. **Always
 inspect the status — it dictates what to do next.**
 
@@ -159,8 +159,9 @@ inspect the status — it dictates what to do next.**
 - **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours. [busy=true busy_since=1734000000000 queue=2]` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox_take` (Pi) or `get_messages` (AGY).
 - **Idle target:** `Delivered to "<to>" — peer idle, nothing queued ahead of yours. [busy=false queue=0]` (on MCP without the quotes). The peer can pick it up right away.
 - **Older target or broker (no presence fields):** the generic delivered text plus `(busy state unknown)`, with no bracket. This is never an error; treat it as unknown, not idle.
-- **Raw fields:** every ACK that carries presence ends with `[busy=… busy_since=… queue=…]`, listing only the fields present. `busy_since` is ms epoch.
-- **Structured `details` (Pi tool):** carries the same optional `busy` (boolean), `busy_since` (ms epoch, only while busy), and `queue` (messages queued ahead of yours).
+- **Raw fields:** every ACK that carries presence ends with `[busy=… busy_since=… queue=… interrupt=…]`, listing only the fields present. `busy_since` is ms epoch; `interrupt` (`true` | `false`) says whether the target accepts priority interrupts (absent means unknown, never off).
+- **Structured `details` (Pi tool):** carries the same optional `busy` (boolean), `busy_since` (ms epoch, only while busy), `queue` (messages queued ahead of yours), and `interrupt` (boolean).
+- **Interrupts switched off:** if you passed `interrupt: true` and the ACK reports `interrupt: false`, the text warns that the target has interrupts off and your message waits in its FIFO as an ordinary one.
 
 For a trusted Relay failure on a cross-PC unicast, the public statuses remain
 unchanged and the closed transport reason is returned in `details`:
@@ -207,20 +208,46 @@ What to do when an answer is time-critical:
 - **Keep your own turns short**, so replies do not wait behind your work.
 - **Keep non-urgent state in a shared file** (a blackboard), not in messages.
 - **Check receipts instead of re-sending**: `mesh_inbox_peek` lists `seen`
-  receipts for your sends. A receipt means the peer read your message early.
-  No receipt does not mean it was not read: a message read at the end of the
-  recipient's turn sends none.
+  and `steered` receipts for your sends. A `seen` receipt means the peer read
+  your message early; a `steered` receipt means your `interrupt: true` message
+  was injected into a busy Pi peer's active run. No receipt does not mean it
+  was not read: a message read at the end of the recipient's turn sends none.
+
+### Urgent messages (`interrupt: true`, plan/183)
+
+When a correction cannot wait for a busy Pi peer's turn to end, pass
+`interrupt: true` on `agent_send({ to, body, re?, interrupt: true })`:
+
+- **Priority, not abort:** a steered message enters the busy Pi peer's context
+  after its current assistant turn executes its tool calls, before the next
+  model request. In-flight tool calls and model generations still finish first;
+  nothing half done is ever aborted.
+- **On by default, with three guards:**
+  1. **Explicit flag:** only `agent_send(..., { interrupt: true })` sets the
+     wire key (`$rp_interrupt: true`). Never infer urgency from message text.
+     Idle targets, broadcasts, and `agent_request` ignore it.
+  2. **Per-run rate limit:** at most **3** steered messages per agent run
+     (reset at `agent_start`). A 4th urgent message in the same run waits in
+     the FIFO like an ordinary one and sends no receipt.
+  3. **Per-session off switch:** `/remote-pi interrupt off|on|status` toggles
+     it for the running session (`REMOTE_PI_INTERRUPT=off` starts supervised
+     daemons with interrupts off).
+- **`steered` receipt (`{ "$rp_steered": "<id>" }`):** sent back when the
+  steer call succeeded. Shown in `mesh_inbox_peek` and the inbox notice line
+  next to `seen` receipts. Informational only: never starts a turn or settles
+  a delegation.
 
 ### Reading your own inbox mid-turn (Pi peers)
 
 | Tool | Does | Costs |
 |---|---|---|
-| `mesh_inbox_peek()` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` receipts for your sends. | Nothing: the messages stay queued. |
+| `mesh_inbox_peek()` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` and `steered` receipts for your sends. | Nothing: the messages stay queued. |
 | `mesh_inbox_take({ id? })` | Reads ONE waiting message now and removes it from the queue. Without `id`, the oldest. | The sender gets a `seen` receipt. The message is not delivered again. |
 
-A `seen` receipt means "read early", not "answered". It never starts a turn:
-`mesh_inbox_peek` lists it, and the inbox notice carries one line about it
-until you peek or the turn in which it was shown ends.
+A `seen` or `steered` receipt means "read early" or "steered into active run",
+not "answered". It never starts a turn: `mesh_inbox_peek` lists it, and the
+inbox notice carries one line about it until you peek or the turn in which it
+was shown ends.
 
 ---
 
@@ -419,7 +446,7 @@ and optionally `wait_for_message`.)
 2. **Discover**: `list_peers()` returns opaque, receiver-local addresses.
    Echo them verbatim; never parse, decode, normalize, or compose them.
    Presence is pull-based.
-3. **Send**: `agent_send({to, body, re?})` → inspect the status.
+3. **Send**: `agent_send({to, body, re?, interrupt?})` → inspect the status.
 4. **Unicast status**: `received | denied | timeout`. `received` queues work
    even for a mid-turn peer. A cross-PC `denied` arrives after a short grace
    and names who denied: check `list_peers`, then decide. Investigate

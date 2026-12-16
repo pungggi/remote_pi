@@ -16,6 +16,26 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Priority interrupts for busy Pi mesh peers (plan/183, PR1, pi-extension)**:
+  urgent `agent_send({ ..., interrupt: true })` messages reach a busy Pi peer
+  after its current tool batch and before its next model call, without aborting
+  running work.
+  - **Wire marker & steer path**: `$rp_interrupt: true` steers directly via
+    `pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })` while busy,
+    bypassing the FIFO and triggering a terminal `ui.notify` alongside the app
+    tool pair. Idle peers, non-interrupt bodies, and failed steers use the
+    ordinary FIFO.
+  - **Three guards**: explicit `interrupt: true` flag on Pi `agent_send`
+    (never broadcast or `agent_request`), a per-run cap of 3 steered messages
+    reset at `agent_start` (excess messages queue in the FIFO), and
+    `/remote-pi interrupt on|off|status` plus `REMOTE_PI_INTERRUPT=off` for
+    supervised daemons.
+  - **`steered` receipts & `interrupt` presence**: a steered message sends
+    `{ "$rp_steered": "<id>" }` (`re: null`, informational only) surfaced in
+    `mesh_inbox_peek` and the inbox notice next to `seen` receipts. Brokers,
+    cross-PC `BrokerRemote`, and `received` ACKs carry optional `interrupt`
+    presence (`details.interrupt`, raw ACK tail, and an explicit warning when
+    `interrupt: false`).
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
