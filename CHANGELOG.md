@@ -16,6 +16,12 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Exit trace for AGY sessions** (plan/187, pi-extension). Every removed
+  conversation registry record writes one JSON line to `agy-registry.log`
+  under `.pi/piper` of the home directory: `pruned-dead` when the process
+  was no longer alive, `removed-on-shutdown` when the host exited. A line
+  carries the process, the conversation, its last sign of life and the
+  moment the record went. Before, a session that ended left no trace.
 - **Watchdog keeps the local model server up** (plan/185, pi-extension
   script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
   every cycle and starts it through the owner's shortcut when no process is

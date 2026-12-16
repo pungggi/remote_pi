@@ -1,15 +1,17 @@
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   isProcessAlive,
   normalizeWorkspacePath,
@@ -56,6 +58,17 @@ export interface WriteConversationRecordParams {
 export function conversationsDir(): string {
   const root = process.env["REMOTE_PI_HOME"] || homedir();
   return join(root, ".pi", "piper", "sessions", "local", "conversations");
+}
+
+/**
+ * Plan/187 — where the ends of AGY sessions are traced: one JSON line for
+ * every registry file that is removed. Same root as the registry (so tests
+ * isolate it with `REMOTE_PI_HOME` too), next to the supervisor and watchdog
+ * logs.
+ */
+export function registryLogPath(): string {
+  const root = process.env["REMOTE_PI_HOME"] || homedir();
+  return join(root, ".pi", "piper", "agy-registry.log");
 }
 
 function sanitizeConversationId(conversationId: string): string {
@@ -242,10 +255,68 @@ export function listLiveConversations(): ConversationRecord[] {
   return records;
 }
 
+const REGISTRY_LOG_MAX_BYTES = 1024 * 1024;
+
+type RegistryLogEvent = "pruned-dead" | "removed-on-shutdown";
+
+/**
+ * Plan/187 — one line per registry file that is actually removed. Before,
+ * a session that ended only made its record disappear, and nothing on the
+ * machine said when. The line carries the process, the conversation, its
+ * last sign of life (`updatedAt`) and the moment the record went. JSON
+ * lines; above 1 MB the file is cut to its last 500 lines. Never throws: a
+ * trace must not stand in the way of the removal.
+ */
+function appendRegistryLog(
+  event: RegistryLogEvent,
+  record: Partial<ConversationRecord>,
+): void {
+  try {
+    const path = registryLogPath();
+    mkdirSync(dirname(path), { recursive: true });
+    try {
+      if (existsSync(path) && statSync(path).size > REGISTRY_LOG_MAX_BYTES) {
+        const tail = readFileSync(path, "utf8").split("\n").slice(-500).join("\n");
+        writeFileSync(path, tail.endsWith("\n") ? tail : `${tail}\n`, "utf8");
+      }
+    } catch {
+      // Rotation is best effort.
+    }
+    const line = {
+      ts: new Date().toISOString(),
+      event,
+      hostPid: typeof record.hostPid === "number" ? record.hostPid : null,
+      conversationId: typeof record.conversationId === "string" ? record.conversationId : null,
+      workspacePath: typeof record.workspacePath === "string" ? record.workspacePath : null,
+      state: record.state ?? null,
+      updatedAt: typeof record.updatedAt === "number"
+        ? new Date(record.updatedAt).toISOString()
+        : null,
+    };
+    appendFileSync(path, `${JSON.stringify(line)}\n`, "utf8");
+  } catch {
+    // The trace never breaks the removal.
+  }
+}
+
+/**
+ * Removes the file and says whether THIS call removed it, so that a trace
+ * is written exactly once even when two mesh servers race for one record.
+ */
+function tryRemoveFile(filePath: string): boolean {
+  try {
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Prunes any conversation registry files whose owning `hostPid` is no longer
  * alive (e.g. after `agy -p` exits or a session crashes). Returns the number
- * of files removed.
+ * of files removed. Plan/187: each removal leaves one line in the registry
+ * log (`registryLogPath()`).
  */
 export function pruneDeadConversations(): number {
   const dir = conversationsDir();
@@ -265,8 +336,10 @@ export function pruneDeadConversations(): number {
     try {
       const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as Partial<ConversationRecord>;
       if (typeof parsed.hostPid === "number" && !isProcessAlive(parsed.hostPid)) {
-        removeConversationRecord(fullPath);
-        removed += 1;
+        if (tryRemoveFile(fullPath)) {
+          appendRegistryLog("pruned-dead", parsed);
+          removed += 1;
+        }
       }
     } catch {
       /* ignore malformed or racing temp file */
@@ -279,7 +352,8 @@ export function pruneDeadConversations(): number {
  * Removes conversation registry files owned by `hostPid` (optionally scoped to
  * `workspacePath`). Called during `mesh_server` shutdown when the host `agy`
  * process exits (for example ephemeral `agy -p` runs), so stale records do not
- * linger until a future `listLiveConversations()` scan.
+ * linger until a future `listLiveConversations()` scan. Plan/187: each
+ * removal leaves one line in the registry log, event `removed-on-shutdown`.
  */
 export function removeConversationsForHost(
   hostPid: number,
@@ -311,8 +385,10 @@ export function removeConversationsForHost(
       ) {
         continue;
       }
-      removeConversationRecord(fullPath);
-      removed += 1;
+      if (tryRemoveFile(fullPath)) {
+        appendRegistryLog("removed-on-shutdown", parsed);
+        removed += 1;
+      }
     } catch {
       /* ignore malformed or racing file */
     }

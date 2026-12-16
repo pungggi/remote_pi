@@ -531,3 +531,19 @@ senders finish. Don't assume reply order matches send order.
 **Q: Can `body` be binary?**
 A: Not directly. Base64 inside a string if you must. JSON is the intended
 payload.
+
+**Q: An AGY session is gone and nobody closed it. Where can I see when?**
+A: In the registry trace, `agy-registry.log` under `.pi/piper` of the home
+directory (`REMOTE_PI_HOME` if it is set). Every removed conversation record
+leaves one JSON line there:
+
+- **`event`**: `pruned-dead` (the process was no longer alive; noticed when
+  another AGY's mesh server next pruned) or `removed-on-shutdown` (the host
+  exited and its mesh server cleaned up).
+- **`hostPid`, `conversationId`, `workspacePath`, `state`**: the record as it
+  was last written.
+- **`updatedAt`**: the last sign of life. **`ts`**: when the record went.
+
+Nothing in the extension ends an AGY process: there is no idle timeout and no
+keepalive. A `pruned-dead` line therefore means the process died or was ended
+from outside.

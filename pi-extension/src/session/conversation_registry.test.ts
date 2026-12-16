@@ -7,17 +7,23 @@ import {
   buildWakeDedupKey,
   buildWakeNotificationMessage,
   conversationFilePath,
+  conversationsDir,
   findConversationForInbox,
   listLiveConversations,
   markConversationWoken,
   maybeWakeIdleConversationForInbox,
   pruneDeadConversations,
   readConversationRecord,
+  registryLogPath,
   removeConversationsForHost,
   resolveAgentApiInvocation,
   writeConversationRecord,
 } from "./conversation_registry.js";
-import { readUnreadInboxStates, writeInboxState } from "../mcp/inbox_state.js";
+import {
+  normalizeWorkspacePath,
+  readUnreadInboxStates,
+  writeInboxState,
+} from "../mcp/inbox_state.js";
 
 describe("conversation_registry", () => {
   let tempHome = "";
@@ -312,5 +318,116 @@ writeFileSync(${JSON.stringify(convPath)}, JSON.stringify(current, null, 2), "ut
   test("conversationFilePath sanitizes unsafe characters", () => {
     const p = conversationFilePath("../evil/id");
     expect(p).not.toContain("..");
+  });
+});
+
+describe("exit trace of AGY sessions (plan/187)", () => {
+  let tempHome = "";
+  const prevHome = process.env["REMOTE_PI_HOME"];
+
+  beforeEach(() => {
+    tempHome = mkdtempSync(join(tmpdir(), "remote-pi-conv-trace-test-"));
+    process.env["REMOTE_PI_HOME"] = tempHome;
+  });
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env["REMOTE_PI_HOME"];
+    else process.env["REMOTE_PI_HOME"] = prevHome;
+    try {
+      rmSync(tempHome, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  });
+
+  type TraceLine = Record<string, unknown>;
+  const traceLines = (): TraceLine[] => {
+    const path = registryLogPath();
+    if (!existsSync(path)) return [];
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as TraceLine);
+  };
+
+  test("the log lives under the registry root and is created on first use", () => {
+    expect(registryLogPath()).toBe(join(tempHome, ".pi", "piper", "agy-registry.log"));
+    expect(existsSync(registryLogPath())).toBe(false);
+    writeConversationRecord({
+      conversationId: "gone",
+      workspacePath: tempHome,
+      hostPid: 999_999_996,
+    });
+    expect(pruneDeadConversations()).toBe(1);
+    expect(existsSync(registryLogPath())).toBe(true);
+  });
+
+  test("pruning a dead host leaves exactly one line with the record's fields, never a second", () => {
+    const workspace = join(tempHome, "repo with spaces");
+    const updatedAt = Date.UTC(2026, 11, 15, 23, 5, 0);
+    writeConversationRecord({
+      conversationId: "gone",
+      workspacePath: workspace,
+      hostPid: 999_999_997,
+      state: "idle",
+      updatedAt,
+    });
+    // Alive, malformed and non-record files: none of them may leave a line.
+    writeConversationRecord({
+      conversationId: "alive",
+      workspacePath: workspace,
+      hostPid: process.pid,
+      state: "busy",
+    });
+    writeFileSync(join(conversationsDir(), "broken.json"), "{ not json");
+    writeFileSync(join(conversationsDir(), "notes.txt"), "not a record");
+
+    expect(pruneDeadConversations()).toBe(1);
+    const written = traceLines();
+    expect(written.length).toBe(1);
+    expect(written[0]).toMatchObject({
+      event: "pruned-dead",
+      hostPid: 999_999_997,
+      conversationId: "gone",
+      state: "idle",
+      updatedAt: "2026-12-15T23:05:00.000Z",
+    });
+    expect(typeof written[0]?.["ts"]).toBe("string");
+    const loggedWorkspace = written[0]?.["workspacePath"];
+    expect(typeof loggedWorkspace === "string" && normalizeWorkspacePath(loggedWorkspace)).toBe(
+      normalizeWorkspacePath(workspace),
+    );
+
+    // The record is gone: a second prune has nothing to remove and writes nothing.
+    expect(pruneDeadConversations()).toBe(0);
+    expect(traceLines().length).toBe(1);
+  });
+
+  test("the shutdown cleanup leaves one line per removed record, with its own event", () => {
+    const workspace = join(tempHome, "repo");
+    writeConversationRecord({
+      conversationId: "a",
+      workspacePath: workspace,
+      hostPid: process.pid,
+      state: "idle",
+    });
+    writeConversationRecord({
+      conversationId: "b",
+      workspacePath: join(tempHome, "other"),
+      hostPid: process.pid,
+      state: "busy",
+    });
+
+    expect(removeConversationsForHost(process.pid, workspace)).toBe(1);
+    expect(traceLines().map((line) => [line["event"], line["conversationId"]])).toEqual([
+      ["removed-on-shutdown", "a"],
+    ]);
+
+    expect(removeConversationsForHost(process.pid)).toBe(1);
+    expect(traceLines().map((line) => line["conversationId"]).sort()).toEqual(["a", "b"]);
+    expect(traceLines().every((line) => line["event"] === "removed-on-shutdown")).toBe(true);
+    // Nothing of that host is left: a later prune does not add a line.
+    expect(pruneDeadConversations()).toBe(0);
+    expect(traceLines().length).toBe(2);
   });
 });
