@@ -63,21 +63,29 @@ export function asTransportErrorBody(
 }
 
 /**
- * Plan/182 — true for a `seen` receipt: the recipient's agent read the
- * message with id `re` early (with `mesh_inbox_take`). A receipt is
- * informational only, because any peer can send one. Callers record or drop
+ * Plan/182 — reserved body key of a `seen` receipt, named like
+ * `$rp_control` so that no ordinary reply can be mistaken for one.
+ */
+export const SEEN_RECEIPT_KEY = "$rp_seen";
+
+/**
+ * Plan/182 — the message id a `seen` receipt answers, or null when `body`
+ * is not a receipt. The recipient's agent read that message early with
+ * `mesh_inbox_take`.
+ *
+ * A receipt is an ordinary envelope with `{ $rp_seen: <message id> }` and
+ * `re: null`. `re` stays unused so that a peer on an older build, which
+ * correlates any envelope by `re`, neither resolves a pending
+ * `agent_request` with it nor settles a delegation (plan/180) through it.
+ *
+ * Informational only, because any peer can send one. Callers record or drop
  * it; it must never start a turn, enter an inbox, settle a delegation, or
  * resolve a pending `request()`.
  */
-export function isSeenReceipt(body: unknown, re: unknown): re is string {
-  return (
-    typeof re === "string"
-    && isUuid(re)
-    && body !== null
-    && typeof body === "object"
-    && !Array.isArray(body)
-    && (body as Record<string, unknown>)["type"] === "seen"
-  );
+export function seenReceiptId(body: unknown): string | null {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return null;
+  const id = (body as Record<string, unknown>)[SEEN_RECEIPT_KEY];
+  return isUuid(id) ? id : null;
 }
 
 /**

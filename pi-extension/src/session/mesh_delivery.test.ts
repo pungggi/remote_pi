@@ -377,5 +377,17 @@ describe("MeshDeliveryController", () => {
       expect(h.registry.find(stranger)).toBeNull();
       expect(h.registry.find(h.pi)).toBe(h.owner);
     });
+
+    test("waiting() computes previews only for the first `limit` entries", () => {
+      const h = harness(false);
+      h.owner.agentStart(h.ctx);
+      for (const id of ["l-1", "l-2", "l-3", "l-4"]) {
+        h.owner.deliver({ ...envelope(id), body: `body ${id}` });
+      }
+      const snapshot = h.owner.waiting(Date.now(), 100, 2)!;
+      expect(snapshot.count).toBe(4);
+      expect(snapshot.items.map((item) => item.id)).toEqual(["l-1", "l-2", "l-3", "l-4"]);
+      expect(snapshot.items.map((item) => item.preview)).toEqual(["body l-1", "body l-2", "", ""]);
+    });
   });
 });

@@ -45,7 +45,14 @@ export type { RemoteState, RelayConnectivity } from "./extension-state.js";
 import type { BufferMsg, ExtensionState } from "./extension-state.js";
 import { registerAgentTools } from "./session/tools.js";
 import { registerInboxTools } from "./session/inbox_tools.js";
-import { formatInboxNotice, inboxNoticeMessage, type InboxNoticeMessage } from "./session/inbox_text.js";
+import {
+  NOTICE_MAX_LINES,
+  NOTICE_PREVIEW_CHARS,
+  formatInboxNotice,
+  formatReceiptNotice,
+  inboxNoticeMessage,
+  type InboxNoticeMessage,
+} from "./session/inbox_text.js";
 import { cliVersionLine, isVersionFlag } from "./version.js";
 import { registerSessionControlTools } from "./session/control_tools.js";
 import { ensureGlobalDirs, skillsDir } from "./session/global_config.js";
@@ -149,18 +156,22 @@ function _isPureDataContextMessage(message: unknown): boolean {
 }
 
 /**
- * Plan/182 — the inbox notice for one model call, or null when no mesh
- * message waits. Reads the delivery controller bound to `pi` without
- * creating one, so an idle session pays one Map lookup. The receipt line is
- * shown once: rendering it marks the receipts read.
+ * Plan/182 — the inbox notice for one model call, or null when there is
+ * nothing to say: no mesh message waits and no receipt is unread. Reads the
+ * delivery controller bound to `pi` without creating one, so an idle session
+ * pays one Map lookup. Receipts stay unread until the agent peeks or the turn
+ * ends (see the `agent_end` handler), so their line repeats for the rest of
+ * a turn instead of flashing by once.
  */
 function _inboxNoticeFor(pi: ExtensionAPI): InboxNoticeMessage | null {
-  const snapshot = ext.meshDelivery.find(pi)?.waiting();
-  if (!snapshot) return null;
+  const snapshot = ext.meshDelivery
+    .find(pi)?.waiting(Date.now(), NOTICE_PREVIEW_CHARS, NOTICE_MAX_LINES);
+  if (snapshot) {
+    return inboxNoticeMessage(formatInboxNotice(snapshot, ext.seenReceipts.unreadCount()));
+  }
+  // A sender learns that its message was read early, even while nothing else waits.
   const unread = ext.seenReceipts.unreadCount();
-  const notice = inboxNoticeMessage(formatInboxNotice(snapshot, unread));
-  if (unread > 0) ext.seenReceipts.markAllRead();
-  return notice;
+  return unread > 0 ? inboxNoticeMessage(formatReceiptNotice(unread)) : null;
 }
 
 function _filterInternalMessagesFromContext<T>(messages: T[] | undefined): T[] {
@@ -593,6 +604,9 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     }
   });
   pi.on("agent_end", (_event, ctx) => {
+    // Plan/182 — the receipt line of the inbox notice lasts for one turn: it
+    // repeats on every model call until the agent peeks or the turn ends.
+    ext.seenReceipts.markAllRead();
     if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onAgentEnd(pi, ctx)); return; }
     flushPendingReceivedImagePreviews();  // empty pre-relay — kept for fidelity
     ext.turnText = "";

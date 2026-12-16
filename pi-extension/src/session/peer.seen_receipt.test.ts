@@ -1,10 +1,11 @@
 /**
  * Plan/182 — `seen` receipts on a real broker.
  *
- * A receipt carries `re` = the id of a message of ours. If that message was
- * sent with `request()` (the legacy `agent_request` tool), the id still has a
- * pending request. The receipt acknowledges early reading and is not the
- * reply, so it must reach the message handlers without resolving the request.
+ * A receipt acknowledges early reading and is not the reply. A message sent
+ * with `request()` (the legacy `agent_request` tool) still has a pending
+ * request when the receipt arrives, so the receipt must reach the message
+ * handlers without resolving that request. Conforming receipts carry
+ * `re: null`; one that sets `re` anyway must not be taken for the reply either.
  */
 import { afterEach, describe, expect, test } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -41,7 +42,7 @@ describe("SessionPeer: seen receipts (plan/182)", () => {
     for (const cleanup of cleanups.splice(0)) await cleanup();
   });
 
-  test("a seen receipt reaches the handlers and never resolves the pending request()", async () => {
+  test("seen receipts reach the handlers and never resolve the pending request()", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-peer-seen-"));
     const path = ipcAddress(`peer-seen-${basename(dir)}`, join(dir, "broker.sock"));
     const server = createServer();
@@ -59,23 +60,36 @@ describe("SessionPeer: seen receipts (plan/182)", () => {
     const atSender: Envelope[] = [];
     sender.onMessage((env) => { atSender.push(env); });
     // The reader answers every request with a receipt instead of a reply.
-    reader.onMessage((env) => { void reader.send(sender.address(), { type: "seen" }, env.id); });
+    let setsRe = false;
+    reader.onMessage((env) => {
+      void reader.send(sender.address(), { $rp_seen: env.id }, setsRe ? env.id : null);
+    });
 
     await sender.start();
     await reader.start();
 
-    const outcome = await sender.request(reader.address(), { q: "status?" }, 400).then(
-      () => "resolved",
-      (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    expect(outcome).toContain("rejected");
+    // Conforming shape (`re: null`), then one that carries `re` anyway.
+    for (const variant of [false, true]) {
+      setsRe = variant;
+      const outcome = await sender.request(reader.address(), { q: `status? (${variant})` }, 400).then(
+        () => "resolved",
+        (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      expect(outcome).toContain("rejected");
+    }
 
     // The extension's own handler drops broker system frames the same way.
     const fromPeers = () => atSender.filter((env) => env.from !== "broker" && !env.from.endsWith(":broker"));
-    await waitFor("the receipt at the sender", () => fromPeers().length > 0, 2_000);
-    expect(fromPeers()).toHaveLength(1);
-    expect(fromPeers()[0]!.body).toEqual({ type: "seen" });
-    expect(fromPeers()[0]!.from).toBe(reader.address());
-    expect(fromPeers()[0]!.re).toMatch(/^[0-9a-f-]{36}$/);
+    await waitFor("both receipts at the sender", () => fromPeers().length >= 2, 2_000);
+    expect(fromPeers()).toHaveLength(2);
+    for (const receipt of fromPeers()) {
+      const id = (receipt.body as { $rp_seen?: unknown }).$rp_seen;
+      expect(id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(receipt.from).toBe(reader.address());
+    }
+    expect(fromPeers().map((receipt) => receipt.re)).toEqual([
+      null,
+      expect.stringMatching(/^[0-9a-f-]{36}$/),
+    ]);
   });
 });

@@ -3,10 +3,13 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import type { SessionPeer } from "./peer.js";
 import { MeshDeliveryRegistry, type MeshDeliveryController } from "./mesh_delivery.js";
 import { SeenReceipts } from "./receipts.js";
+import { PEEK_MAX_ITEMS } from "./inbox_text.js";
 import { registerInboxTools } from "./inbox_tools.js";
 import { NOT_IN_SESSION } from "./tools.js";
 
 const TOOL_CALL_ID = "tc_inbox";
+const ORIG_ID = "0195a000-0000-7000-8000-0000000000a1";
+const SECOND_ID = "0195a000-0000-7000-8000-0000000000a2";
 
 function harness(options: { joined?: boolean; send?: unknown } = {}) {
   const tools = new Map<string, ToolDefinition>();
@@ -14,7 +17,9 @@ function harness(options: { joined?: boolean; send?: unknown } = {}) {
   const sendMessage = vi.fn();
   const registry = new MeshDeliveryRegistry();
   const inboxPi = { sendMessage, sendUserMessage: () => undefined } as unknown as ExtensionAPI;
-  const controller: MeshDeliveryController | null = registry.for(inboxPi);
+  // As in production, the session start binds a controller even before a
+  // join (index.ts: `ext.meshDelivery.for(pi).captureContext(ctx)`).
+  const controller: MeshDeliveryController = registry.for(inboxPi);
   // Busy: the owner's turn is running, so nothing drains until the test says so.
   let idle = false;
   const ctx = { isIdle: () => idle };
@@ -26,8 +31,8 @@ function harness(options: { joined?: boolean; send?: unknown } = {}) {
   const receipts = new SeenReceipts();
   const log = vi.fn();
   registerInboxTools(pi as unknown as ExtensionAPI, {
-    getController: () => (options.joined === false ? null : controller),
-    getPeer: () => peer,
+    getController: () => controller,
+    getPeer: () => (options.joined === false ? null : peer),
     receipts,
     log,
   });
@@ -60,8 +65,6 @@ async function run(h: Harness, name: "mesh_inbox_peek" | "mesh_inbox_take", para
   return { text: result.content.map((part) => part.text ?? "").join("\n"), details: result.details };
 }
 
-const ORIG_ID = "0195a000-0000-7000-8000-0000000000a1";
-
 function waiting(h: Harness, id: string, body: unknown = `body of ${id}`, from = "/work/repo@worker", re: string | null = null) {
   h.controller.deliver({ id, from, re, body });
 }
@@ -82,7 +85,7 @@ describe("mesh_inbox_peek", () => {
     const h = harness();
     const { text, details } = await run(h, "mesh_inbox_peek");
     expect(text).toBe("No mesh message is waiting behind this turn.\nSeen receipts for your sends: none.");
-    expect(details).toEqual({ waiting: [], seen: [] });
+    expect(details).toEqual({ waiting: [], hidden: 0, seen: [] });
     expect(h.controller.waiting()).toBeNull();
     expect(h.send).not.toHaveBeenCalled();
   });
@@ -93,41 +96,52 @@ describe("mesh_inbox_peek", () => {
     const h = harness();
     waiting(h, ORIG_ID, "Can you check the build?");
     vi.setSystemTime(250_000);
-    waiting(h, "0195a000-0000-7000-8000-0000000000a2", { answer: 42 }, "/work/repo@reviewer", ORIG_ID);
+    waiting(h, SECOND_ID, { answer: 42 }, "/work/repo@reviewer", ORIG_ID);
 
     const { text, details } = await run(h, "mesh_inbox_peek");
     expect(text.split("\n")).toEqual([
       "2 mesh messages waiting behind this turn:",
       `- id=${ORIG_ID} from=/work/repo@worker age=4 min`,
       '  "Can you check the build?"',
-      "- id=0195a000-0000-7000-8000-0000000000a2 from=/work/repo@reviewer age=0 s (reply)",
+      `- id=${SECOND_ID} from=/work/repo@reviewer age=0 s (reply)`,
       '  "{"answer":42}"',
       "Seen receipts for your sends: none.",
     ]);
     expect((details.waiting as unknown[]).length).toBe(2);
-    // a peek is not a read: both still wait and nothing was sent
+    // A peek is not a read: both still wait and nothing was sent.
     expect(h.controller.waiting()?.count).toBe(2);
     expect(h.send).not.toHaveBeenCalled();
   });
 
+  test("prints at most the cap and counts the rest", async () => {
+    const h = harness();
+    for (let index = 0; index < PEEK_MAX_ITEMS + 5; index += 1) waiting(h, `m-${index}`);
+    const { text, details } = await run(h, "mesh_inbox_peek");
+    expect((details.waiting as unknown[]).length).toBe(PEEK_MAX_ITEMS);
+    expect(details.hidden).toBe(5);
+    expect(text.split("\n")[0]).toBe(`${PEEK_MAX_ITEMS + 5} mesh messages waiting behind this turn:`);
+    expect(text).toContain("- … and 5 more (take or answer some, then peek again)");
+  });
+
   test("lists seen receipts and marks them read", async () => {
     const h = harness();
-    h.receipts.record("our-1", "/work/repo@worker", 1_000);
-    expect(h.receipts.unreadCount()).toBe(1);
+    h.receipts.record("our-1", "/work/repo/worker", 1_000);
+    h.receipts.record("our-1", "/work/repo/reviewer", 2_000);
+    expect(h.receipts.unreadCount()).toBe(2);
 
     const { text, details } = await run(h, "mesh_inbox_peek");
-    expect(text).toContain("- our-1 read by /work/repo@worker");
-    expect(details.seen).toEqual([
-      { id: "our-1", seenBy: "/work/repo@worker", seenAt: 1_000, ageMs: expect.any(Number) },
-    ]);
+    expect(text).toContain("- our-1 read by /work/repo/worker");
+    expect(text).toContain("- our-1 read by /work/repo/reviewer");
+    expect((details.seen as unknown[]).length).toBe(2);
     expect(h.receipts.unreadCount()).toBe(0);
   });
 
   test("refuses with the shared not-in-a-session text before a join", async () => {
+    // The controller exists (bound at session start); the missing mesh peer is what matters.
     const h = harness({ joined: false });
     const { text, details } = await run(h, "mesh_inbox_peek");
     expect(text).toBe(NOT_IN_SESSION);
-    expect(details).toEqual({ waiting: [], seen: [] });
+    expect(details).toEqual({ waiting: [], hidden: 0, seen: [] });
   });
 });
 
@@ -135,17 +149,20 @@ describe("mesh_inbox_take", () => {
   test("takes the oldest message, returns it in the delivered-message format, and sends one seen receipt", async () => {
     const h = harness();
     waiting(h, ORIG_ID, "Can you check the build?");
-    waiting(h, "0195a000-0000-7000-8000-0000000000a2", "second");
+    waiting(h, SECOND_ID, "second");
 
     const { text, details } = await run(h, "mesh_inbox_take", {});
-    expect(text).toContain(`[agent-network] message from "/work/repo@worker" (id=${ORIG_ID}):`);
-    expect(text).toContain("Can you check the build?");
-    expect(text).toContain('call agent_send with to="/work/repo@worker" and re="' + ORIG_ID + '"');
+    expect(text).toBe(`[agent-network] message from "/work/repo@worker" (id=${ORIG_ID}):
+Can you check the build?
+
+(If a reply is expected, call agent_send with to="/work/repo@worker" and re="${ORIG_ID}".)`);
     expect(details).toEqual({ taken: true, id: ORIG_ID, from: "/work/repo@worker", re: null, seenReceiptSent: true });
 
+    // The receipt names the taken message in its body and leaves `re` unused,
+    // so a peer on an older build cannot mistake it for a reply.
     expect(h.send).toHaveBeenCalledTimes(1);
-    expect(h.send).toHaveBeenCalledWith("/work/repo@worker", { type: "seen" }, ORIG_ID);
-    expect(h.controller.waiting()?.items.map((item) => item.id)).toEqual(["0195a000-0000-7000-8000-0000000000a2"]);
+    expect(h.send).toHaveBeenCalledWith("/work/repo@worker", { $rp_seen: ORIG_ID }, null);
+    expect(h.controller.waiting()?.items.map((item) => item.id)).toEqual([SECOND_ID]);
   });
 
   test("takes the named message and leaves the order of the rest for the idle drain", async () => {
@@ -157,7 +174,7 @@ describe("mesh_inbox_take", () => {
 
     const { details } = await run(h, "mesh_inbox_take", { id: "m-2" });
     expect(details).toMatchObject({ taken: true, id: "m-2", seenReceiptSent: true });
-    expect(h.send).toHaveBeenCalledWith("/work/repo@worker", { type: "seen" }, "m-2");
+    expect(h.send).toHaveBeenCalledWith("/work/repo@worker", { $rp_seen: "m-2" }, null);
 
     h.setIdle(true);
     h.controller.agentEnd();
@@ -204,18 +221,22 @@ describe("mesh_inbox_take", () => {
     expect(h.send).not.toHaveBeenCalled();
   });
 
-  test("refuses before a join", async () => {
+  test("refuses before a join and leaves the message queued", async () => {
     const h = harness({ joined: false });
+    waiting(h, "m-1", "only");
     const { text, details } = await run(h, "mesh_inbox_take");
     expect(text).toBe(NOT_IN_SESSION);
     expect(details).toEqual({ taken: false, error: NOT_IN_SESSION });
+    // Nothing was taken behind the refusal: a later join still finds it.
+    expect(h.controller.waiting()?.count).toBe(1);
   });
 
-  test("the take counts even when the receipt cannot be sent", async () => {
+  test("the take counts when the receipt cannot be sent, and the agent is told", async () => {
     const h = harness({ send: () => Promise.reject(new Error("socket gone")) });
     waiting(h, "m-1", "only");
     const { text, details } = await run(h, "mesh_inbox_take", { id: "m-1" });
     expect(text).toContain("only");
+    expect(text).toContain("(The sender was NOT notified: the seen receipt could not be sent: socket gone.)");
     expect(details).toMatchObject({ taken: true, id: "m-1", seenReceiptSent: false, error: "socket gone" });
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining('seen receipt for "m-1" could not be sent: socket gone'));
     expect(h.controller.waiting()).toBeNull();

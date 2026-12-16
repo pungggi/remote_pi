@@ -196,7 +196,7 @@ import {
   toWebSocketUrl,
 } from "./config.js";
 import { toPhoneReachableUrl } from "./lan.js";
-import { isSeenReceipt } from "./session/envelope.js";
+import { seenReceiptId } from "./session/envelope.js";
 import { Box, Container, Image, Text } from "@earendil-works/pi-tui";
 import {
   ext,
@@ -5534,8 +5534,9 @@ function _deliverMeshMessageToAgent(
   // agent read it early with `mesh_inbox_take`. It is not a content reply.
   // Record it and stop, before delegation tracking (plan/180) and delivery:
   // a receipt never starts a turn and never settles a delegation.
-  if (isSeenReceipt(env.body, env.re)) {
-    ext.seenReceipts.record(env.re, env.from, Date.now());
+  const seenId = seenReceiptId(env.body);
+  if (seenId !== null) {
+    ext.seenReceipts.record(seenId, env.from, Date.now());
     return;
   }
   // Plan/180 — correlate replies (`env.re`) with tracked outgoing delegations.

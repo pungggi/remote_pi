@@ -4,7 +4,7 @@ import {
   envelope,
   EnvelopeError,
   hasTransportErrorType,
-  isSeenReceipt,
+  seenReceiptId,
   isUuid,
   parse,
   serialize,
@@ -151,22 +151,30 @@ describe("parse rejects malformed envelopes", () => {
   });
 });
 
-describe("isSeenReceipt (plan/182)", () => {
+describe("seenReceiptId (plan/182)", () => {
   const id = uuidv7();
 
-  test("accepts a seen body that answers a real message id", () => {
-    expect(isSeenReceipt({ type: "seen" }, id)).toBe(true);
-    expect(isSeenReceipt({ type: "seen", extra: 1 }, id)).toBe(true);
-    expect(isSeenReceipt(Object.create(null, { type: { value: "seen" } }) as object, id)).toBe(true);
+  test("answers the taken message id of a receipt", () => {
+    expect(seenReceiptId({ $rp_seen: id })).toBe(id);
+    expect(seenReceiptId({ $rp_seen: id, note: "extra keys are allowed" })).toBe(id);
+    expect(
+      seenReceiptId(Object.create(null, { $rp_seen: { value: id } }) as object),
+    ).toBe(id);
   });
 
-  test("rejects other bodies, a missing or malformed re, and non-objects", () => {
-    expect(isSeenReceipt({ type: "reply" }, id)).toBe(false);
-    expect(isSeenReceipt({ type: "seen" }, null)).toBe(false);
-    expect(isSeenReceipt({ type: "seen" }, "not-a-uuid")).toBe(false);
-    expect(isSeenReceipt([{ type: "seen" }], id)).toBe(false);
-    expect(isSeenReceipt("seen", id)).toBe(false);
-    expect(isSeenReceipt(null, id)).toBe(false);
-    expect(isSeenReceipt(undefined, undefined)).toBe(false);
+  test("an ordinary reply is never a receipt, whatever its `type` says", () => {
+    expect(seenReceiptId({ type: "seen" })).toBeNull();
+    expect(seenReceiptId({ type: "seen", id })).toBeNull();
+    expect(seenReceiptId({ $rp_control: { op: "list_models" } })).toBeNull();
+  });
+
+  test("rejects a missing or malformed id and non-objects", () => {
+    expect(seenReceiptId({ $rp_seen: "not-a-uuid" })).toBeNull();
+    expect(seenReceiptId({ $rp_seen: 42 })).toBeNull();
+    expect(seenReceiptId({})).toBeNull();
+    expect(seenReceiptId([{ $rp_seen: id }])).toBeNull();
+    expect(seenReceiptId("$rp_seen")).toBeNull();
+    expect(seenReceiptId(null)).toBeNull();
+    expect(seenReceiptId(undefined)).toBeNull();
   });
 });

@@ -114,16 +114,16 @@ export function registerAgentTools(
       "Send a message to another Pi agent in the current local session and " +
       "wait for the broker's delivery ACK. Delivery is reliable: a peer that " +
       "is mid-turn still receives the message, so you never need to retry. It " +
-      "is queued behind the peer's current turn and read when that turn ends. " +
-      "A busy Pi peer (plan/182 and later) is told that messages wait and may " +
-      "read one early with `mesh_inbox_take`. Returns one of: `received` " +
-      "(queued at the peer; this does not mean it was read), `denied` (no " +
+      "is handed to the peer's inbox; a busy Pi peer reads it when its current " +
+      "turn ends (plan/182 and later: it is told that messages wait and may " +
+      "read one early with `mesh_inbox_take`). Returns one of: `received` " +
+      "(handed to the peer's inbox; this does not mean it was read), `denied` (no " +
       "broker confirmed the address; cross-PC this is final only after a " +
       "short grace, and `details.answers` names who denied), `timeout` (no ACK in 5s — peer offline / transport error), " +
       "`sent` (broadcast/multicast — no ACK semantics). Use `re` to mark this " +
       "message as a reply to an incoming envelope's `id` (correlation only).",
     promptSnippet:
-      "agent_send({to, body, re?}): unicast → returns {status: received|denied|timeout} (received = queued behind the peer's current turn; delivery is reliable; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
+      "agent_send({to, body, re?}): unicast → returns {status: received|denied|timeout} (received = handed to the peer's inbox; delivery is reliable; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
     parameters: SendParams,
     execute: async (_toolCallId, params) => {
       const rawParams = params as unknown as Record<string, unknown>;
@@ -353,7 +353,7 @@ function _formatAck(to: string, ack: AckResult, re: string | null | undefined): 
 
   switch (ack.status) {
     case "received":
-      return `Delivered to "${to}"${reSuffix} — queued behind the peer's current turn; read when that turn ends.`;
+      return `Delivered to "${to}"${reSuffix} — handed to the peer's inbox; a busy Pi peer reads it when its current turn ends.`;
     case "busy":
       // plan/34 removed busy-drop: the current broker never returns `busy`. If
       // we still see it, an OUT-OF-DATE broker leader dropped the message — so

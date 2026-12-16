@@ -1,8 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { SessionPeer } from "./peer.js";
+import { SEEN_RECEIPT_KEY } from "./envelope.js";
 import { meshMessageForAgent, type MeshDeliveryController } from "./mesh_delivery.js";
 import type { SeenReceipt, SeenReceipts } from "./receipts.js";
-import { PEEK_PREVIEW_CHARS, formatPeek, type InboxItem } from "./inbox_text.js";
+import { PEEK_MAX_ITEMS, PEEK_PREVIEW_CHARS, formatPeek, type InboxItem } from "./inbox_text.js";
 import { NOT_IN_SESSION } from "./tools.js";
 
 // Hand-written JSON Schema literals, like session/tools.ts (plan/143): pi
@@ -10,21 +11,20 @@ import { NOT_IN_SESSION } from "./tools.js";
 // thin entry's static graph.
 const jsonSchema = (s: object) => s as unknown as never;
 
-const SEEN_RECEIPT_BODY = { type: "seen" } as const;
-
 export interface InboxToolDeps {
-  /** The delivery FIFO of the session that owns these tools. Null before `/remote-pi join`. */
+  /** The delivery FIFO of the session that owns these tools. */
   getController: () => MeshDeliveryController | null;
-  /** Used only to send the `seen` receipt. Null while the mesh is not joined. */
+  /** Null while the session has not joined the mesh. The tools refuse then, like `agent_send`. */
   getPeer: () => SessionPeer | null;
   /** Receipts for our own sends, shown by `mesh_inbox_peek`. */
   receipts: SeenReceipts;
-  /** Diagnostic sink for a receipt that could not be handed to the mesh. */
+  /** Diagnostic sink for a receipt that could not be handed to the mesh. Defaults to `console.warn`. */
   log?: (message: string) => void;
 }
 
 interface PeekDetails {
   waiting: InboxItem[];
+  hidden: number;
   seen: SeenReceipt[];
 }
 
@@ -42,14 +42,14 @@ function textResult<T>(text: string, details: T) {
   return { content: [{ type: "text" as const, text }], details };
 }
 
-function peekDetails(deps: InboxToolDeps): PeekDetails | null {
-  const controller = deps.getController();
-  if (!controller) return null;
-  const waiting = controller.waiting(Date.now(), PEEK_PREVIEW_CHARS)?.items ?? [];
+function peekDetails(deps: InboxToolDeps): PeekDetails {
+  const snapshot = deps.getController()?.waiting(Date.now(), PEEK_PREVIEW_CHARS, PEEK_MAX_ITEMS);
+  const waiting = snapshot?.items ?? [];
+  const shown = waiting.slice(0, PEEK_MAX_ITEMS);
   const seen = deps.receipts.list();
   // Listing the receipts is reading them: the notice stops repeating them.
   deps.receipts.markAllRead();
-  return { waiting, seen };
+  return { waiting: shown, hidden: waiting.length - shown.length, seen };
 }
 
 /**
@@ -63,9 +63,10 @@ function peekDetails(deps: InboxToolDeps): PeekDetails | null {
  *   - `mesh_inbox_take`  reads ONE waiting message now and removes it from
  *                        the FIFO, so the idle drain cannot deliver it twice.
  *                        It tells the sender with a `seen` receipt, which
- *                        means "read", not "answered".
+ *                        means "read early", not "answered".
  */
 export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void {
+  const log = deps.log ?? ((message: string) => console.warn(message));
   const PeekParams = jsonSchema({ type: "object", properties: {} });
 
   const TakeParams = jsonSchema({
@@ -93,9 +94,11 @@ export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void 
       "mesh_inbox_peek(): lists agent-network messages waiting behind your current turn (id, from, age, preview) without reading them, plus seen receipts for your sends.",
     parameters: PeekParams,
     execute: async () => {
+      if (!deps.getPeer()) {
+        return textResult(NOT_IN_SESSION, { waiting: [], hidden: 0, seen: [] } satisfies PeekDetails);
+      }
       const details = peekDetails(deps);
-      if (!details) return textResult(NOT_IN_SESSION, { waiting: [], seen: [] } satisfies PeekDetails);
-      return textResult(formatPeek(details.waiting, details.seen), details);
+      return textResult(formatPeek(details.waiting, details.hidden, details.seen), details);
     },
   });
 
@@ -126,8 +129,9 @@ export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void 
       }
       const id = typeof raw["id"] === "string" && raw["id"].length > 0 ? raw["id"] : null;
 
+      const peer = deps.getPeer();
       const controller = deps.getController();
-      if (!controller) {
+      if (!peer || !controller) {
         return textResult(NOT_IN_SESSION, { taken: false, error: NOT_IN_SESSION } satisfies TakeDetails);
       }
 
@@ -140,29 +144,32 @@ export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void 
       }
 
       // The take counts even if the receipt fails: the agent has the message.
-      let seenReceiptSent = false;
-      let error: string | undefined;
-      const peer = deps.getPeer();
-      if (peer) {
-        try {
-          await peer.send(env.from, SEEN_RECEIPT_BODY, env.id);
-          seenReceiptSent = true;
-        } catch (err) {
-          error = err instanceof Error ? err.message : String(err);
-          deps.log?.(`[remote-pi] seen receipt for "${env.id}" could not be sent: ${error}`);
-        }
-      } else {
-        error = NOT_IN_SESSION;
+      // It is told, so it does not rely on a notification that never went out.
+      const messageText = meshMessageForAgent(env).content;
+      try {
+        await peer.send(env.from, { [SEEN_RECEIPT_KEY]: env.id }, null);
+        return textResult(messageText, {
+          taken: true,
+          id: env.id,
+          from: env.from,
+          re: env.re,
+          seenReceiptSent: true,
+        } satisfies TakeDetails);
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        log(`[remote-pi] seen receipt for "${env.id}" could not be sent: ${error}`);
+        return textResult(
+          `${messageText}\n\n(The sender was NOT notified: the seen receipt could not be sent: ${error}.)`,
+          {
+            taken: true,
+            id: env.id,
+            from: env.from,
+            re: env.re,
+            seenReceiptSent: false,
+            error,
+          } satisfies TakeDetails,
+        );
       }
-
-      return textResult(meshMessageForAgent(env).content, {
-        taken: true,
-        id: env.id,
-        from: env.from,
-        re: env.re,
-        seenReceiptSent,
-        ...(error ? { error } : {}),
-      } satisfies TakeDetails);
     },
   });
 }

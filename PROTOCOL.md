@@ -115,29 +115,32 @@ path and changes nothing about that default.
   delivered a second time.
 
 **Inbox notice**: while the FIFO is not empty, the peer's next model call gets
-one notice with up to three entries. It exists only in the model context: it
-is not written to the transcript and costs nothing when the FIFO is empty.
+one notice with up to three entries, each with its `id`. While a receipt is
+unread, the notice carries one line about it, also when the FIFO is empty.
+It exists only in the model context: it is not written to the transcript,
+and a session with an empty FIFO and no unread receipt gets nothing.
 
 **`seen` receipt**: `mesh_inbox_take` answers each taken envelope with a
-normal envelope to the exact `from` the message carried:
+normal envelope to the exact `from` the message carried. The body names the
+taken message with a reserved key, like `$rp_control`, and `re` stays `null`:
 
 ```json
-{ "type": "seen" }
+{ "$rp_seen": "<id of the taken message>" }
 ```
-
-`re` is set to the taken message's `id`.
 
 | Rule | Meaning |
 |---|---|
 | Informational only | Any peer can send one. Nothing gates on it. |
-| Means "read", not "answered" | A content reply is a separate envelope. |
+| Means "read early", not "answered" | Only `mesh_inbox_take` sends it. A message read at the end of the recipient's turn sends none. |
 | Never starts a turn | A Pi peer records it and drops it before the inbox. |
 | Not a reply | It settles neither a delegation (plan/180) nor a pending `agent_request`. |
-| Not durable | Kept in memory for the session, newest 50. |
-| Only on `take` | Normal delivery at idle sends no receipt. |
+| Not durable | Kept in memory for the session, newest 50, one entry per message and reader. |
+| Shown until read | `mesh_inbox_peek` lists it. The inbox notice carries one line about it until the agent peeks or its turn ends. |
 
 - **Old Pi peers** (before plan/182) deliver the small JSON body as an
-  ordinary message at their next turn.
+  ordinary message at their next turn. Because `re` is `null`, they neither
+  resolve a pending `agent_request` with it nor settle a delegation through
+  it.
 - **MCP hosts** (AGY) drop receipts before the conversational inbox.
 - **Cross-PC** uses the same envelope. The receipt goes to the `from` the
   message carried, as ACKs do.

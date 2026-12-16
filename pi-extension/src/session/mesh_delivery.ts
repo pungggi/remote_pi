@@ -117,19 +117,21 @@ export class MeshDeliveryController {
   /**
    * Plan/182 — read-only view of the FIFO, oldest first, for the inbox
    * notice and `mesh_inbox_peek`. `null` when nothing waits, so the context
-   * hook can return without allocating.
+   * hook can return without allocating. Only the first `limit` entries pay
+   * for a preview: a flood must not be stringified on every model call.
    */
   waiting(
     now: number = Date.now(),
     previewChars: number = NOTICE_PREVIEW_CHARS,
+    limit: number = Number.POSITIVE_INFINITY,
   ): InboxSnapshot | null {
     if (this.disposed || this.pending.length === 0) return null;
-    const items = this.pending.map((entry) => ({
+    const items = this.pending.map((entry, index) => ({
       id: entry.env.id,
       from: entry.env.from,
       re: entry.env.re,
       ageMs: Math.max(0, now - entry.at),
-      preview: bodyPreview(entry.env.body, previewChars),
+      preview: index < limit ? bodyPreview(entry.env.body, previewChars) : "",
     }));
     return { count: items.length, oldestAgeMs: items[0]!.ageMs, items };
   }

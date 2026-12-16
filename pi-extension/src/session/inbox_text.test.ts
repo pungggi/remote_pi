@@ -2,18 +2,22 @@ import { describe, expect, test } from "vitest";
 import {
   INBOX_NOTICE_CUSTOM_TYPE,
   NOTICE_PREVIEW_CHARS,
+  PEEK_MAX_ITEMS,
   bodyPreview,
   formatAge,
   formatInboxNotice,
   formatPeek,
+  formatReceiptNotice,
   inboxNoticeMessage,
   type InboxItem,
   type InboxSnapshot,
 } from "./inbox_text.js";
 
+const ID = "0195a000-0000-7000-8000-000000000001";
+
 function item(overrides: Partial<InboxItem> = {}): InboxItem {
   return {
-    id: "0195a000-0000-7000-8000-000000000001",
+    id: ID,
     from: "/work/repo@worker",
     re: null,
     ageMs: 240_000,
@@ -66,25 +70,27 @@ describe("formatAge", () => {
 });
 
 describe("formatInboxNotice", () => {
-  test("names one waiting message with its age", () => {
+  test("names one waiting message with its id, its age, and singular wording", () => {
     const text = formatInboxNotice(snapshot([item()]), 0);
     expect(text).toBe(
-      '[remote-pi inbox] 1 mesh message is waiting behind this turn (for 4 min), not delivered yet.\n' +
-        '- /work/repo@worker: "Can you check the build?"\n' +
-        "Read one now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), " +
-        "or list them with mesh_inbox_peek(). Leave them and they are delivered when this turn ends.",
+      `[remote-pi inbox] 1 mesh message is waiting behind this turn (for 4 min), not delivered yet.\n` +
+        `- /work/repo@worker (id=${ID}): "Can you check the build?"\n` +
+        "Read it now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), " +
+        "or list it with mesh_inbox_peek(). Leave it and it is delivered when this turn ends.",
     );
   });
 
   test("shows the oldest age for several messages and marks replies", () => {
     const text = formatInboxNotice(
-      snapshot([item(), item({ id: "b", re: "a", ageMs: 1_000, preview: "done" })]),
+      snapshot([item(), item({ id: "id-b", re: "id-a", ageMs: 1_000, preview: "done" })]),
       0,
     );
     expect(text.split("\n")[0]).toBe(
       "[remote-pi inbox] 2 mesh messages are waiting behind this turn (oldest for 4 min), not delivered yet.",
     );
-    expect(text).toContain('- /work/repo@worker: "done" (reply)');
+    expect(text.split("\n")[1]).toBe(`- /work/repo@worker (id=${ID}): "Can you check the build?"`);
+    expect(text.split("\n")[2]).toBe('- /work/repo@worker (id=id-b): "done" (reply)');
+    expect(text).toContain("or list them with mesh_inbox_peek(). Leave them and they are delivered when this turn ends.");
     expect(text).not.toContain("Seen by");
   });
 
@@ -99,13 +105,30 @@ describe("formatInboxNotice", () => {
   });
 
   test("adds a one-line summary of unread receipts, singular and plural", () => {
-    expect(formatInboxNotice(snapshot([item()]), 1).endsWith(
+    const one = formatInboxNotice(snapshot([item()]), 1);
+    expect(one.endsWith(
       ". Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
     )).toBe(true);
-    expect(formatInboxNotice(snapshot([item()]), 3).endsWith(
+    const three = formatInboxNotice(snapshot([item()]), 3);
+    expect(three.endsWith(
       ". Seen by their recipients: 3 of your messages (mesh_inbox_peek shows which).",
     )).toBe(true);
     expect(formatInboxNotice(snapshot([item()]), 0)).not.toContain("Seen by");
+  });
+});
+
+describe("formatReceiptNotice", () => {
+  test("is one line for a sender whose inbox is empty", () => {
+    expect(formatReceiptNotice(1)).toBe(
+      "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
+    );
+    expect(formatReceiptNotice(2)).toBe(
+      "[remote-pi inbox] No mesh message is waiting. Seen by their recipients: 2 of your messages (mesh_inbox_peek shows which).",
+    );
+  });
+
+  test("without an unread receipt it is the bare statement, which the hook never renders", () => {
+    expect(formatReceiptNotice(0)).toBe("[remote-pi inbox] No mesh message is waiting.");
   });
 });
 
@@ -123,7 +146,7 @@ describe("inboxNoticeMessage", () => {
 
 describe("formatPeek", () => {
   test("says so when nothing waits and lists no receipts", () => {
-    expect(formatPeek([], [])).toBe(
+    expect(formatPeek([], 0, [])).toBe(
       "No mesh message is waiting behind this turn.\nSeen receipts for your sends: none.",
     );
   });
@@ -131,11 +154,12 @@ describe("formatPeek", () => {
   test("lists waiting messages with the id needed to take or reply", () => {
     const text = formatPeek(
       [item(), item({ id: "id-b", from: "/work/repo@reviewer", re: "id-a", ageMs: 12_000, preview: "done" })],
+      0,
       [],
     );
     expect(text.split("\n")).toEqual([
       "2 mesh messages waiting behind this turn:",
-      `- id=0195a000-0000-7000-8000-000000000001 from=/work/repo@worker age=4 min`,
+      `- id=${ID} from=/work/repo@worker age=4 min`,
       '  "Can you check the build?"',
       "- id=id-b from=/work/repo@reviewer age=12 s (reply)",
       '  "done"',
@@ -143,16 +167,26 @@ describe("formatPeek", () => {
     ]);
   });
 
+  test("counts the messages beyond the cap instead of printing them", () => {
+    const shown = Array.from({ length: PEEK_MAX_ITEMS }, (_, index) =>
+      item({ id: `id-${index}`, preview: `message ${index}` }),
+    );
+    const text = formatPeek(shown, 7, []);
+    expect(text.split("\n")[0]).toBe(`${PEEK_MAX_ITEMS + 7} mesh messages waiting behind this turn:`);
+    expect(text.split("\n").filter((line) => line.startsWith("- id="))).toHaveLength(PEEK_MAX_ITEMS);
+    expect(text).toContain("- … and 7 more (take or answer some, then peek again)");
+  });
+
   test("lists receipts oldest first with sender and age", () => {
-    const text = formatPeek([], [
+    const text = formatPeek([], 0, [
       { id: "our-1", seenBy: "/work/repo@worker", seenAt: 1_000, ageMs: 120_000 },
-      { id: "our-2", seenBy: "/work/repo@reviewer", seenAt: 2_000, ageMs: 5_000 },
+      { id: "our-1", seenBy: "/work/repo/reviewer", seenAt: 2_000, ageMs: 5_000 },
     ]);
     expect(text).toBe(
       "No mesh message is waiting behind this turn.\n" +
         "Seen receipts for your sends (oldest first):\n" +
         "- our-1 read by /work/repo@worker 2 min ago\n" +
-        "- our-2 read by /work/repo@reviewer 5 s ago",
+        "- our-1 read by /work/repo/reviewer 5 s ago",
     );
   });
 });

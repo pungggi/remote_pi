@@ -20,13 +20,17 @@ describe("SeenReceipts (plan/182)", () => {
     expect(receipts.list(10_000)).toHaveLength(2);
   });
 
-  test("the first receipt for a message wins", () => {
+  test("keeps one entry per message and reader: the first receipt per pair wins", () => {
     const receipts = new SeenReceipts();
     expect(receipts.record("m-1", "/w@reader", 1_000)).toBe(true);
-    expect(receipts.record("m-1", "/w@forgery", 2_000)).toBe(false);
-    expect(receipts.unreadCount()).toBe(1);
-    expect(receipts.list(3_000)).toEqual([
-      { id: "m-1", seenBy: "/w@reader", seenAt: 1_000, ageMs: 2_000 },
+    // The same reader again is a duplicate.
+    expect(receipts.record("m-1", "/w@reader", 2_000)).toBe(false);
+    // Another reader of the same message is news: a multicast read by two peers.
+    expect(receipts.record("m-1", "/w@other", 3_000)).toBe(true);
+    expect(receipts.unreadCount()).toBe(2);
+    expect(receipts.list(4_000)).toEqual([
+      { id: "m-1", seenBy: "/w@reader", seenAt: 1_000, ageMs: 3_000 },
+      { id: "m-1", seenBy: "/w@other", seenAt: 3_000, ageMs: 1_000 },
     ]);
   });
 

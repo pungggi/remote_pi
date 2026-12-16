@@ -64,8 +64,9 @@ it.** How a message reaches you depends on your runtime:
   channel push (`📨 Message from …`) may nudge you mid-session; still call
   `get_messages` for the full structured payload.
 
-- **Pi:** the runtime delivers each incoming message directly as a new turn
-  input the moment it arrives — no polling, no `get_messages`. You'll see it
+- **Pi:** the runtime queues each incoming message and delivers it as a turn
+  input when the current turn ends (plan/150), or mid-turn with
+  `mesh_inbox_take` (plan/182). No polling, no `get_messages`. You'll see it
   prefixed `[agent-network] message from "<peer>" (id=…, re=…)`.
 
 Either way: no busy sleep/poll-loop. Replies to your own sends arrive on a
@@ -195,7 +196,9 @@ What to do when an answer is time-critical:
 - **Keep your own turns short**, so replies do not wait behind your work.
 - **Keep non-urgent state in a shared file** (a blackboard), not in messages.
 - **Check receipts instead of re-sending**: `mesh_inbox_peek` lists `seen`
-  receipts for your sends. No receipt means the message still waits.
+  receipts for your sends. A receipt means the peer read your message early.
+  No receipt does not mean it was not read: a message read at the end of the
+  recipient's turn sends none.
 
 ### Reading your own inbox mid-turn (Pi peers)
 
@@ -204,8 +207,9 @@ What to do when an answer is time-critical:
 | `mesh_inbox_peek()` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` receipts for your sends. | Nothing: the messages stay queued. |
 | `mesh_inbox_take({ id? })` | Reads ONE waiting message now and removes it from the queue. Without `id`, the oldest. | The sender gets a `seen` receipt. The message is not delivered again. |
 
-A `seen` receipt means "read", not "answered". It never starts a turn: you
-see it in `mesh_inbox_peek` and as one line in your next inbox notice.
+A `seen` receipt means "read early", not "answered". It never starts a turn:
+`mesh_inbox_peek` lists it, and the inbox notice carries one line about it
+until you peek or your turn ends.
 
 ---
 

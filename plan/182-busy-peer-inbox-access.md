@@ -249,6 +249,29 @@ blackboard file (F), the full receipt chain (`handled`, `message_status`,
    follows PR1, because it uses the inbox depth.
 4. E applies to the existing `PreInvocation` nudge. No priority field.
 
+## Amendments after the review of PR1 (2026-12-16)
+
+An independent reviewer found four MEDIUM issues in PR1. Three of them
+change decisions above. They are recorded here instead of being edited in
+silently.
+
+1. **Receipt shape (decision 4)**: the receipt body is
+   `{ "$rp_seen": "<taken message id>" }` with `re: null`, not
+   `{ type: "seen" }` with `re = <id>`. Reason: a peer on an older build
+   correlates any envelope by `re`, so the first shape let a receipt resolve
+   a pending `agent_request` and settle a delegation. The reserved `$rp_` key
+   also keeps an ordinary reply with `type: "seen"` from being dropped.
+2. **Receipt line of the notice (decisions 2 and 5)**: the line repeats on
+   every model call until the agent peeks or the turn ends, and it is a
+   notice of its own while the inbox is empty. Reason: shown once, it was
+   gone before a stateless model could act on it, and a sender's inbox is
+   usually empty.
+3. **Bounds**: `mesh_inbox_peek` prints at most 20 messages with a preview.
+   The notice and the FIFO compute previews only for what they show.
+
+Not changed, by decision: the tools are registered for every session like
+`agent_send`, and the receipt store is per process like `ext.delegations`.
+
 ## Next plans
 
 - `seen` on idle delivery, together with a durability decision.

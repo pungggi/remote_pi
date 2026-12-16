@@ -44,7 +44,7 @@ import {
   isAgyMcpHost,
 } from "../session/agy_wake.js";
 import { extractRpControl, handleMcpControlEnvelope } from "./control_handler.js";
-import { classifyInboundEnvelope } from "./inbound.js";
+import { classifyInboundEnvelope, toConversationalMessage } from "./inbound.js";
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
 import { resolveRelayUrl } from "../config.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
@@ -599,17 +599,10 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
       return;
     }
 
-    // Plan/182 — `seen` receipts are dropped here, before the conversational
-    // inbox (see classifyInboundEnvelope).
-    if (inbound !== "message") return;
-
-    const msg: InboxMessageLike = {
-      from: env.from,
-      body: env.body,
-      id: env.id,
-      re: env.re,
-      at: isoNow(),
-    };
+    // Plan/182 — only a conversational envelope becomes an inbox entry:
+    // `seen` receipts are dropped here (see classifyInboundEnvelope).
+    const msg = toConversationalMessage(env, isoNow());
+    if (!msg) return;
     inbox.push(msg);
     void mcp.server.notification({
       method: "notifications/claude/channel",
