@@ -9,6 +9,7 @@ import {
   parse,
   serialize,
   EnvelopeError,
+  seenReceiptId,
 } from "./envelope.js";
 import {
   joinOrLead,
@@ -671,6 +672,14 @@ export class SessionPeer {
           }
         }
       }
+      return;
+    }
+
+    // Plan/182 — a `seen` receipt acknowledges early reading and is not the
+    // reply. Receipts carry `re: null`, so nothing here applies to them; one
+    // that carries a `re` anyway must still never resolve a pending request.
+    if (env.re && seenReceiptId(env.body) !== null) {
+      this._dispatchToHandlers(env);
       return;
     }
 

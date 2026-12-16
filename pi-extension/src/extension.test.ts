@@ -1389,6 +1389,150 @@ describe("agent-network mesh delivery", () => {
     expect(meshContents(bSend)).toEqual([expect.stringContaining("replacement-session")]);
     expect(meshContents(bSend)[0]).not.toContain("old-session");
   });
+
+  // Plan/182 — inbox notice (context only) and `seen` receipts
+  describe("early read (plan/182)", () => {
+    const N1 = "0195b000-0000-7000-8000-0000000000a1";
+    const N2 = "0195b000-0000-7000-8000-0000000000a2";
+    const N3 = "0195b000-0000-7000-8000-0000000000a3";
+    const N4 = "0195b000-0000-7000-8000-0000000000a4";
+    const history = [{ role: "user", content: "hello" }];
+    const notices = (h: ReturnType<typeof captureEventHarness>) =>
+      (h.handler("context")({ type: "context", messages: history }) as { messages: unknown[] }).messages;
+    const lastNotice = (h: ReturnType<typeof captureEventHarness>) =>
+      (notices(h)[notices(h).length - 1] as { content?: string } | undefined)?.content ?? "";
+    const busySession = () => {
+      const a = session();
+      let idle = false;
+      const aCtx = { isIdle: () => idle };
+      a.handler("session_start")({ type: "session_start" }, aCtx);
+      a.handler("agent_start")({ type: "agent_start" }, aCtx);
+      _activateMeshDeliveryOwnerForTest(a.pi, aCtx);
+      ext.seenReceipts.clear();
+      return { a, aCtx, setIdle: (value: boolean) => { idle = value; } };
+    };
+
+    test("a busy owner gets one context-only inbox notice per model call; an idle one gets none", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(50_000);
+      const { a, aCtx, setIdle } = busySession();
+
+      // Nothing waits: the hook returns exactly what it returned before.
+      expect(notices(a)).toEqual(history);
+
+      _deliverMeshMessageToAgentForTest({ id: N1, from: "/work/repo@worker", re: null, body: "Can you check the build?" });
+      vi.setSystemTime(274_000);
+      _deliverMeshMessageToAgentForTest({ id: N2, from: "/work/repo@reviewer", re: N1, body: "done" });
+      await Promise.resolve();
+
+      const messages = notices(a);
+      expect(messages).toHaveLength(2);
+      expect(messages[0]).toBe(history[0]);
+      const notice = messages[1] as { role: string; customType: string; content: string; display: boolean };
+      expect(notice).toMatchObject({ role: "custom", customType: "remote-pi:inbox-notice", display: true });
+      expect(notice.content.split("\n")).toEqual([
+        "[remote-pi inbox] 2 mesh messages are waiting behind this turn (oldest for 3 min), not delivered yet.",
+        `- /work/repo@worker (id=${N1}): "Can you check the build?"`,
+        `- /work/repo@reviewer (id=${N2}): "done" (reply)`,
+        "Read one now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), or list them with " +
+          "mesh_inbox_peek(). Leave them and they are delivered when this turn ends.",
+      ]);
+
+      // Context only: nothing was appended to the transcript while busy.
+      expect(sent(a)).not.toHaveBeenCalled();
+      // The messages still wait, so the next call repeats the notice.
+      expect(notices(a)).toHaveLength(2);
+
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      setIdle(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(meshContents(sent(a))).toHaveLength(2);
+      expect(notices(a)).toEqual(history);
+    });
+
+    test("an unread receipt is a one-line notice of its own and repeats until peek or turn end", async () => {
+      vi.useFakeTimers();
+      const { a, aCtx } = busySession();
+
+      // Empty inbox, no receipt: nothing.
+      expect(notices(a)).toEqual(history);
+
+      // Empty inbox, unread receipts from two readers of one message: one
+      // line about one message, on every call of the turn.
+      ext.seenReceipts.record(N1, "/work/repo/worker", Date.now());
+      ext.seenReceipts.record(N1, "/work/repo/reviewer", Date.now());
+      expect(notices(a)).toHaveLength(2);
+      expect(lastNotice(a)).toBe(
+        "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
+      );
+      expect(ext.seenReceipts.unreadCount()).toBe(2);
+      expect(notices(a)).toHaveLength(2);
+
+      // With a waiting message the receipt rides along.
+      _deliverMeshMessageToAgentForTest({ id: N2, from: "/work/repo/worker", re: null, body: "next?" });
+      await Promise.resolve();
+      expect(lastNotice(a)).toContain(`- /work/repo/worker (id=${N2}): "next?"`);
+      expect(lastNotice(a)).toContain("Seen by its recipient: 1 of your messages");
+
+      // peek reads the receipts: the line is gone.
+      ext.seenReceipts.markAllRead();
+      expect(lastNotice(a)).not.toContain("Seen by");
+
+      // The end of the turn retires only what a model call showed. A receipt
+      // that arrived after the last call stays unread and is shown next turn.
+      ext.seenReceipts.record(N3, "/work/repo/worker", Date.now());
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      expect(ext.seenReceipts.unreadCount()).toBe(1);
+      expect(lastNotice(a)).toContain("Seen by its recipient: 1 of your messages");
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      expect(ext.seenReceipts.unreadCount()).toBe(0);
+    });
+
+    test("a seen receipt is recorded, never delivered, and does not settle a delegation", async () => {
+      vi.useFakeTimers();
+      const a = session();
+      const aCtx = { isIdle: () => true };
+      a.handler("session_start")({ type: "session_start" }, aCtx);
+      _activateMeshDeliveryOwnerForTest(a.pi, aCtx);
+      const aSend = sent(a);
+      ext.seenReceipts.clear();
+      ext.delegations.reset();
+
+      const token = ext.delegations.beginSend({
+        to: "/work/repo/worker", body: "check the build", source: "agent_send",
+      });
+      ext.delegations.settleSend(token, { ok: true, id: N1, status: "received" });
+      expect(ext.delegations.list()[0]).toMatchObject({ id: N1, status: "delivered", replyCount: 0 });
+
+      vi.setSystemTime(900_000);
+      // The receipt names the taken message in its body and leaves `re` unused.
+      _deliverMeshMessageToAgentForTest({ id: N2, from: "/work/repo/worker", re: null, body: { $rp_seen: N1 } });
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(ext.seenReceipts.list(900_000)).toEqual([
+        { id: N1, seenBy: "/work/repo/worker", seenAt: 900_000, ageMs: 0 },
+      ]);
+      // No turn and no transcript entry for a receipt.
+      expect(aSend).not.toHaveBeenCalled();
+      expect(ext.delegations.list()[0]).toMatchObject({ status: "delivered", replyCount: 0 });
+
+      // A receipt that carries a `re` anyway is still only a receipt.
+      _deliverMeshMessageToAgentForTest({ id: N3, from: "/work/repo/reviewer", re: N1, body: { $rp_seen: N1 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(aSend).not.toHaveBeenCalled();
+      expect(ext.delegations.list()[0]).toMatchObject({ status: "delivered", replyCount: 0 });
+      expect(ext.seenReceipts.list()).toHaveLength(2);
+
+      // An ordinary reply is what reaches the agent and settles the delegation,
+      // even when its body happens to carry `type: "seen"`.
+      _deliverMeshMessageToAgentForTest({ id: N4, from: "/work/repo/worker", re: N1, body: { type: "seen", answer: 42 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(meshContents(aSend)).toHaveLength(1);
+      expect(ext.delegations.list()[0]).toMatchObject({ status: "completed", replyCount: 1 });
+      expect(ext.seenReceipts.list()).toHaveLength(2);
+    });
+  });
 });
 
 // ── user_input mirroring (local terminal / RPC) ───────────────────────────────

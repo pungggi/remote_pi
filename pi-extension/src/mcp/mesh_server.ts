@@ -44,6 +44,7 @@ import {
   isAgyMcpHost,
 } from "../session/agy_wake.js";
 import { extractRpControl, handleMcpControlEnvelope } from "./control_handler.js";
+import { classifyInboundEnvelope, toConversationalMessage } from "./inbound.js";
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
 import { resolveRelayUrl } from "../config.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
@@ -584,13 +585,13 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
   });
 
   node.onMessage((env) => {
-    if (env.from === "broker" || env.from.endsWith(":broker")) return;
+    const inbound = classifyInboundEnvelope(env);
 
     // Intercept `$rp_control` frames BEFORE conversational inbox delivery so
     // remote session-control requests (list_models, session_*, model_set, …)
     // never leak into the user inbox or stall callers on the 30 s timeout.
-    const ctrl = extractRpControl(env.body);
-    if (ctrl) {
+    if (inbound === "control") {
+      const ctrl = extractRpControl(env.body)!;
       void handleMcpControlEnvelope(node, env, ctrl, {
         isAgyHost: isAgyMcpHost(_baseAgentName),
         allowRemoteSessionControl: loadLocalConfig(_cwd).allow_remote_session_control !== false,
@@ -598,13 +599,10 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
       return;
     }
 
-    const msg: InboxMessageLike = {
-      from: env.from,
-      body: env.body,
-      id: env.id,
-      re: env.re,
-      at: isoNow(),
-    };
+    // Plan/182 — only a conversational envelope becomes an inbox entry:
+    // `seen` receipts are dropped here (see classifyInboundEnvelope).
+    const msg = toConversationalMessage(env, isoNow());
+    if (!msg) return;
     inbox.push(msg);
     void mcp.server.notification({
       method: "notifications/claude/channel",
