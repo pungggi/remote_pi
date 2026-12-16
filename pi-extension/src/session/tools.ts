@@ -10,6 +10,7 @@ const jsonSchema = (s: object) => s as unknown as never;
 import type { TransportErrorReason } from "./envelope.js";
 import { describeUnconfirmedDenial } from "./ack_policy.js";
 import { describeReceived } from "./ack_state.js";
+import { withInterruptKey } from "./interrupt_policy.js";
 import type { AckAnswer, AckResult, SessionPeer } from "./peer.js";
 import type { DelegationTracker } from "./delegations.js";
 
@@ -22,6 +23,7 @@ interface SendInput {
   to: string;
   body: unknown;
   re?: string;
+  interrupt?: boolean;
 }
 
 interface RequestInput {
@@ -44,6 +46,8 @@ interface SendDetails {
   busy?: boolean;
   busy_since?: number;
   queue?: number;
+  /** Plan/183 — target's interrupt setting at ACK time; absent = unknown. */
+  interrupt?: boolean;
 }
 
 /**
@@ -90,6 +94,12 @@ export function registerAgentTools(
           "Set this to the `id` of an incoming message when you are REPLYING to it. " +
           "The peer correlates your answer with their original send via this field.",
       },
+      interrupt: {
+        type: "boolean",
+        description:
+          "Plan/183 — set to true ONLY for an urgent message that must steer into a busy Pi peer " +
+          "before its next model call (priority, not abort; at most 3 per run; ignored by idle peers and broadcasts).",
+      },
     },
     required: ["to", "body"],
   });
@@ -128,24 +138,25 @@ export function registerAgentTools(
       "`sent` (broadcast/multicast — no ACK semantics). On `received` the text " +
       "says whether the target is idle or busy and how many messages wait ahead " +
       "of yours, and ends with the raw fields, for example " +
-      "`[busy=true busy_since=1734000000000 queue=2]`; absent fields mean the " +
+      "`[busy=true busy_since=1734000000000 queue=2 interrupt=true]`; absent fields mean the " +
       "target does not report them (also in `details.busy`, `details.busy_since`, " +
-      "`details.queue`). Use `re` to mark this " +
+      "`details.queue`, `details.interrupt`). Pass `interrupt: true` only for an urgent correction " +
+      "to a busy peer (priority before its next model call, never abort; at most 3 per run). Use `re` to mark this " +
       "message as a reply to an incoming envelope's `id` (correlation only).",
     promptSnippet:
-      "agent_send({to, body, re?}): unicast → returns {status: received|denied|timeout} (received = handed to the peer's inbox, not read; the text and details.busy/busy_since/queue say if the peer is busy and how many messages wait ahead of yours; delivery is reliable; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
+      "agent_send({to, body, re?, interrupt?}): unicast → returns {status: received|denied|timeout} (received = handed to the peer's inbox, not read; the text and details.busy/busy_since/queue/interrupt say if the peer is busy, how many wait ahead, and whether interrupts are on; interrupt=true steers into a busy Pi peer before its next model call, max 3/run; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
     parameters: SendParams,
     execute: async (_toolCallId, params) => {
       const rawParams = params as unknown as Record<string, unknown>;
       const foreignKeys = Object.keys(rawParams)
-        .filter((key) => key !== "to" && key !== "body" && key !== "re")
+        .filter((key) => key !== "to" && key !== "body" && key !== "re" && key !== "interrupt")
         .sort();
       const bodyMissing = !Object.prototype.hasOwnProperty.call(rawParams, "body") ||
         rawParams["body"] === undefined;
       if (bodyMissing || foreignKeys.length > 0) {
         const foreign = foreignKeys.length > 0 ? foreignKeys.join(", ") : "(none)";
         const msg =
-          `Rejected: invalid agent_send arguments. Required fields: "to" and "body" (re optional). ` +
+          `Rejected: invalid agent_send arguments. Required fields: "to" and "body" (re, interrupt optional). ` +
           `Foreign fields detected: ${foreign}. body ${bodyMissing ? "MISSING" : "present"}. ` +
           `Fix: agent_send({ to: "<full-address>", body: "<message>" })`;
         const details: SendDetails = { status: "refused", ok: false, error: msg };
@@ -163,7 +174,7 @@ export function registerAgentTools(
           details,
         };
       }
-      const { to, body, re } = params as SendInput;
+      const { to, body, re, interrupt } = params as SendInput;
       if (to === peer.address() || to === peer.name()) {
         const msg = `Refused: cannot agent_send to yourself ("${to}"). Just do the work directly.`;
         const details: SendDetails = { status: "refused", ok: false, error: msg };
@@ -197,11 +208,13 @@ export function registerAgentTools(
       // Unicast: wait for broker ACK.
       // Plan/180 — track new outgoing delegations (no `re`); replies (`re` set)
       // answer someone else's message and do not open a new pending delegation.
+      const isInterrupt = interrupt === true;
+      const outgoingBody = isInterrupt ? withInterruptKey(body) : body;
       const trackToken = !re && delegations
         ? delegations.beginSend({ to, body, source: "agent_send" })
         : null;
       try {
-        const ack = await peer.sendWithAck(to, body, re ?? null, ACK_TIMEOUT_MS);
+        const ack = await peer.sendWithAck(to, outgoingBody, re ?? null, ACK_TIMEOUT_MS);
         const ok = ack.status === "received";
         const details: SendDetails = {
           status: ack.status,
@@ -213,8 +226,9 @@ export function registerAgentTools(
           ...(ack.busy !== undefined ? { busy: ack.busy } : {}),
           ...(ack.busy_since !== undefined ? { busy_since: ack.busy_since } : {}),
           ...(ack.queue !== undefined ? { queue: ack.queue } : {}),
+          ...(ack.interrupt !== undefined ? { interrupt: ack.interrupt } : {}),
         };
-        const text = _formatAck(to, ack, re);
+        const text = _formatAck(to, ack, re, isInterrupt);
         if (trackToken && delegations) {
           delegations.settleSend(trackToken, {
             ok,
@@ -365,18 +379,28 @@ export function registerAgentTools(
  * empty inbox is said out loud, a target that published nothing gets a
  * caveat, and the raw fields follow for a model that wants the numbers.
  */
-function _formatReceived(to: string, ack: AckResult, reSuffix: string): string {
+function _formatReceived(
+  to: string,
+  ack: AckResult,
+  reSuffix: string,
+  wasInterrupt: boolean,
+): string {
   const bare = `Delivered to "${to}"${reSuffix} — handed to the peer's inbox; a busy Pi peer reads it when its current turn ends.`;
-  return describeReceived(ack, `Delivered to "${to}"${reSuffix}`, bare);
+  return describeReceived(ack, `Delivered to "${to}"${reSuffix}`, bare, undefined, wasInterrupt);
 }
 
-function _formatAck(to: string, ack: AckResult, re: string | null | undefined): string {
+function _formatAck(
+  to: string,
+  ack: AckResult,
+  re: string | null | undefined,
+  wasInterrupt: boolean,
+): string {
   const reSuffix = re ? ` (re=${re})` : "";
   const errorSuffix = ack.error ? ` (${ack.error})` : "";
 
   switch (ack.status) {
     case "received":
-      return _formatReceived(to, ack, reSuffix);
+      return _formatReceived(to, ack, reSuffix, wasInterrupt);
     case "busy":
       // plan/34 removed busy-drop: the current broker never returns `busy`. If
       // we still see it, an OUT-OF-DATE broker leader dropped the message — so

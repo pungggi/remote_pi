@@ -1,4 +1,4 @@
-import type { SeenReceipt } from "./receipts.js";
+import type { SeenReceipt, SteeredReceipt } from "./receipts.js";
 
 /**
  * Plan/182 — text formatting for the inbox feature. Pure functions only, with
@@ -78,6 +78,17 @@ function receiptSentence(unseenReceipts: number): string {
   return "";
 }
 
+/** One sentence about `steered` receipts for own urgent sends, or nothing. Starts with a space. */
+function steeredSentence(unseenSteered: number): string {
+  if (unseenSteered === 1) {
+    return " Steered into its recipient: 1 of your urgent messages (mesh_inbox_peek shows which).";
+  }
+  if (unseenSteered > 1) {
+    return ` Steered into their recipients: ${unseenSteered} of your urgent messages (mesh_inbox_peek shows which).`;
+  }
+  return "";
+}
+
 function formatItemLine(item: InboxItem): string {
   const replySuffix = item.re ? " (reply)" : "";
   return `- ${item.from} (id=${item.id}): "${item.preview}"${replySuffix}`;
@@ -88,7 +99,11 @@ function formatItemLine(item: InboxItem): string {
  * `NOTICE_MAX_LINES` entries, so a flood of messages costs the same as three.
  * The id on each line lets the agent take one message without a peek first.
  */
-export function formatInboxNotice(snapshot: InboxSnapshot, unseenReceipts: number): string {
+export function formatInboxNotice(
+  snapshot: InboxSnapshot,
+  unseenReceipts: number,
+  unseenSteered: number = 0,
+): string {
   const one = snapshot.count === 1;
   const noun = one ? "mesh message is" : "mesh messages are";
   const agePart = one ? "for" : "oldest for";
@@ -108,16 +123,19 @@ export function formatInboxNotice(snapshot: InboxSnapshot, unseenReceipts: numbe
       "Leave it and it is delivered when this turn ends."
     : "Read one now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), or list them with mesh_inbox_peek(). " +
       "Leave them and they are delivered when this turn ends.";
-  return [head, ...lines, tail + receiptSentence(unseenReceipts)].join("\n");
+  return [head, ...lines, tail + receiptSentence(unseenReceipts) + steeredSentence(unseenSteered)].join("\n");
 }
 
 /**
  * The notice for a sender whose inbox is empty but whose messages were read
- * early. One line, so a sender that only waits for an answer pays almost
- * nothing for learning that its message was picked up.
+ * early or steered into a busy recipient. One line, so a sender that only waits
+ * for an answer pays almost nothing for learning what happened to its send.
  */
-export function formatReceiptNotice(unseenReceipts: number): string {
-  return `[remote-pi inbox] No mesh message is waiting.${receiptSentence(unseenReceipts)}`;
+export function formatReceiptNotice(
+  unseenReceipts: number,
+  unseenSteered: number = 0,
+): string {
+  return `[remote-pi inbox] No mesh message is waiting.${receiptSentence(unseenReceipts)}${steeredSentence(unseenSteered)}`;
 }
 
 /** Wraps notice text the way pi turns a custom message into user-role text. */
@@ -143,6 +161,7 @@ export function formatPeek(
   items: readonly InboxItem[],
   hiddenCount: number,
   receipts: readonly SeenReceipt[],
+  steeredReceipts: readonly SteeredReceipt[] = [],
 ): string {
   const lines: string[] = [];
   const total = items.length + hiddenCount;
@@ -168,6 +187,14 @@ export function formatPeek(
     for (const receipt of receipts) {
       lines.push(
         `- ${receipt.id} read by ${receipt.seenBy} ${formatAge(receipt.ageMs)} ago`,
+      );
+    }
+  }
+  if (steeredReceipts.length > 0) {
+    lines.push("Steered receipts for your sends (oldest first):");
+    for (const receipt of steeredReceipts) {
+      lines.push(
+        `- ${receipt.id} steered into ${receipt.steeredBy} ${formatAge(receipt.ageMs)} ago`,
       );
     }
   }

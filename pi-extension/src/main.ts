@@ -198,6 +198,12 @@ import {
 } from "./config.js";
 import { toPhoneReachableUrl } from "./lan.js";
 import { seenReceiptId } from "./session/envelope.js";
+import {
+  interruptDefaultEnabled,
+  isInterruptBody,
+  steeredReceiptBody,
+  steeredReceiptId,
+} from "./session/interrupt_policy.js";
 import { Box, Container, Image, Text } from "@earendil-works/pi-tui";
 import {
   ext,
@@ -527,6 +533,7 @@ function _parseDetailedPeersFromReply(body: {
         ...(isValidPeerKind(p["kind"]) ? { kind: p["kind"] } : {}),
         ...(typeof p["busy"] === "boolean" ? { busy: p["busy"] } : {}),
         ...(isValidPeerModel(p["model"]) ? { model: p["model"] } : {}),
+        ...(typeof p["interrupt"] === "boolean" ? { interrupt: p["interrupt"] } : {}),
       };
       detailed.push(info);
     }
@@ -4175,6 +4182,7 @@ export async function dispatchRootCommand(args: string, ctx: ExtensionCommandCon
   else if (sub === "rename" || sub.startsWith("rename ")) { await _renameAgent(sub.slice("rename".length).trim()); }
   else if (sub === "peers")                  { await _cmdPeers(ctx); }
   else if (sub === "mesh")                   { await _cmdMesh(ctx); }
+  else if (sub === "interrupt" || sub.startsWith("interrupt ")) { _cmdInterrupt(sub.slice("interrupt".length).trim(), ctx); }
   else if (sub.startsWith("create"))         { await cmdCreate(sub.slice("create".length).trim(), ctx); }
   else if (sub.startsWith("remove"))         { await cmdRemove(sub.slice("remove".length).trim(), ctx); }
   else if (sub === "daemons")                { await cmdDaemonsList(ctx); }
@@ -4266,6 +4274,34 @@ async function _cmdPeers(ctx: Pick<ExtensionContext, "ui">): Promise<void> {
   // registered with the broker including the caller, which is noise here.
   const selfName = ext.meshNode.name();
   ctx.ui.notify(`[remote-pi] peers:\n${formatPeerInventory(peers, selfName)}`, "info");
+}
+
+/**
+ * Plan/183 — `/remote-pi interrupt [on | off | status]`.
+ * Toggles priority steering for incoming `$rp_interrupt` messages in the
+ * running session and publishes the new `interrupt` presence immediately.
+ */
+function _cmdInterrupt(arg: string, ctx: Pick<ExtensionContext, "ui">): void {
+  const verb = arg.trim().toLowerCase();
+  if (verb === "" || verb === "status") {
+    ctx.ui.notify(
+      `[remote-pi] Priority interrupts: ${ext.interruptEnabled ? "on" : "off"}`,
+      "info",
+    );
+    return;
+  }
+  if (verb === "on" || verb === "off") {
+    const next = verb === "on";
+    ext.interruptOverride = next;
+    ext.interruptEnabled = next;
+    ext.meshNode?.updateMeta({ interrupt: next });
+    ctx.ui.notify(
+      `[remote-pi] Priority interrupts: ${next ? "on" : "off"}${ext.meshNode ? " (published to mesh)" : ""}`,
+      "info",
+    );
+    return;
+  }
+  ctx.ui.notify("[remote-pi] Usage: /remote-pi interrupt [on | off | status]", "warning");
 }
 
 async function _shutdownMeshNode(node: MeshNodeView): Promise<MeshDialogActionResult> {
@@ -5550,6 +5586,14 @@ function _deliverMeshMessageToAgent(
     ext.seenReceipts.record(seenId, env.from, Date.now());
     return;
   }
+  // Plan/183 — a `steered` receipt answers one of our urgent sends: a busy
+  // recipient injected it into its running turn. Same rules as `seen`: record
+  // and stop before delegation tracking and delivery.
+  const steeredId = steeredReceiptId(env.body);
+  if (steeredId !== null) {
+    ext.seenReceipts.recordSteered(steeredId, env.from, Date.now());
+    return;
+  }
   // Plan/180 — correlate replies (`env.re`) with tracked outgoing delegations.
   ext.delegations.recordReply(env);
   const bodyText = typeof env.body === "string" ? env.body : JSON.stringify(env.body);
@@ -5568,9 +5612,28 @@ function _deliverMeshMessageToAgent(
   _broadcastToActive({ type: "tool_result", tool_call_id: toolCallId, result: { from: env.from, message: bodyText }, ts: Date.now() });
 
   const owner = joinedOwner ?? ext.meshDelivery.active() ?? (ext.pi ? ext.meshDelivery.for(ext.pi) : null);
-  if (!owner || !owner.deliver(env)) {
-    const reason = owner ? "agent session is shutting down" : "agent session not bound yet";
-    console.error(`[remote-pi] agent-network message from "${env.from}": ${reason} — message dropped`);
+  if (!owner) {
+    console.error(`[remote-pi] agent-network message from "${env.from}": agent session not bound yet — message dropped`);
+    return;
+  }
+  // Plan/183 — priority interrupt: steer into a busy run when enabled and
+  // within the per-run limit; idle sessions, interrupts-off, and excess
+  // interrupts fall through to the ordinary FIFO.
+  if (ext.interruptEnabled && isInterruptBody(env.body) && owner.canSteer()) {
+    if (owner.steer(env)) {
+      _safeNotify(`[remote-pi] Priority message from "${env.from}"`, "info");
+      const senderPeer = ext.meshNode;
+      if (senderPeer) {
+        void senderPeer.send(env.from, steeredReceiptBody(env.id), null).catch((err) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          console.error(`[remote-pi] steered receipt for "${env.id}" could not be sent: ${detail}`);
+        });
+      }
+    }
+    return;
+  }
+  if (!owner.deliver(env)) {
+    console.error(`[remote-pi] agent-network message from "${env.from}": agent session is shutting down — message dropped`);
   }
 }
 
@@ -5652,6 +5715,9 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
   // realpath so symlinked cwds map to one identity (matches roomIdForCwd).
   let canonCwd = cwd;
   try { canonCwd = realpathSync(cwd); } catch { /* cwd missing — use raw path */ }
+  if (ext.interruptOverride === null) {
+    ext.interruptEnabled = interruptDefaultEnabled();
+  }
   const peer = new MeshNode({
     sockPath: sock,
     name: agentName,
@@ -5663,6 +5729,7 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // Plan/182 — presence the first ACK after joining already reports.
     ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
     queue: joinedOwner?.depth() ?? 0,
+    interrupt: ext.interruptEnabled,
     ...(typeof _currentPeerModelLabel() === "string" ? { model: _currentPeerModelLabel() } : {}),
   });
   _ensureDelegationFooterWiring();
@@ -5760,6 +5827,7 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
       busy: ext.agentRunActive,
       ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
       queue: joinedOwner?.depth() ?? 0,
+      interrupt: ext.interruptEnabled,
     });
     ext.sessionName = sessionName;
     ext.sessionPeerCount = 1;  // optimistic — overwritten by list_peers below

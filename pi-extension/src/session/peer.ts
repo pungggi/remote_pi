@@ -11,6 +11,7 @@ import {
   EnvelopeError,
   seenReceiptId,
 } from "./envelope.js";
+import { steeredReceiptId } from "./interrupt_policy.js";
 import {
   joinOrLead,
   socketIdentity,
@@ -68,6 +69,8 @@ export interface SessionPeerOptions {
   busy_since?: number;
   /** Plan/182 — messages waiting in this peer's inbox. */
   queue?: number;
+  /** Plan/183 — whether this peer accepts priority interrupts (`$rp_interrupt`). */
+  interrupt?: boolean;
 }
 
 export interface PeerMetaPatch {
@@ -77,6 +80,7 @@ export interface PeerMetaPatch {
   /** Applied only while the peer is busy; cleared by `busy: false`. */
   busy_since?: number;
   queue?: number;
+  interrupt?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -117,6 +121,8 @@ export interface AckResult {
   busy_since?: number;
   /** Messages waiting in the target's inbox, ahead of the one just sent. */
   queue?: number;
+  /** Plan/183 — whether the target accepts priority interrupts; absent = unknown. */
+  interrupt?: boolean;
 }
 
 export class MeshTransportError extends Error {
@@ -139,6 +145,8 @@ interface AckBody {
   busy?: boolean;
   busy_since?: number;
   queue?: number;
+  /** Plan/183 — optional interrupt state of the target; see `AckResult`. */
+  interrupt?: boolean;
 }
 
 /** What the register handshake tells a joining peer. `foreign` is set when a
@@ -188,7 +196,7 @@ function asAckBody(body: unknown): AckBody | null {
     return null;
   }
 
-  const { status, target, pid, busy, busy_since, queue } = body as {
+  const { status, target, pid, busy, busy_since, queue, interrupt } = body as {
     type: "ack";
     status: unknown;
     target: unknown;
@@ -196,6 +204,7 @@ function asAckBody(body: unknown): AckBody | null {
     busy?: unknown;
     busy_since?: unknown;
     queue?: unknown;
+    interrupt?: unknown;
   };
   if ((status !== "received" && status !== "busy" && status !== "denied")
     || typeof target !== "string") {
@@ -212,6 +221,7 @@ function asAckBody(body: unknown): AckBody | null {
     ...(typeof busy === "boolean" ? { busy } : {}),
     ...(busy === true && isValidBusySince(busy_since) ? { busy_since } : {}),
     ...(isValidQueueDepth(queue) ? { queue } : {}),
+    ...(typeof interrupt === "boolean" ? { interrupt } : {}),
   };
 }
 
@@ -251,6 +261,7 @@ export class SessionPeer {
     model?: string;
     busy_since?: number;
     queue?: number;
+    interrupt?: boolean;
   };
 
   constructor(opts: SessionPeerOptions) {
@@ -263,6 +274,7 @@ export class SessionPeer {
       ...(opts.model !== undefined ? { model: opts.model } : {}),
       ...(opts.busy === true && opts.busy_since !== undefined ? { busy_since: opts.busy_since } : {}),
       ...(opts.queue !== undefined ? { queue: opts.queue } : {}),
+      ...(typeof opts.interrupt === "boolean" ? { interrupt: opts.interrupt } : {}),
     };
   }
 
@@ -332,6 +344,11 @@ export class SessionPeer {
     if (patch.queue !== undefined && patch.queue !== this.peerMeta.queue) {
       this.peerMeta.queue = patch.queue;
       wire["queue"] = patch.queue;
+      changed = true;
+    }
+    if (typeof patch.interrupt === "boolean" && patch.interrupt !== this.peerMeta.interrupt) {
+      this.peerMeta.interrupt = patch.interrupt;
+      wire["interrupt"] = patch.interrupt;
       changed = true;
     }
     if (patch.model !== undefined) {
@@ -651,6 +668,7 @@ export class SessionPeer {
           ? { busy_since: this.peerMeta.busy_since }
           : {}),
         ...(this.peerMeta.queue !== undefined ? { queue: this.peerMeta.queue } : {}),
+        ...(typeof this.peerMeta.interrupt === "boolean" ? { interrupt: this.peerMeta.interrupt } : {}),
       }) + "\n";
       try {
         sock.write(req);
@@ -731,6 +749,7 @@ export class SessionPeer {
               ...(ackBody.busy !== undefined ? { busy: ackBody.busy } : {}),
               ...(ackBody.busy_since !== undefined ? { busy_since: ackBody.busy_since } : {}),
               ...(ackBody.queue !== undefined ? { queue: ackBody.queue } : {}),
+              ...(ackBody.interrupt !== undefined ? { interrupt: ackBody.interrupt } : {}),
             });
           }
         }
@@ -738,10 +757,11 @@ export class SessionPeer {
       return;
     }
 
-    // Plan/182 — a `seen` receipt acknowledges early reading and is not the
-    // reply. Receipts carry `re: null`, so nothing here applies to them; one
-    // that carries a `re` anyway must still never resolve a pending request.
-    if (env.re && seenReceiptId(env.body) !== null) {
+    // Plan/182 + Plan/183 — a `seen` or `steered` receipt is informational and
+    // never the reply. Receipts carry `re: null`, so nothing here applies to
+    // them; one that carries a `re` anyway must still never resolve a pending
+    // request.
+    if (env.re && (seenReceiptId(env.body) !== null || steeredReceiptId(env.body) !== null)) {
       this._dispatchToHandlers(env);
       return;
     }
