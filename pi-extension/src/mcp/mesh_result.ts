@@ -1,4 +1,5 @@
 import { describeUnconfirmedDenial } from "../session/ack_policy.js";
+import { describePeerLoad } from "../session/ack_state.js";
 import type { AckResult } from "../session/peer.js";
 
 type MeshAckResult = {
@@ -9,7 +10,7 @@ type MeshAckResult = {
 export function formatMeshAckResult(to: string, ack: AckResult): MeshAckResult {
   switch (ack.status) {
     case "received":
-      return textResult(`Delivered to ${ack.target ?? to}`);
+      return textResult(formatReceived(to, ack));
     case "busy":
       return errorResult(
         `NOT delivered — "${to}" came back BUSY, which only happens when an ` +
@@ -22,6 +23,14 @@ export function formatMeshAckResult(to: string, ack: AckResult): MeshAckResult {
     case "timeout":
       return errorResult(formatTimeout(to, ack));
   }
+}
+
+/** Plan/182 — `Delivered to X`, plus the target's load when the ACK says it. */
+function formatReceived(to: string, ack: AckResult): string {
+  const delivered = `Delivered to ${ack.target ?? to}`;
+  const load = describePeerLoad(ack);
+  if (!load) return delivered;
+  return load.known ? `${delivered} — ${load.text}.` : `${delivered} (${load.text})`;
 }
 
 function formatDenied(to: string, ack: AckResult): string {

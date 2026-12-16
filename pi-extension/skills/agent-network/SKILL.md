@@ -150,9 +150,16 @@ inspect the status — it dictates what to do next.**
 
 | Status | Means | What you do |
 |---|---|---|
-| `received` | The peer's broker accepted the envelope. Delivery is reliable: a peer that is mid-turn keeps it in its inbox. `received` means queued, not read. | Move on. Put a deadline in the message when it is time-critical (see [While the recipient is busy](#while-the-recipient-is-busy)). |
+| `received` | The peer's broker accepted the envelope. Delivery is reliable: a peer that is mid-turn keeps it in its inbox. `received` means queued, not read. | Inspect the busy/queue hint in the result text (or `details.busy`, `details.busy_since`, `details.queue`) to know whether the peer will read it now or later. Put a deadline in the message when it is time-critical (see [While the recipient is busy](#while-the-recipient-is-busy)). |
 | `denied` | No broker confirmed the address. Cross-PC, this is final only after a short grace in which a `received` would have won. | Check `list_peers` for the exact address before sending again. Report to the user. |
 | `timeout` | No ACK (~5s). Transport error — broker down, or peer vanished. | Treat a reasonless timeout as transient. Retry once after ~10s, then escalate. |
+
+**Target busy state and queue depth in `received` ACKs (plan/182 PR2):** a `received` ACK still means queued, never "read". When the target publishes presence, the ACK tells you whether it is mid-turn and how many messages are already waiting ahead of yours:
+
+- **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours.` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox_take` (Pi) or `get_messages` (AGY).
+- **Idle target with empty inbox (`busy: false, queue: 0`):** bare `Delivered to "<to>" ...` text (on MCP: `Delivered to <to>`). The peer can pick it up right away.
+- **Older target or broker (no presence fields):** appends `(busy state unknown)`. This is never an error; treat it as unknown, not idle.
+- **Structured `details` (Pi tool):** carries optional `busy` (boolean), `busy_since` (ms epoch, only while busy), and `queue` (messages queued ahead of yours).
 
 For a trusted Relay failure on a cross-PC unicast, the public statuses remain
 unchanged and the closed transport reason is returned in `details`:

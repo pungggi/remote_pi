@@ -5,8 +5,10 @@ import { type Envelope, parse, serialize, uuidv7, EnvelopeError } from "./envelo
 import { sanitizeSegment } from "./local_config.js";
 import {
   isBoundedPeerInfo,
+  isValidBusySince,
   isValidPeerKind,
   isValidPeerModel,
+  isValidQueueDepth,
   MAX_CWD_LENGTH,
   MAX_PEERS_UPDATE_ENTRIES,
 } from "./peer_limits.js";
@@ -40,6 +42,10 @@ export interface PeerInfo {
   busy?: boolean;
   /** Plan/180 — active model label, when known (observability only). */
   model?: string;
+  /** Plan/182 — start of the current turn (ms epoch); set only while `busy`. */
+  busy_since?: number;
+  /** Plan/182 — messages waiting in the peer's inbox (observability only). */
+  queue?: number;
 }
 
 /**
@@ -157,11 +163,25 @@ interface PeerConn {
   kind?: PeerKind;
   busy?: boolean;
   model?: string;
+  /** Plan/182 — see `PeerInfo`. Never broadcast: they only feed the ACK. */
+  busy_since?: number;
+  queue?: number;
   socket: Socket;
   buf: string;
 }
 
 const BROKER_NAME = "broker";
+
+/** Plan/182 — the optional presence fields an ACK carries for its target. */
+function ackPresenceFields(
+  peer: Pick<PeerConn, "busy" | "busy_since" | "queue">,
+): Pick<AckBody, "busy" | "busy_since" | "queue"> {
+  return {
+    ...(peer.busy !== undefined ? { busy: peer.busy } : {}),
+    ...(peer.busy === true && peer.busy_since !== undefined ? { busy_since: peer.busy_since } : {}),
+    ...(peer.queue !== undefined ? { queue: peer.queue } : {}),
+  };
+}
 
 /** Host-independent Windows drive absolute-path check. */
 function isWindowsDriveAbsolutePath(value: string): boolean {
@@ -188,6 +208,11 @@ interface AckBody {
   type: "ack";
   status: "received" | "denied";
   target: string;
+  /** Plan/182 — the target's published presence at ACK time; each field is
+   *  omitted when the target never published it (older build). */
+  busy?: boolean;
+  busy_since?: number;
+  queue?: number;
 }
 
 interface RegisterMsg {
@@ -204,6 +229,9 @@ interface RegisterMsg {
   kind?: PeerKind;
   busy?: boolean;
   model?: string;
+  /** Plan/182 — see `PeerInfo`. */
+  busy_since?: number;
+  queue?: number;
 }
 
 interface RegisterAck {
@@ -313,6 +341,12 @@ export class Broker {
   /** Peers currently registered. Snapshot, safe to read. */
   peerNames(): string[] {
     return [...this.peers.keys()];
+  }
+
+  /** Plan/182 — target's published presence for cross-PC ACKs (`broker_remote`). */
+  localPeerPresence(address: string): Pick<AckBody, "busy" | "busy_since" | "queue"> {
+    const peer = this.peers.get(address);
+    return peer ? ackPresenceFields(peer) : {};
   }
 
   async close(): Promise<void> {
@@ -430,6 +464,8 @@ export class Broker {
     if (isValidPeerKind(req.kind)) conn.kind = req.kind;
     if (typeof req.busy === "boolean") conn.busy = req.busy;
     if (isValidPeerModel(req.model)) conn.model = req.model;
+    if (conn.busy === true && isValidBusySince(req.busy_since)) conn.busy_since = req.busy_since;
+    if (isValidQueueDepth(req.queue)) conn.queue = req.queue;
     // Candidate validity is established before a takeover evicts its prior
     // connection, so a rejected replacement cannot drop a healthy peer.
     if (identity.replaceAddress) this._dropPeerAt(identity.replaceAddress);
@@ -515,6 +551,8 @@ export class Broker {
       ...(p.kind !== undefined ? { kind: p.kind } : {}),
       ...(p.busy !== undefined ? { busy: p.busy } : {}),
       ...(p.model !== undefined ? { model: p.model } : {}),
+      ...(p.busy_since !== undefined ? { busy_since: p.busy_since } : {}),
+      ...(p.queue !== undefined ? { queue: p.queue } : {}),
     }));
   }
 
@@ -614,7 +652,7 @@ export class Broker {
         delivered.push(targetName);
         if (isUnicast) {
           ackStatus = "received";
-          this._sendAckToSender(env, "received", targetName);
+          this._sendAckToSender(env, "received", targetName, peer);
         }
       } catch {
         // peer dropped mid-write — close handler will fire; treat as silent
@@ -652,12 +690,24 @@ export class Broker {
    * Writes an ACK envelope to the original sender's socket. Synchronous —
    * the caller is inside `_route` and must keep busy-check/busy-set atomic.
    * Broker → sender: `from="broker"`, `to=env.from`, `re=env.id`,
-   * `body={type:"ack", status, target}`.
+   * `body={type:"ack", status, target}`, plus the plan/182 presence fields of
+   * the target when it delivered (`targetPeer`). They are read from the peer
+   * record and never gate anything: a target that published nothing adds nothing.
    */
-  private _sendAckToSender(env: Envelope, status: AckStatus, target: string): void {
+  private _sendAckToSender(
+    env: Envelope,
+    status: AckStatus,
+    target: string,
+    targetPeer?: PeerConn,
+  ): void {
     const sender = this.peers.get(env.from);
     if (!sender) return;  // sender vanished mid-write
-    const body: AckBody = { type: "ack", status, target };
+    const body: AckBody = {
+      type: "ack",
+      status,
+      target,
+      ...(status === "received" && targetPeer ? ackPresenceFields(targetPeer) : {}),
+    };
     const ackEnv: Envelope = {
       from: BROKER_NAME,
       to: env.from,
@@ -698,7 +748,13 @@ export class Broker {
     if (body.type === "peer_meta") {
       const peer = this.peers.get(env.from);
       if (!peer) return;
-      const meta = body as { kind?: unknown; busy?: unknown; model?: unknown };
+      const meta = body as {
+        kind?: unknown;
+        busy?: unknown;
+        model?: unknown;
+        busy_since?: unknown;
+        queue?: unknown;
+      };
       let changed = false;
       if (isValidPeerKind(meta.kind) && peer.kind !== meta.kind) {
         peer.kind = meta.kind;
@@ -708,6 +764,12 @@ export class Broker {
         peer.busy = meta.busy;
         changed = true;
       }
+      // Plan/182 — presence for the ACK only. Neither field announces a change:
+      // the depth moves with every message, and a roster push per message is
+      // exactly the flood the publisher coalesces. `busy_since` lives while busy.
+      if (peer.busy !== true) delete peer.busy_since;
+      else if (isValidBusySince(meta.busy_since)) peer.busy_since = meta.busy_since;
+      if (isValidQueueDepth(meta.queue)) peer.queue = meta.queue;
       if (meta.model === null) {
         if (peer.model !== undefined) {
           delete peer.model;

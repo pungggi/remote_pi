@@ -52,6 +52,10 @@ export interface MeshNodeOptions {
   kind?: PeerKind;
   busy?: boolean;
   model?: string;
+  /** Plan/182 — start of the current turn (ms epoch), with `busy: true`. */
+  busy_since?: number;
+  /** Plan/182 — messages waiting in this peer's inbox at join time. */
+  queue?: number;
 }
 
 export type { AckResult } from "./peer.js";
@@ -217,6 +221,8 @@ export class MeshNode {
     if (opts.kind !== undefined) peerOpts.kind = opts.kind;
     if (opts.busy !== undefined) peerOpts.busy = opts.busy;
     if (opts.model !== undefined) peerOpts.model = opts.model;
+    if (opts.busy_since !== undefined) peerOpts.busy_since = opts.busy_since;
+    if (opts.queue !== undefined) peerOpts.queue = opts.queue;
     this.peer_ = new SessionPeer(peerOpts);
     if (opts.bridge) {
       this.bridgeParams = {

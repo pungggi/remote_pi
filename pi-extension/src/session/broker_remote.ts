@@ -94,6 +94,10 @@ interface AckBody {
   target: string;
   /** Process of the answering broker, so a sender can name who said no. */
   pid: number;
+  /** Plan/182 — target's published presence when `status === "received"`. */
+  busy?: boolean;
+  busy_since?: number;
+  queue?: number;
 }
 
 interface PendingFill {
@@ -609,11 +613,16 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
     const status = this.broker.injectFromRemote(normalized);
     if (bodyType === "ack") return;
 
+    const presence =
+      status === "received" && typeof this.broker.localPeerPresence === "function"
+        ? this.broker.localPeerPresence(normalized.to)
+        : {};
     const ackBody: AckBody = {
       type: "ack",
       status,
       target: normalized.to,
       pid: process.pid,
+      ...presence,
     };
     if (status === "received") {
       this._sendAck(canonicalFromPc, env.from, normalized.id, ackBody);

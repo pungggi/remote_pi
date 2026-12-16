@@ -9,6 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const jsonSchema = (s: object) => s as unknown as never;
 import type { TransportErrorReason } from "./envelope.js";
 import { describeUnconfirmedDenial } from "./ack_policy.js";
+import { describePeerLoad } from "./ack_state.js";
 import type { AckAnswer, AckResult, SessionPeer } from "./peer.js";
 import type { DelegationTracker } from "./delegations.js";
 
@@ -39,6 +40,10 @@ interface SendDetails {
   reason?: TransportErrorReason;
   /** Cross-PC only (issue #140): every broker that denied, with its pid. */
   answers?: ReadonlyArray<AckAnswer>;
+  /** Plan/182 — the target's presence at ACK time; absent = unknown. */
+  busy?: boolean;
+  busy_since?: number;
+  queue?: number;
 }
 
 /**
@@ -120,10 +125,13 @@ export function registerAgentTools(
       "(handed to the peer's inbox; this does not mean it was read), `denied` (no " +
       "broker confirmed the address; cross-PC this is final only after a " +
       "short grace, and `details.answers` names who denied), `timeout` (no ACK in 5s — peer offline / transport error), " +
-      "`sent` (broadcast/multicast — no ACK semantics). Use `re` to mark this " +
+      "`sent` (broadcast/multicast — no ACK semantics). On `received` the text " +
+      "also says whether the target is busy and how many messages wait ahead of " +
+      "yours (`details.busy`, `details.busy_since`, `details.queue`; absent = " +
+      "the target does not report it). Use `re` to mark this " +
       "message as a reply to an incoming envelope's `id` (correlation only).",
     promptSnippet:
-      "agent_send({to, body, re?}): unicast → returns {status: received|denied|timeout} (received = handed to the peer's inbox; delivery is reliable; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
+      "agent_send({to, body, re?}): unicast → returns {status: received|denied|timeout} (received = handed to the peer's inbox, not read; the text and details.busy/busy_since/queue say if the peer is busy and how many messages wait ahead of yours; delivery is reliable; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
     parameters: SendParams,
     execute: async (_toolCallId, params) => {
       const rawParams = params as unknown as Record<string, unknown>;
@@ -200,6 +208,9 @@ export function registerAgentTools(
           ...(ack.error !== undefined ? { error: ack.error } : {}),
           ...(ack.reason !== undefined ? { reason: ack.reason } : {}),
           ...(ack.answers !== undefined ? { answers: ack.answers } : {}),
+          ...(ack.busy !== undefined ? { busy: ack.busy } : {}),
+          ...(ack.busy_since !== undefined ? { busy_since: ack.busy_since } : {}),
+          ...(ack.queue !== undefined ? { queue: ack.queue } : {}),
         };
         const text = _formatAck(to, ack, re);
         if (trackToken && delegations) {
@@ -347,13 +358,28 @@ export function registerAgentTools(
   });
 }
 
+/**
+ * Plan/182 — `received` plus what the ACK says about the target. Idle with an
+ * empty inbox keeps the text this tool always had; a target that published
+ * nothing gets a caveat; the rest replaces the generic sentence, because the
+ * ACK now knows more than "handed to the peer's inbox".
+ */
+function _formatReceived(to: string, ack: AckResult, reSuffix: string): string {
+  const bare = `Delivered to "${to}"${reSuffix} — handed to the peer's inbox; a busy Pi peer reads it when its current turn ends.`;
+  const load = describePeerLoad(ack);
+  if (!load) return bare;
+  return load.known
+    ? `Delivered to "${to}"${reSuffix} — ${load.text}.`
+    : `${bare} (${load.text})`;
+}
+
 function _formatAck(to: string, ack: AckResult, re: string | null | undefined): string {
   const reSuffix = re ? ` (re=${re})` : "";
   const errorSuffix = ack.error ? ` (${ack.error})` : "";
 
   switch (ack.status) {
     case "received":
-      return `Delivered to "${to}"${reSuffix} — handed to the peer's inbox; a busy Pi peer reads it when its current turn ends.`;
+      return _formatReceived(to, ack, reSuffix);
     case "busy":
       // plan/34 removed busy-drop: the current broker never returns `busy`. If
       // we still see it, an OUT-OF-DATE broker leader dropped the message — so

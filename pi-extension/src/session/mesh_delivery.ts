@@ -13,6 +13,8 @@ interface PendingEntry {
   at: number;
 }
 export type MeshDeliveryErrorHandler = (message: string) => void;
+/** Plan/182 — told the FIFO depth after every change. Must be cheap and must not throw. */
+export type InboxDepthListener = (depth: number) => void;
 
 type MeshWakeRequest = {
   token: number;
@@ -66,6 +68,8 @@ export class MeshDeliveryController {
   private wakeRequest: MeshWakeRequest | null = null;
   private wakeToken = 0;
   private disposed = false;
+  private readonly depthListeners = new Set<InboxDepthListener>();
+  private notifiedDepth = 0;
 
   constructor(
     readonly pi: ExtensionAPI,
@@ -110,8 +114,33 @@ export class MeshDeliveryController {
   deliver(env: MeshEnvelope): boolean {
     if (this.disposed) return false;
     this.pending.push({ env, at: Date.now() });
+    this.notifyDepth();
     this.scheduleDrain();
     return true;
+  }
+
+  /** Plan/182 — messages waiting in the FIFO right now. */
+  depth(): number {
+    return this.pending.length;
+  }
+
+  /**
+   * Plan/182 — subscribe to FIFO depth changes (arrival, drain, take, dispose),
+   * the source of the `queue` presence field. Synchronous and uncoalesced:
+   * rate limiting belongs to the publisher. Returns the unsubscribe function.
+   */
+  onDepthChange(listener: InboxDepthListener): () => void {
+    this.depthListeners.add(listener);
+    return () => { this.depthListeners.delete(listener); };
+  }
+
+  private notifyDepth(): void {
+    const depth = this.pending.length;
+    if (depth === this.notifiedDepth) return;
+    this.notifiedDepth = depth;
+    for (const listener of this.depthListeners) {
+      try { listener(depth); } catch { /* observability never breaks delivery */ }
+    }
   }
 
   /**
@@ -148,7 +177,9 @@ export class MeshDeliveryController {
       ? (this.pending.length > 0 ? 0 : -1)
       : this.pending.findIndex((entry) => entry.env.id === id);
     if (index < 0) return null;
-    return this.pending.splice(index, 1)[0]?.env ?? null;
+    const [entry] = this.pending.splice(index, 1);
+    this.notifyDepth();
+    return entry?.env ?? null;
   }
 
   dispose(): void {
@@ -159,6 +190,8 @@ export class MeshDeliveryController {
     this.agentEndSettling = false;
     this.agentRunActive = false;
     this.pending = [];
+    this.notifyDepth();
+    this.depthListeners.clear();
     if (this.agentEndSettleTimer) clearTimeout(this.agentEndSettleTimer);
     if (this.idleRecheckTimer) clearTimeout(this.idleRecheckTimer);
     this.agentEndSettleTimer = null;
@@ -304,6 +337,7 @@ export class MeshDeliveryController {
       }
 
       const batch = this.pending.splice(0);
+      this.notifyDepth();
       let submitted = 0;
       try {
         for (const entry of batch) {
@@ -314,6 +348,7 @@ export class MeshDeliveryController {
         // Preserve only the unsubmitted suffix, ahead of arrivals that happened
         // while this batch was on the stack.
         this.pending = [...batch.slice(submitted), ...this.pending];
+        this.notifyDepth();
         const detail = error instanceof Error ? error.message : String(error);
         this.onError(`[remote-pi] queued mesh delivery failed: ${detail}`);
         return;

@@ -35,9 +35,16 @@ import {
   type InboxMessageLike,
 } from "./inbox_state.js";
 import {
+  findConversationForInbox,
   pruneDeadConversations,
   removeConversationsForHost,
 } from "../session/conversation_registry.js";
+import {
+  createMcpPresence,
+  syncMcpInboxChange,
+  type McpPresence,
+  type McpTurnState,
+} from "./presence.js";
 import {
   attemptWakeForInbox,
   createAgyWakeState,
@@ -111,6 +118,7 @@ process.on("uncaughtException", (err) => {
 // ── Incoming message buffer + state file sync ─────────────────────────────────
 
 let _mesh: MeshNode | null = null;
+let _presence: McpPresence | null = null;
 let _inboxStatePath: string | null = null;
 let _wakeTimer: ReturnType<typeof setTimeout> | null = null;
 let _wakeInFlight = false;
@@ -183,29 +191,35 @@ function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
 
 function syncInboxState(messages: readonly InboxMessageLike[]): void {
   const address = _mesh?.address() ?? `${_canonCwd}@${_lockedAgentName}`;
-  const path = writeInboxStateSafe({
-    cwd: _canonCwd,
-    name: _lockedAgentName,
-    address,
-    messages,
+  syncMcpInboxChange(messages, {
+    // Plan/182 — the unread count is the `queue` other peers see in their ACKs.
+    // Refresh before writing the sidecar so a sidecar failure does not delay it.
+    refreshPresence: () => _presence?.refresh(),
+    writeSidecar: (items) => writeInboxStateSafe({
+      cwd: _canonCwd,
+      name: _lockedAgentName,
+      address,
+      messages: items,
+    }),
+    onSidecarError: () => {
+      // The sidecar only feeds Antigravity lifecycle hooks — it must never take
+      // the connected mesh down (a throw here previously landed in the join
+      // catch AFTER _joined was set, permanently disabling every mesh tool).
+      logErr("inbox sidecar write failed — hooks cannot see unread messages until it succeeds");
+    },
+    onSidecarSynced: (path) => {
+      _inboxStatePath = path;
+      if (messages.length > 0) {
+        _wakeErrorCount = 0;
+        scheduleAgyWake();
+      } else {
+        _wakeErrorCount = 0;
+        _wakeState.lastColdStartWokenKey = null;
+        _wakeState.lastTerminalWakeAt = null;
+        clearWakeTimer();
+      }
+    },
   });
-  if (path === null) {
-    // The sidecar only feeds Antigravity lifecycle hooks — it must never take
-    // the connected mesh down (a throw here previously landed in the join
-    // catch AFTER _joined was set, permanently disabling every mesh tool).
-    logErr("inbox sidecar write failed — hooks cannot see unread messages until it succeeds");
-    return;
-  }
-  _inboxStatePath = path;
-  if (messages.length > 0) {
-    _wakeErrorCount = 0;
-    scheduleAgyWake();
-  } else {
-    _wakeErrorCount = 0;
-    _wakeState.lastColdStartWokenKey = null;
-    _wakeState.lastTerminalWakeAt = null;
-    clearWakeTimer();
-  }
 }
 
 const inbox = new MeshInbox((messages) => {
@@ -573,6 +587,21 @@ let _lockAttempt = 0;
 let _joined = false;
 let _shuttingDown = false;
 
+/**
+ * Plan/182 — the AGY conversation's turn state (`busy`/`idle`, written by the
+ * lifecycle hooks), or null when this host has none: Claude, or AGY before
+ * its first hook ran.
+ */
+function readHostTurnState(): McpTurnState | null {
+  if (!isAgyMcpHost(_baseAgentName)) return null;
+  const conversation = findConversationForInbox({
+    cwd: _canonCwd,
+    ppid: process.ppid,
+    name: _lockedAgentName,
+  });
+  return conversation?.state ?? null;
+}
+
 function createConfiguredMeshNode(agentName: string): MeshNode {
   const node = new MeshNode({
     sockPath: BROKER_SOCK,
@@ -580,6 +609,7 @@ function createConfiguredMeshNode(agentName: string): MeshNode {
     cwd: _canonCwd,
     auditPath: AUDIT_PATH,
     kind: "mcp",
+    queue: inbox.count(),
     ...(_bridgeEnabled ? { bridge: { relayUrl, cwd: _cwd } } : {}),
     log: () => { /* no-op */ },
   });
@@ -713,12 +743,20 @@ async function tryJoinMesh(): Promise<void> {
     // everything that the join contract needs has succeeded — otherwise the
     // catch below would release the lock while _joined=true suppresses retries.
     syncInboxState(inbox.peekAll());
+    _presence = createMcpPresence({
+      publish: (patch) => node.updateMeta(patch),
+      readTurnState: readHostTurnState,
+      readQueue: () => inbox.count(),
+    });
+    _presence.start();
     meshReady = true;
     _joined = true;
     _lockAttempt = 0;
   } catch (e) {
     _lockAttempt++;
     meshReady = false;
+    _presence?.stop();
+    _presence = null;
     try { _lock.release(); } catch { /* best-effort */ }
     _lock = null;
     _mesh = null;
@@ -754,6 +792,7 @@ function shutdown(): void {
   _shuttingDown = true;
   if (_lockRetryTimer) { clearTimeout(_lockRetryTimer); _lockRetryTimer = null; }
   clearWakeTimer();
+  _presence?.stop();
   inbox.close();
   removeInboxState(_inboxStatePath);
   // Clean up ephemeral conversation records owned by this host (e.g. `agy -p`)

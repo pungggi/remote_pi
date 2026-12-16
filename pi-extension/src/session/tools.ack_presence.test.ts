@@ -1,0 +1,74 @@
+/**
+ * Plan/182 PR2 — what `agent_send` tells the model about the target's load.
+ * Three text forms: busy (with the age and the queue), idle with nothing
+ * queued (today's bare text, unchanged), and unknown (a caveat appended).
+ */
+import { describe, expect, test, vi } from "vitest";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { registerAgentTools } from "./tools.js";
+import type { AckResult, SessionPeer } from "./peer.js";
+
+const BARE =
+  'Delivered to "backend" — handed to the peer\'s inbox; a busy Pi peer reads it when its current turn ends.';
+
+function agentSend(ack: AckResult) {
+  const tools = new Map<string, ToolDefinition>();
+  const pi = { registerTool: (tool: ToolDefinition) => { tools.set(tool.name, tool); } };
+  const peer = {
+    name: () => "orq",
+    address: () => "orq",
+    send: vi.fn().mockResolvedValue(undefined),
+    sendWithAck: vi.fn().mockResolvedValue(ack),
+  } as unknown as SessionPeer;
+  registerAgentTools(pi as unknown as Parameters<typeof registerAgentTools>[0], () => peer);
+  return async (re?: string) => {
+    const result = await tools.get("agent_send")!.execute(
+      "tc",
+      { to: "backend", body: "ping", ...(re ? { re } : {}) },
+      undefined, undefined, {} as never,
+    );
+    return { text: (result.content[0] as { text: string }).text, details: result.details as Record<string, unknown> };
+  };
+}
+
+describe("agent_send ACK presence (plan/182 PR2)", () => {
+  test("busy target: age, queue ahead, and the three fields in details", async () => {
+    const send = agentSend({
+      status: "received", id: "i", target: "backend",
+      busy: true, busy_since: Date.now() - 4 * 60_000 - 5_000, queue: 2,
+    });
+    const { text, details } = await send("re-1");
+    expect(text).toBe('Delivered to "backend" (re=re-1) — peer busy since 4 min, 2 queued ahead of yours.');
+    expect(details).toMatchObject({
+      status: "received", ok: true, busy: true, queue: 2, busy_since: expect.any(Number),
+    });
+  });
+
+  test("idle target with an empty inbox keeps today's bare text; details say idle", async () => {
+    const send = agentSend({ status: "received", id: "i", target: "backend", busy: false, queue: 0 });
+    const { text, details } = await send();
+    expect(text).toBe(BARE);
+    expect(details).toMatchObject({ busy: false, queue: 0 });
+    expect(details).not.toHaveProperty("busy_since");
+  });
+
+  test("a target that reports nothing: the bare text plus a caveat, and no invented details", async () => {
+    const send = agentSend({ status: "received", id: "i", target: "backend" });
+    const { text, details } = await send();
+    expect(text).toBe(`${BARE} (busy state unknown)`);
+    for (const key of ["busy", "busy_since", "queue"]) expect(details).not.toHaveProperty(key);
+  });
+
+  test("received is never turned into a failure by the presence fields", async () => {
+    const busy = await agentSend({ status: "received", id: "i", target: "backend", busy: true, queue: 9 })();
+    expect(busy.details).toMatchObject({ status: "received", ok: true });
+  });
+
+  test("non-received statuses ignore presence entirely", async () => {
+    const send = agentSend({ status: "timeout", id: "i" });
+    const { text, details } = await send();
+    expect(text).toContain("No ACK");
+    expect(details).toMatchObject({ status: "timeout", ok: false });
+    expect(details).not.toHaveProperty("busy");
+  });
+});
