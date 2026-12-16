@@ -16,26 +16,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
-- **`agent_send` ACK reports target busy state and queue depth (plan/182, PR2, pi-extension)**:
-  senders can distinguish an idle peer that will read right away from a busy
-  peer with messages already queued ahead, without adding new ops or changing
-  delivery semantics.
-  - **Additive ACK fields**: local (`Broker`) and cross-PC (`BrokerRemote`)
-    `received` ACKs copy optional `busy`, `busy_since` (ms epoch, only while
-    busy), and `queue` (messages waiting ahead of the new one) from the
-    target's broker peer record. Legacy targets or brokers omit them; absence
-    means "busy state unknown", never "idle".
-  - **Presence publishing**: Pi peers publish `busy_since` alongside `busy` at
-    run start/end and subscribe to `MeshDeliveryController` depth changes,
-    coalescing `queue` updates to at most one `peer_meta` frame per 100 ms
-    window (without broadcasting `peer_updated` floods). MCP peers
-    (`mesh_server`) publish `busy` from the host's AGY conversation state and
-    `queue` from their unread count.
-  - **Tool output**: Pi `agent_send` (plus `details.busy`, `details.busy_since`,
-    `details.queue`) and MCP `agent_send` report `peer busy since <age>, <N>
-    queued ahead of yours` for busy targets, keep the bare received text for
-    idle targets with an empty inbox, and append `(busy state unknown)` when
-    the fields are absent.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -129,6 +109,34 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.14] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **`agent_send` ACK reports target busy state and queue depth (plan/182, PR2, pi-extension)**:
+  senders can distinguish an idle peer that will read right away from a busy
+  peer with messages already queued ahead, without adding new ops or changing
+  delivery semantics.
+  - **Additive ACK fields**: local (`Broker`) and cross-PC (`BrokerRemote`)
+    `received` ACKs copy optional `busy`, `busy_since` (ms epoch, only while
+    busy), and `queue` (messages waiting ahead of the new one) from the
+    target's broker peer record. Legacy targets or brokers omit them; absence
+    means "busy state unknown", never "idle".
+  - **Presence publishing**: Pi peers publish `busy_since` alongside `busy` at
+    run start/end and subscribe to `MeshDeliveryController` depth changes,
+    coalescing `queue` updates to at most one `peer_meta` frame per 100 ms
+    window (without broadcasting `peer_updated` floods). MCP peers
+    (`mesh_server`) publish `busy` from the host's AGY conversation state and
+    `queue` from their unread count.
+  - **Tool output**: Pi `agent_send` (plus `details.busy`, `details.busy_since`,
+    `details.queue`) and MCP `agent_send` report `peer busy since <age>, <N>
+    queued ahead of yours` for busy targets, keep the bare received text for
+    idle targets with an empty inbox, and append `(busy state unknown)` when
+    the fields are absent.
 
 ## [0.10.13] - 2026-12-16
 
