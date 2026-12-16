@@ -282,6 +282,31 @@ writeFileSync(${JSON.stringify(convPath)}, JSON.stringify(current, null, 2), "ut
     expect(msg).toContain("2 unread mesh message(s) arrived from /repo@pi");
     expect(msg).toContain('[from /repo@pi]: {"event":"pr-merged"}');
     expect(msg).toContain("get_messages");
+    expect(msg.startsWith("📨 ")).toBe(true);
+
+    const urgentMsg = buildWakeNotificationMessage({
+      unreadCount: 2,
+      preview: [
+        {
+          id: "m-urg",
+          from: "/repo@boss",
+          re: null,
+          at: "2026-10-31T18:00:01.000Z",
+          bodyPreview: '{"text":"stop","$rp_interrupt":true}',
+          urgent: true,
+        },
+        {
+          id: "m-1",
+          from: "/repo@pi",
+          re: null,
+          at: "2026-10-31T18:00:00.000Z",
+          bodyPreview: '{"event":"pr-merged"}',
+        },
+      ],
+    });
+    expect(urgentMsg.startsWith("URGENT")).toBe(true);
+    expect(urgentMsg).toContain("2 unread mesh message(s) arrived from /repo@boss, /repo@pi");
+    expect(urgentMsg).toContain("get_messages");
   });
 
   test("conversationFilePath sanitizes unsafe characters", () => {

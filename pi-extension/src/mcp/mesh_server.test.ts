@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
 import { MeshInbox, formatIncomingMessages, type InboxMessageLike } from "./inbox_state.js";
+import { z } from "zod";
+import { AGENT_SEND_INPUT_SCHEMA, executeAgentSend, type MeshSendTarget } from "./mesh_send.js";
 
 function sampleMsg(overrides: Partial<InboxMessageLike> = {}): InboxMessageLike {
   return {
@@ -126,5 +128,117 @@ describe("MeshInbox", () => {
     expect(text).toContain("from=/repo@pi re=r0");
     expect(text).toContain("id=m1");
     expect(text).toContain('"hello": "agy"');
+  });
+});
+
+describe("agent_send interrupt parameter (plan/183 PR2)", () => {
+  function mockMesh(): {
+    target: MeshSendTarget;
+    sent: Array<{ kind: "broadcast" | "unicast"; to: string; body: unknown; re: string | null }>;
+    nextInterrupt?: boolean;
+  } {
+    const sent: Array<{ kind: "broadcast" | "unicast"; to: string; body: unknown; re: string | null }> = [];
+    const state = { nextInterrupt: true as boolean | undefined };
+    const target: MeshSendTarget = {
+      address: () => "/repo@agy",
+      name: () => "agy",
+      send: async (to, body, re) => {
+        sent.push({ kind: "broadcast", to, body, re });
+      },
+      sendWithAck: async (to, body, re) => {
+        sent.push({ kind: "unicast", to, body, re });
+        return {
+          status: "received",
+          id: "ack-1",
+          target: to,
+          busy: false,
+          ...(state.nextInterrupt !== undefined ? { interrupt: state.nextInterrupt } : {}),
+        };
+      },
+    };
+    return { target, sent, get nextInterrupt() { return state.nextInterrupt; }, set nextInterrupt(v) { state.nextInterrupt = v; } };
+  }
+
+  test("schema accepts optional boolean interrupt", () => {
+    const schema = z.object(AGENT_SEND_INPUT_SCHEMA);
+    expect(schema.parse({ to: "/repo@pi", body: "hi" }).interrupt).toBeUndefined();
+    expect(schema.parse({ to: "/repo@pi", body: "hi", interrupt: true }).interrupt).toBe(true);
+    expect(schema.parse({ to: "/repo@pi", body: "hi", interrupt: false }).interrupt).toBe(false);
+    expect(() => schema.parse({ to: "/repo@pi", body: "hi", interrupt: "yes" })).toThrow();
+  });
+
+  test("sets $rp_interrupt on unicast only when interrupt=true, wraps non-object bodies, and ignores broadcast", async () => {
+    const mock = mockMesh();
+
+    // Unicast object body + interrupt: true -> sets $rp_interrupt: true
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: { task: "stop" },
+      interrupt: true,
+    });
+    expect(mock.sent.at(-1)).toEqual({
+      kind: "unicast",
+      to: "/repo@pi",
+      body: { task: "stop", $rp_interrupt: true },
+      re: null,
+    });
+
+    // Unicast non-object body + interrupt: true -> wraps as { message, $rp_interrupt: true }
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: "abort now",
+      re: "r-1",
+      interrupt: true,
+    });
+    expect(mock.sent.at(-1)).toEqual({
+      kind: "unicast",
+      to: "/repo@pi",
+      body: { message: "abort now", $rp_interrupt: true },
+      re: "r-1",
+    });
+
+    // Unicast omitted / false -> never sets $rp_interrupt and strips spoofed key
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: { task: "normal", $rp_interrupt: true },
+    });
+    expect(mock.sent.at(-1)?.body).toEqual({ task: "normal" });
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: { task: "normal2", $rp_interrupt: true },
+      interrupt: false,
+    });
+    expect(mock.sent.at(-1)?.body).toEqual({ task: "normal2" });
+    await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: "$rp_interrupt plain",
+    });
+    expect(mock.sent.at(-1)?.body).toBe("$rp_interrupt plain");
+
+    // Broadcast even with interrupt: true or spoofed key -> never sets $rp_interrupt
+    const bcast = await executeAgentSend(mock.target, {
+      to: "broadcast",
+      body: { task: "everyone", $rp_interrupt: true },
+      interrupt: true,
+    });
+    expect(bcast.content[0].text).toBe("Broadcast sent");
+    expect(mock.sent.at(-1)).toEqual({
+      kind: "broadcast",
+      to: "broadcast",
+      body: { task: "everyone" },
+      re: null,
+    });
+  });
+
+  test("executeAgentSend reports interrupts-off caveat when target ACK carries interrupt=false", async () => {
+    const mock = mockMesh();
+    mock.nextInterrupt = false;
+    const ackRes = await executeAgentSend(mock.target, {
+      to: "/repo@pi",
+      body: { task: "ping" },
+      interrupt: true,
+    });
+    expect(ackRes.content[0].text).toContain("Target has interrupts off; message waits as an ordinary one.");
+    expect(ackRes.content[0].text).toContain("[busy=false interrupt=false]");
   });
 });

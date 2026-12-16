@@ -10,7 +10,7 @@ const jsonSchema = (s: object) => s as unknown as never;
 import type { TransportErrorReason } from "./envelope.js";
 import { describeUnconfirmedDenial } from "./ack_policy.js";
 import { describeReceived } from "./ack_state.js";
-import { withInterruptKey } from "./interrupt_policy.js";
+import { withInterruptKey, withoutInterruptKey } from "./interrupt_policy.js";
 import type { AckAnswer, AckResult, SessionPeer } from "./peer.js";
 import type { DelegationTracker } from "./delegations.js";
 
@@ -189,7 +189,7 @@ export function registerAgentTools(
       // Broadcast: fire-and-forget. Broker doesn't ACK multi-target sends.
       if (!isUnicast) {
         try {
-          await peer.send(to, body, re ?? null);
+          await peer.send(to, withoutInterruptKey(body), re ?? null);
           const details: SendDetails = { status: "sent", ok: true };
           return {
             content: [{ type: "text", text: `Broadcast sent.` }],
@@ -209,7 +209,7 @@ export function registerAgentTools(
       // Plan/180 — track new outgoing delegations (no `re`); replies (`re` set)
       // answer someone else's message and do not open a new pending delegation.
       const isInterrupt = interrupt === true;
-      const outgoingBody = isInterrupt ? withInterruptKey(body) : body;
+      const outgoingBody = isInterrupt ? withInterruptKey(body) : withoutInterruptKey(body);
       const trackToken = !re && delegations
         ? delegations.beginSend({ to, body, source: "agent_send" })
         : null;
@@ -344,7 +344,7 @@ export function registerAgentTools(
         ? delegations.beginSend({ to, body, source: "agent_request" })
         : null;
       try {
-        const reply = await peer.request(to, body, timeout);
+        const reply = await peer.request(to, withoutInterruptKey(body), timeout);
         if (trackToken && delegations) {
           delegations.settleSend(trackToken, {
             ok: true,

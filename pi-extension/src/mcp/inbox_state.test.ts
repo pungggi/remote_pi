@@ -233,5 +233,98 @@ describe("inbox_state", () => {
       expect(res.status).toBe("aborted");
       expect(inbox.count()).toBe(1);
     });
+
+    // Plan/183 PR2 — urgent messages ($rp_interrupt: true) lead the inbox
+    // while arrival order stays intact within each priority group.
+    test("drainAll and waitForMessage return urgent messages before ordinary ones", async () => {
+      const inbox = new MeshInbox();
+      inbox.push(sampleMsg({ id: "ord-1", from: "peer-a", body: { text: "first ordinary" } }));
+      inbox.push(sampleMsg({ id: "urg-1", from: "peer-b", body: { text: "urgent", $rp_interrupt: true } }));
+      inbox.push(sampleMsg({ id: "ord-2", from: "peer-c", body: { text: "second ordinary" } }));
+
+      expect(inbox.peekAll().map((m) => m.id)).toEqual(["urg-1", "ord-1", "ord-2"]);
+      const drained = inbox.drainAll();
+      expect(drained.map((m) => m.id)).toEqual(["urg-1", "ord-1", "ord-2"]);
+      expect(inbox.count()).toBe(0);
+
+      // Same stable ordering applies on waitForMessage across multiple urgent/ordinary queued messages.
+      inbox.push(sampleMsg({ id: "ord-a", re: "t1", body: { text: "a" } }));
+      inbox.push(sampleMsg({ id: "urg-a", re: "t1", body: { text: "b", $rp_interrupt: true } }));
+      inbox.push(sampleMsg({ id: "ord-b", re: "t1", body: { text: "c" } }));
+      inbox.push(sampleMsg({ id: "urg-b", re: "t1", body: { text: "d", $rp_interrupt: true } }));
+
+      const waited = await inbox.waitForMessage({ re: "t1", timeoutMs: 500 });
+      expect(waited.status).toBe("received");
+      expect(waited.messages.map((m) => m.id)).toEqual(["urg-a", "urg-b", "ord-a", "ord-b"]);
+      expect(inbox.count()).toBe(0);
+    });
+  });
+
+  test("writeInboxState orders urgent preview first and marks urgent=true while keeping lastMessageId", () => {
+    const cwd = join(tempHome, "proj");
+
+    writeInboxState({
+      cwd,
+      name: "worker",
+      address: `${cwd}@worker`,
+      pid: process.pid,
+      messages: [
+        sampleMsg({ id: "ord-1", from: "peer-a", body: "routine update" }),
+        sampleMsg({ id: "urg-1", from: "peer-b", body: { text: "stop now", $rp_interrupt: true } }),
+        sampleMsg({ id: "ord-2", from: "peer-c", body: "later note" }),
+      ],
+    });
+
+    const records = readUnreadInboxStates([cwd]);
+    expect(records).toHaveLength(1);
+    expect(records[0]!.lastMessageId).toBe("ord-2");
+    expect(records[0]!.preview.map((p) => p.id)).toEqual(["urg-1", "ord-1", "ord-2"]);
+    expect(records[0]!.preview[0]!.urgent).toBe(true);
+    expect(records[0]!.preview[1]!.urgent).toBeUndefined();
+  });
+
+  test("waitForMessage orders urgent before ordinary within a from/re filter without dropping unmatched messages", async () => {
+    const inbox = new MeshInbox();
+    inbox.push(sampleMsg({ id: "other-peer", from: "peer-z", re: "t1", body: { text: "skip", $rp_interrupt: true } }));
+    inbox.push(sampleMsg({ id: "ord-match-1", from: "peer-a", re: "t1", body: "first match" }));
+    inbox.push(sampleMsg({ id: "other-re", from: "peer-a", re: "t2", body: "wrong thread" }));
+    inbox.push(sampleMsg({ id: "urg-match", from: "peer-a", re: "t1", body: { text: "urgent match", $rp_interrupt: true } }));
+    inbox.push(sampleMsg({ id: "ord-match-2", from: "peer-a", re: "t1", body: "second match" }));
+
+    const res = await inbox.waitForMessage({ from: "peer-a", re: "t1", timeoutMs: 500 });
+    expect(res.status).toBe("received");
+    expect(res.messages.map((m) => m.id)).toEqual(["urg-match", "ord-match-1", "ord-match-2"]);
+
+    // Non-matching messages stay in inbox and still preserve urgent-first ordering.
+    expect(inbox.drainAll().map((m) => m.id)).toEqual(["other-peer", "other-re"]);
+  });
+
+  test("writeInboxState keeps an urgent message arriving after >5 ordinary ones at the front of preview", () => {
+    const cwd = join(tempHome, "proj-many");
+    const ordinary = [1, 2, 3, 4, 5, 6].map((n) =>
+      sampleMsg({ id: `ord-${n}`, from: `peer-${n}`, body: `routine ${n}` }),
+    );
+    const lateUrgent = sampleMsg({
+      id: "urg-7",
+      from: "peer-boss",
+      body: { text: "critical", $rp_interrupt: true },
+    });
+
+    writeInboxState({
+      cwd,
+      name: "worker",
+      address: `${cwd}@worker`,
+      pid: process.pid,
+      messages: [...ordinary, lateUrgent],
+    });
+
+    const records = readUnreadInboxStates([cwd]);
+    expect(records).toHaveLength(1);
+    expect(records[0]!.unreadCount).toBe(7);
+    expect(records[0]!.lastMessageId).toBe("urg-7");
+    expect(records[0]!.preview).toHaveLength(5);
+    expect(records[0]!.preview[0]!.id).toBe("urg-7");
+    expect(records[0]!.preview[0]!.urgent).toBe(true);
+    expect(records[0]!.preview.slice(1).map((p) => p.id)).toEqual(["ord-1", "ord-2", "ord-3", "ord-4"]);
   });
 });

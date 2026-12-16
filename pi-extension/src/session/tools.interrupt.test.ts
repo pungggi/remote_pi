@@ -119,6 +119,55 @@ describe("agent_send interrupt parameter (plan/183)", () => {
     expect(request).toHaveBeenCalledWith("backend", { q: "status" }, 30_000);
   });
 
+  test("strips caller-supplied $rp_interrupt unless interrupt: true on unicast agent_send", async () => {
+    const { tools, sendWithAck, send, request } = setup();
+
+    // Unicast without flag strips $rp_interrupt from object bodies and leaves strings intact.
+    await tools.get("agent_send")!.execute(
+      "u1",
+      { to: "backend", body: { task: "spoof", $rp_interrupt: true } },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    await tools.get("agent_send")!.execute(
+      "u2",
+      { to: "backend", body: { task: "real", $rp_interrupt: true }, interrupt: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    await tools.get("agent_send")!.execute(
+      "u3",
+      { to: "backend", body: "$rp_interrupt string" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(sendWithAck).toHaveBeenNthCalledWith(1, "backend", { task: "spoof" }, null, 5_000);
+    expect(sendWithAck).toHaveBeenNthCalledWith(2, "backend", { task: "real", $rp_interrupt: true }, null, 5_000);
+    expect(sendWithAck).toHaveBeenNthCalledWith(3, "backend", "$rp_interrupt string", null, 5_000);
+
+    // Broadcast and agent_request strip $rp_interrupt even if present on body (or interrupt: true on broadcast).
+    await tools.get("agent_send")!.execute(
+      "b1",
+      { to: "broadcast", body: { announce: "spoof", $rp_interrupt: true }, interrupt: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(send).toHaveBeenCalledWith("broadcast", { announce: "spoof" }, null);
+
+    await tools.get("agent_request")!.execute(
+      "r1",
+      { to: "backend", body: { q: "spoof", $rp_interrupt: true } },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(request).toHaveBeenCalledWith("backend", { q: "spoof" }, 30_000);
+  });
+
   test("interrupt: true against a target with interrupt=false says interrupts are off and queues ordinarily", async () => {
     const { tools } = setup({
       status: "received",
