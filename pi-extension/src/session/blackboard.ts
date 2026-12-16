@@ -164,8 +164,9 @@ export class BlackboardLockError extends Error {
   constructor(
     readonly lockPath: string,
     readonly timeoutMs: number,
+    message?: string,
   ) {
-    super(`Could not acquire blackboard lock within ${timeoutMs}ms (${lockPath}).`);
+    super(message ?? `Could not acquire blackboard lock within ${timeoutMs}ms (${lockPath}).`);
     this.name = "BlackboardLockError";
   }
 }
@@ -173,9 +174,13 @@ export class BlackboardLockError extends Error {
 function canonicalizePath(targetPath: string): string {
   const resolved = resolve(targetPath);
   try {
-    return realpathSync(resolved);
+    return realpathSync.native(resolved);
   } catch {
-    return resolved;
+    try {
+      return realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
   }
 }
 
@@ -216,7 +221,8 @@ export function boardPathForRoot(
 ): string {
   const canonicalRoot = canonicalizePath(rootPath);
   const name = sanitizeRepoName(canonicalRoot);
-  const hash = createHash("sha256").update(canonicalRoot).digest("hex").slice(0, 8);
+  const hashInput = process.platform === "win32" ? canonicalRoot.toLowerCase() : canonicalRoot;
+  const hash = createHash("sha256").update(hashInput).digest("hex").slice(0, 8);
   return join(blackboardDir(env), `${name}-${hash}.json`);
 }
 
@@ -251,10 +257,111 @@ function lockPathFor(boardPath: string): string {
   return `${boardPath}.lock`;
 }
 
-export async function acquireBlackboardLock(
+interface LockInfo {
+  pid?: number;
+  token?: string;
+}
+
+interface LockGuard {
+  release: () => void;
+  assertOwned: () => void;
+}
+
+function readLockInfo(lockPath: string): LockInfo | null {
+  try {
+    const raw = readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    return {
+      pid: typeof obj["pid"] === "number" ? obj["pid"] : undefined,
+      token: typeof obj["token"] === "string" ? obj["token"] : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid: number | undefined): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+function tryReapStaleLock(lockPath: string, staleMs: number): boolean {
+  const reapPath = `${lockPath}.reap`;
+  let reapFd: number;
+  try {
+    reapFd = openSync(reapPath, "wx", 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") {
+      try {
+        const reapSt = statSync(reapPath);
+        const reapOwner = readLockInfo(reapPath);
+        if (Date.now() - reapSt.mtimeMs > staleMs && !isPidAlive(reapOwner?.pid)) {
+          try {
+            unlinkSync(reapPath);
+          } catch {
+            // another waiter handled it
+          }
+        }
+      } catch {
+        // already removed
+      }
+      return false;
+    }
+    throw err;
+  }
+
+  try {
+    try {
+      writeFileSync(
+        reapFd,
+        JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + "\n",
+        "utf8",
+      );
+    } finally {
+      closeSync(reapFd);
+    }
+
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(lockPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code === "ENOENT";
+    }
+
+    if (Date.now() - st.mtimeMs <= staleMs) return false;
+    const info = readLockInfo(lockPath);
+    if (isPidAlive(info?.pid)) return false;
+
+    try {
+      unlinkSync(lockPath);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code === "ENOENT";
+    }
+  } finally {
+    try {
+      unlinkSync(reapPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function acquireLockGuard(
   boardPath: string,
   options: Pick<BlackboardOptions, "lockTimeoutMs" | "staleLockMs" | "retryMs"> = {},
-): Promise<() => void> {
+): Promise<LockGuard> {
   ensurePrivateDir(dirname(boardPath));
   const lockPath = lockPathFor(boardPath);
   const timeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
@@ -263,48 +370,62 @@ export async function acquireBlackboardLock(
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
+    const token = randomUUID();
     try {
       const fd = openSync(lockPath, "wx", 0o600);
       try {
         writeFileSync(
           fd,
-          JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + "\n",
+          JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }) + "\n",
           "utf8",
         );
       } finally {
         closeSync(fd);
       }
+      const ownsLock = (): boolean => {
+        const info = readLockInfo(lockPath);
+        return info !== null && info.token === token;
+      };
       let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // Best-effort cleanup; ignore ENOENT.
-        }
+      return {
+        release: () => {
+          if (released) return;
+          released = true;
+          if (!ownsLock()) return;
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // Best-effort cleanup; ignore ENOENT.
+          }
+        },
+        assertOwned: () => {
+          if (!ownsLock()) {
+            throw new BlackboardLockError(
+              lockPath,
+              timeoutMs,
+              `Lost blackboard lock before commit (${lockPath}).`,
+            );
+          }
+        },
       };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       if (code !== "EEXIST") throw err;
 
+      let reaped = false;
       try {
         const st = statSync(lockPath);
         if (Date.now() - st.mtimeMs > staleMs) {
-          let removed = false;
-          try {
-            unlinkSync(lockPath);
-            removed = true;
-          } catch (unlinkErr) {
-            const uCode = (unlinkErr as NodeJS.ErrnoException | null)?.code;
-            if (uCode === "ENOENT") removed = true;
+          const info = readLockInfo(lockPath);
+          if (!isPidAlive(info?.pid)) {
+            reaped = tryReapStaleLock(lockPath, staleMs);
           }
-          if (removed) continue;
         }
       } catch (statErr) {
         const sCode = (statErr as NodeJS.ErrnoException | null)?.code;
-        if (sCode === "ENOENT") continue;
+        if (sCode === "ENOENT") reaped = true;
       }
+      if (reaped) continue;
 
       if (Date.now() >= deadline) {
         throw new BlackboardLockError(lockPath, timeoutMs);
@@ -312,6 +433,14 @@ export async function acquireBlackboardLock(
       await delay(retryMs);
     }
   }
+}
+
+export async function acquireBlackboardLock(
+  boardPath: string,
+  options: Pick<BlackboardOptions, "lockTimeoutMs" | "staleLockMs" | "retryMs"> = {},
+): Promise<() => void> {
+  const guard = await acquireLockGuard(boardPath, options);
+  return guard.release;
 }
 
 async function readBoardFileIfExists(boardPath: string): Promise<string | null> {
@@ -331,13 +460,18 @@ async function readBoardFileIfExists(boardPath: string): Promise<string | null> 
   return null;
 }
 
-async function writeBoardAtomic(boardPath: string, board: BlackboardDocument): Promise<void> {
+async function writeBoardAtomic(
+  boardPath: string,
+  board: BlackboardDocument,
+  assertOwned?: () => void,
+): Promise<void> {
   const dir = dirname(boardPath);
   ensurePrivateDir(dir);
   const tmpPath = join(dir, `.${basename(boardPath)}.tmp.${process.pid}.${randomUUID()}`);
   const payload = JSON.stringify(board, null, 2) + "\n";
   try {
     writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    assertOwned?.();
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         renameSync(tmpPath, boardPath);
@@ -671,9 +805,9 @@ export async function blackboardPut(input: PutBlackboardInput): Promise<PutBlack
   const author = input.author.trim() || "unknown";
   const nowFn = input.now ?? Date.now;
 
-  let release: (() => void) | null = null;
+  let guard: LockGuard | null = null;
   try {
-    release = await acquireBlackboardLock(boardPath, input);
+    guard = await acquireLockGuard(boardPath, input);
     const raw = await readBoardFileIfExists(boardPath);
     let board: BlackboardDocument;
     if (raw === null) {
@@ -720,7 +854,7 @@ export async function blackboardPut(input: PutBlackboardInput): Promise<PutBlack
         updatedAt: now,
       };
       board.entries.push(entry);
-      await writeBoardAtomic(boardPath, board);
+      await writeBoardAtomic(boardPath, board, guard.assertOwned);
       return {
         ok: true,
         boardPath,
@@ -747,7 +881,7 @@ export async function blackboardPut(input: PutBlackboardInput): Promise<PutBlack
     existing.revision = board.revision;
     existing.updatedAt = now;
 
-    await writeBoardAtomic(boardPath, board);
+    await writeBoardAtomic(boardPath, board, guard.assertOwned);
     return {
       ok: true,
       boardPath,
@@ -759,7 +893,7 @@ export async function blackboardPut(input: PutBlackboardInput): Promise<PutBlack
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, boardPath, error: msg };
   } finally {
-    release?.();
+    guard?.release();
   }
 }
 
@@ -787,9 +921,9 @@ export async function blackboardUpdate(input: UpdateBlackboardInput): Promise<Up
   const caller = input.caller.trim() || "unknown";
   const nowFn = input.now ?? Date.now;
 
-  let release: (() => void) | null = null;
+  let guard: LockGuard | null = null;
   try {
-    release = await acquireBlackboardLock(boardPath, input);
+    guard = await acquireLockGuard(boardPath, input);
     const raw = await readBoardFileIfExists(boardPath);
     if (raw === null) {
       return {
@@ -885,7 +1019,7 @@ export async function blackboardUpdate(input: UpdateBlackboardInput): Promise<Up
       }
     }
 
-    await writeBoardAtomic(boardPath, board);
+    await writeBoardAtomic(boardPath, board, guard.assertOwned);
     return {
       ok: true,
       boardPath,
@@ -897,6 +1031,6 @@ export async function blackboardUpdate(input: UpdateBlackboardInput): Promise<Up
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, boardPath, error: msg };
   } finally {
-    release?.();
+    guard?.release();
   }
 }

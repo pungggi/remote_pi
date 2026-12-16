@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -21,6 +22,7 @@ import {
   blackboardPut,
   blackboardRead,
   blackboardUpdate,
+  boardPathForRoot,
   resolveBoardPath,
 } from "./blackboard.js";
 
@@ -419,6 +421,116 @@ describe("blackboard lock and file safety (plan/184 step 2)", () => {
     }
   });
 
+  test("stale lock with two concurrent callers serializes critical sections without lost writes (HIGH-1)", async () => {
+    const home = makeTempDir("rp-bb-home-");
+    const projectDir = makeTempDir("rp-bb-proj-");
+    const env = { ...process.env, REMOTE_PI_HOME: home };
+    const opts = { cwd: projectDir, env, resolveGitRoot: async () => projectDir };
+    const boardPath = await resolveBoardPath(projectDir, opts);
+    const lockPath = `${boardPath}.lock`;
+
+    mkdirSync(dirname(boardPath), { recursive: true });
+    for (let round = 0; round < 3; round += 1) {
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: `dead-${round}` }), "utf8");
+      const staleDate = new Date(Date.now() - 15_000);
+      utimesSync(lockPath, staleDate, staleDate);
+
+      let inCritical = 0;
+      let maxConcurrent = 0;
+      const trackNow = () => {
+        inCritical += 1;
+        maxConcurrent = Math.max(maxConcurrent, inCritical);
+        const ts = Date.now();
+        inCritical -= 1;
+        return ts;
+      };
+
+      const [r1, r2] = await Promise.all([
+        blackboardPut({ ...opts, key: `r${round}-a`, text: "a", author: `${projectDir}@a`, now: trackNow }),
+        blackboardPut({ ...opts, key: `r${round}-b`, text: "b", author: `${projectDir}@b`, now: trackNow }),
+      ]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+      expect(maxConcurrent).toBe(1);
+    }
+
+    const final = await blackboardRead(opts);
+    expect(final.ok && final.mode === "list" ? final.total : 0).toBe(6);
+    expect(final.ok ? final.revision : 0).toBe(6);
+  });
+
+  test("a holder whose lock was stolen does not remove the thief's lock or commit (HIGH-1)", async () => {
+    const home = makeTempDir("rp-bb-home-");
+    const projectDir = makeTempDir("rp-bb-proj-");
+    const env = { ...process.env, REMOTE_PI_HOME: home };
+    const opts = { cwd: projectDir, env, resolveGitRoot: async () => projectDir };
+    const boardPath = await resolveBoardPath(projectDir, opts);
+    const lockPath = `${boardPath}.lock`;
+
+    const releaseHolder = await acquireBlackboardLock(boardPath);
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: "thief-token", createdAt: Date.now() }),
+      "utf8",
+    );
+    releaseHolder();
+    expect(existsSync(lockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ token: "thief-token" });
+    rmSync(lockPath, { force: true });
+
+    // Lock stolen mid-put before rename: write must abort without touching the board or thief's lock.
+    const stolenPut = await blackboardPut({
+      ...opts,
+      key: "stolen",
+      text: "should not commit",
+      author: `${projectDir}@a`,
+      now: () => {
+        writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: process.pid, token: "thief-token-2", createdAt: Date.now() }),
+          "utf8",
+        );
+        return 2000;
+      },
+    });
+    expect(stolenPut.ok).toBe(false);
+    if (!stolenPut.ok) expect(stolenPut.error).toContain("Lost blackboard lock");
+    expect(existsSync(boardPath)).toBe(false);
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ token: "thief-token-2" });
+    rmSync(lockPath, { force: true });
+  });
+
+  test("a lock older than the limit whose pid is alive is NOT reaped (HIGH-1)", async () => {
+    const home = makeTempDir("rp-bb-home-");
+    const projectDir = makeTempDir("rp-bb-proj-");
+    const env = { ...process.env, REMOTE_PI_HOME: home };
+    const opts = { cwd: projectDir, env, resolveGitRoot: async () => projectDir };
+    const boardPath = await resolveBoardPath(projectDir, opts);
+    const lockPath = `${boardPath}.lock`;
+
+    mkdirSync(dirname(boardPath), { recursive: true });
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: "live-holder", createdAt: Date.now() - 20_000 }),
+      "utf8",
+    );
+    const staleDate = new Date(Date.now() - 20_000);
+    utimesSync(lockPath, staleDate, staleDate);
+
+    const blocked = await blackboardPut({
+      ...opts,
+      key: "wont-reap-live",
+      text: "blocked",
+      author: `${projectDir}@a`,
+      lockTimeoutMs: 120,
+      retryMs: 20,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ token: "live-holder" });
+    rmSync(lockPath, { force: true });
+  });
+
   test("a damaged board file makes writes fail (naming the file) and stays byte-for-byte untouched", async () => {
     const home = makeTempDir("rp-bb-home-");
     const projectDir = makeTempDir("rp-bb-proj-");
@@ -508,4 +620,28 @@ describe("blackboard path rule (plan/184 step 3)", () => {
     expect(pathA1.startsWith(join(home1, ".pi", "piper", "blackboard"))).toBe(true);
     expect(pathA2.startsWith(join(home2, ".pi", "piper", "blackboard"))).toBe(true);
   });
+
+  test.skipIf(process.platform !== "win32")(
+    "on win32, two casings and separator styles of one directory resolve to the same board path (MED-1)",
+    async () => {
+      const base = makeTempDir("rp-bb-win-");
+      const home = makeTempDir("rp-bb-win-home-");
+      const target = join(base, "MixedCaseRepo");
+      mkdirSync(target, { recursive: true });
+      const realTarget = realpathSync.native(target);
+
+      const lowerSlash = realTarget.toLowerCase().replaceAll("\\", "/");
+      const upperBack = realTarget.toUpperCase().replaceAll("/", "\\");
+      const env = { ...process.env, REMOTE_PI_HOME: home };
+
+      const p1 = await resolveBoardPath(lowerSlash, { env, resolveGitRoot: async () => null });
+      const p2 = await resolveBoardPath(upperBack, { env, resolveGitRoot: async () => null });
+      expect(p1).toBe(p2);
+
+      // Non-existent paths also hash identically across casings on win32.
+      const missing1 = boardPathForRoot(join(realTarget, "SubDir", "FutureRepo").toLowerCase(), env);
+      const missing2 = boardPathForRoot(join(realTarget, "subdir", "futurerepo").toUpperCase(), env);
+      expect(missing1.slice(-13)).toBe(missing2.slice(-13));
+    },
+  );
 });

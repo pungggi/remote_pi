@@ -1,4 +1,6 @@
+import { realpathSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { composeAddress, sanitizeMeshName } from "./broker.js";
 import {
   MAX_ENTRIES_PER_BOARD,
   MAX_KEY_LENGTH,
@@ -79,12 +81,25 @@ function resolveCwd(ctx: unknown, getCwd: () => string): string {
   return getCwd();
 }
 
-function resolveCaller(cwd: string, getAddress: () => string | null): string {
+function canonicalizeCallerCwd(cwd: string): string {
+  try {
+    return realpathSync.native(cwd);
+  } catch {
+    try {
+      return realpathSync(cwd);
+    } catch {
+      return cwd;
+    }
+  }
+}
+
+export function resolveCaller(cwd: string, getAddress: () => string | null): string {
   const addr = getAddress();
   if (addr && addr.length > 0) return addr;
-  const cfg = loadLocalConfig(cwd);
-  const name = cfg.agent_name ?? defaultAgentName(cwd);
-  return `${cwd}@${name}`;
+  const canonCwd = canonicalizeCallerCwd(cwd);
+  const cfg = loadLocalConfig(canonCwd);
+  const name = sanitizeMeshName(cfg.agent_name || defaultAgentName(canonCwd));
+  return composeAddress({ cwd: canonCwd, name });
 }
 
 function findForeignKeys(raw: Record<string, unknown>, allowed: readonly string[]): string[] {

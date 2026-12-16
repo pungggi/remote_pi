@@ -1,10 +1,11 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { READ_MAX_ENTRIES, READ_PREVIEW_CHARS } from "./blackboard.js";
-import { registerBlackboardTools } from "./blackboard_tools.js";
+import { registerBlackboardTools, resolveCaller } from "./blackboard_tools.js";
+import { composeAddress, sanitizeMeshName } from "./broker.js";
 
 const tempDirs: string[] = [];
 
@@ -120,7 +121,7 @@ describe("blackboard Pi tools (plan/184 step 4)", () => {
       action: "claim",
       entry: { state: "claimed" },
     });
-    expect(claim.text).toContain(`Claimed "decision-1" by ${h.projectDir}@`);
+    expect(claim.text).toContain(`Claimed "decision-1" by ${realpathSync.native(h.projectDir)}@`);
   });
 
   test("caps list text output at 30 entries and 160 chars of preview per entry", async () => {
@@ -168,5 +169,40 @@ describe("blackboard Pi tools (plan/184 step 4)", () => {
     const badUpd = await h.call("blackboard_update", { key: "k", action: "done", who: "me" });
     expect(badUpd.details.ok).toBe(false);
     expect(badUpd.text).toContain("Foreign fields detected: who");
+  });
+
+  test("unjoined caller matches joined mesh address across path aliasing and name sanitization (LOW-1)", async () => {
+    const base = makeTempDir("rp-bb-caller-");
+    const repoDir = join(base, "MyRepo");
+    mkdirSync(join(repoDir, ".pi", "remote-pi"), { recursive: true });
+    const rawAgentName = "My Agent@1";
+    writeFileSync(
+      join(repoDir, ".pi", "remote-pi", "config.json"),
+      JSON.stringify({ agent_name: rawAgentName }),
+      "utf8",
+    );
+
+    const realRepo = realpathSync.native(repoDir);
+    const expectedJoined = composeAddress({
+      cwd: realRepo,
+      name: sanitizeMeshName(rawAgentName),
+    });
+
+    let aliasPath: string;
+    if (process.platform === "win32") {
+      aliasPath = realRepo.toLowerCase().replaceAll("\\", "/");
+    } else {
+      aliasPath = join(base, "repo-link");
+      symlinkSync(realRepo, aliasPath);
+    }
+
+    expect(resolveCaller(aliasPath, () => null)).toBe(expectedJoined);
+
+    const h = harness({ cwd: aliasPath, address: null });
+    const put = await h.call("blackboard_put", { key: "caller-check", text: "ok" }, aliasPath);
+    expect(put.details).toMatchObject({
+      ok: true,
+      entry: { author: expectedJoined },
+    });
   });
 });
