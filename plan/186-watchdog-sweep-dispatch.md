@@ -44,7 +44,8 @@ schedule), a trigger from the phone, any change in `pungggi/ai-review`.
 4. **A failing call is retried, not repeated.** When `gh` does not answer
    or the dispatch fails, the next cycle tries again. The heartbeat shows
    `gh?*n` or `FAIL*n` with the number of attempts in the slice; the log
-   has the first and every tenth attempt. An empty answer from `gh` counts
+   has the first and every tenth attempt. The count starts again with
+   every slice and after every dispatch. An empty answer from `gh` counts
    as unknown, because `gh` prints `[]` when there are no runs.
 5. **This PC is now part of the review pipeline.** Without it no sweep
    runs. That is the owner's choice against a schedule that fires once a
@@ -80,7 +81,8 @@ schedule), a trigger from the phone, any change in `pungggi/ai-review`.
   one of `off | idle | sent | done | running`, or `FAIL*n` / `gh?*n` with
   the number of attempts in the slice.
 - The parse of the script has no error under Windows PowerShell 5.1.
-- The root `CHANGELOG.md` has an entry.
+- The root `CHANGELOG.md` has the entry. `app/assets/CHANGELOG.md` gets
+  none: the watchdog is not app code (same as plan/185).
 
 ## Risks and limits
 

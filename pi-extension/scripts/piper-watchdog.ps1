@@ -465,6 +465,7 @@ while ($true) {
           Log ('sweep: dispatched {0} UTC (plan/186)' -f $utcNow.ToString('HH:mm'))
           $sweepTxt = 'sent'
           $lastSweepSlice = $slice
+          $sweepTries = 0
         } else {
           $sweepTries++
           $sweepTxt = 'FAIL*' + $sweepTries
