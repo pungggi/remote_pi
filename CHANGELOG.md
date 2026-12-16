@@ -21,7 +21,8 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   about once a day at a random hour, so `piper-watchdog.ps1` now dispatches
   the central sweep itself: inside 16:00 to 00:00 UTC, once per quarter
   hour, never while the previous run is still going. The heartbeat line
-  ends with `sweep=off|idle|sent|done|running|FAIL|gh?`.
+  ends with `sweep=off|idle|sent|done|running`, or `FAIL*n`/`gh?*n` with the
+  number of failed attempts in that quarter hour.
 - **Watchdog keeps the local model server up** (plan/185, pi-extension
   script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
   every cycle and starts it through the owner's shortcut when no process is

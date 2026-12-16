@@ -68,7 +68,9 @@
 #   - The workflow queues overlapping runs, so a dispatch is skipped while
 #     the previous run has not completed; it is retried in the next cycle.
 #   - A failing gh call is logged and retried in the next cycle, never more
-#     than once per cycle.
+#     than once per cycle. The heartbeat shows FAIL*n or gh?*n with the
+#     number of attempts in the slice; the log has the first and every
+#     tenth attempt.
 #   - A test copy sets $SweepEnabled = $false, or points $SweepGhExe at a
 #     fake that only records its arguments.
 $ErrorActionPreference = 'Continue'
@@ -269,6 +271,9 @@ function Test-SweepRunning {
   try {
     $json = (& $SweepGhExe run list --repo $SweepRepo --workflow $SweepWorkflow --limit 1 --json status 2>$null | Out-String)
     if ($LASTEXITCODE -ne 0) { return $null }
+    # No output is not "no run": gh prints [] for an empty list. Anything
+    # else counts as unknown, so a broken gh never passes as a free slot.
+    if ([string]::IsNullOrWhiteSpace($json)) { return $null }
     $runs = @($json | ConvertFrom-Json)
     if ($runs.Count -eq 1 -and $runs[0] -and $runs[0].status -ne 'completed') { return $true }
     return $false
@@ -301,6 +306,8 @@ $lastStrataStart = [datetime]::MinValue
 $strataStarts = 0                    # plan/185 — starts in a row without a healthy answer
 $cycle = 0                           # plan/185 — a test copy stops after $MaxCycles
 $lastSweepSlice = -1                 # plan/186 — the slice of the last dispatch
+$sweepTries = 0                      # plan/186 — failed attempts in the current slice
+$sweepTriesSlice = -1                # plan/186 — the slice those attempts belong to
 Log "watchdog gestartet (pid=$PID; alle ${IntervalSec}s; restart nach $MaxFail fails)"
 
 while ($true) {
@@ -444,19 +451,26 @@ while ($true) {
     if (Test-SweepSlot $utcNow) {
       $slice = [int][math]::Floor(($utcNow.Hour * 60 + $utcNow.Minute) / $SweepEveryMin)
       if ($slice -ne $lastSweepSlice) {
+        if ($slice -ne $sweepTriesSlice) { $sweepTries = 0; $sweepTriesSlice = $slice }
         $running = Test-SweepRunning
         if ($running -eq $true) {
           $sweepTxt = 'running'
         } elseif ($null -eq $running) {
-          $sweepTxt = 'gh?'
-          Log 'sweep: gh run list failed -> kein Dispatch in diesem Zyklus (plan/186)'
+          $sweepTries++
+          $sweepTxt = 'gh?*' + $sweepTries
+          if ($sweepTries -eq 1 -or $sweepTries % 10 -eq 0) {
+            Log "sweep: gh run list failed ($sweepTries x in diesem Slice) -> kein Dispatch (plan/186)"
+          }
         } elseif (Start-Sweep) {
           Log ('sweep: dispatched {0} UTC (plan/186)' -f $utcNow.ToString('HH:mm'))
           $sweepTxt = 'sent'
           $lastSweepSlice = $slice
         } else {
-          $sweepTxt = 'FAIL'
-          Log 'sweep: dispatch FAILED -> naechster Zyklus (plan/186)'
+          $sweepTries++
+          $sweepTxt = 'FAIL*' + $sweepTries
+          if ($sweepTries -eq 1 -or $sweepTries % 10 -eq 0) {
+            Log "sweep: dispatch FAILED ($sweepTries x in diesem Slice) -> naechster Zyklus (plan/186)"
+          }
         }
       } else {
         $sweepTxt = 'done'

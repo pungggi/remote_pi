@@ -42,8 +42,10 @@ schedule), a trigger from the phone, any change in `pungggi/ai-review`.
    (`cancel-in-progress: false`). While the newest run has not completed,
    the watchdog skips the dispatch and retries in the next cycle.
 4. **A failing call is retried, not repeated.** When `gh` does not answer
-   or the dispatch fails, one line is logged and the next cycle tries
-   again. The heartbeat shows `gh?` or `FAIL`.
+   or the dispatch fails, the next cycle tries again. The heartbeat shows
+   `gh?*n` or `FAIL*n` with the number of attempts in the slice; the log
+   has the first and every tenth attempt. An empty answer from `gh` counts
+   as unknown, because `gh` prints `[]` when there are no runs.
 5. **This PC is now part of the review pipeline.** Without it no sweep
    runs. That is the owner's choice against a schedule that fires once a
    day.
@@ -63,17 +65,20 @@ schedule), a trigger from the phone, any change in `pungggi/ai-review`.
 
 ## Steps
 
-1. **Dispatch.** Acceptance: the isolated test passes its three cases: one
+1. **Dispatch.** Acceptance: the isolated test passes its five cases: one
    dispatch per minute slice and never two in the same minute; no dispatch
-   while a run is in progress; no `gh` call outside the slot.
+   while a run is in progress, across slice boundaries too; no `gh` call
+   outside the slot; a missing `gh` and a failing dispatch are counted in
+   the heartbeat, logged once and retried in the next cycle.
 2. **Live.** Acceptance: the restarted watchdog dispatches in its first
    cycle inside the slot; the run appears in `pungggi/ai-review` as
    `workflow_dispatch`; its slot check says `in_slot=true`.
 
 ## DoD
 
-- The live copy equals the repo copy; the heartbeat ends with `sweep=`
-  and one of `off | idle | sent | done | running | FAIL | gh?`.
+- The live copy equals the repo copy; the heartbeat ends with `sweep=` and
+  one of `off | idle | sent | done | running`, or `FAIL*n` / `gh?*n` with
+  the number of attempts in the slice.
 - The parse of the script has no error under Windows PowerShell 5.1.
 - The root `CHANGELOG.md` has an entry.
 
