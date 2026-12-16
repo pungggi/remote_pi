@@ -16,43 +16,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
-- **Project blackboard for Pi and MCP peers (plan/184 PR1 + PR2, pi-extension)**:
-  adds a machine-local, per-project shared board (`~/.pi/piper/blackboard/<repo>-<hash>.json`,
-  shared across all worktrees of the main git repository, or per working
-  directory outside git) with locked read-modify-write + atomic rename, 200
-  entries / 4000-char text / 64-char key & topic limits, and three shared tools
-  (`blackboard_read`, `blackboard_put`, `blackboard_update` for
-  `claim`/`release`/`done`/`reopen`/`remove`) registered for both Pi sessions
-  and MCP peers (`agy` / Claude via `mesh_server`) with identical parameters
-  and output. The `agent-network` skill documents the tools and usage rules for
-  both runtimes.
-- **Priority interrupts for busy Pi and MCP mesh peers (plan/183, PR1+PR2, pi-extension)**:
-  urgent `agent_send({ ..., interrupt: true })` messages reach a busy Pi peer
-  after its current tool batch and before its next model call, without aborting
-  running work, and prioritize urgent messages for MCP/AGY hosts.
-  - **Wire marker & steer path**: `$rp_interrupt: true` steers directly via
-    `pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })` while busy,
-    bypassing the FIFO and triggering a terminal `ui.notify` alongside the app
-    tool pair. Idle peers, non-interrupt bodies, and failed steers use the
-    ordinary FIFO.
-  - **Three guards**: explicit `interrupt: true` flag on Pi and MCP
-    `agent_send` (never broadcast or `agent_request`), a per-run cap of 3
-    steered messages reset at `agent_start` (excess messages queue in the
-    FIFO), and `/remote-pi interrupt on|off|status` plus `REMOTE_PI_INTERRUPT=off`
-    for supervised daemons.
-  - **`steered` receipts & `interrupt` presence**: a steered message sends
-    `{ "$rp_steered": "<id>" }` (`re: null`, informational only) surfaced in
-    `mesh_inbox_peek` and the inbox notice next to `seen` receipts. Brokers,
-    cross-PC `BrokerRemote`, and `received` ACKs carry optional `interrupt`
-    presence (`details.interrupt`, raw ACK tail, and an explicit warning when
-    `interrupt: false`).
-  - **AGY / MCP inbox order & `PreInvocation` nudge (PR2)**: MCP `agent_send`
-    accepts optional `interrupt?: boolean` (unicast only, sharing
-    `withInterruptKey`). On AGY, urgent messages cannot steer a running turn;
-    instead `get_messages`, `wait_for_message`, and inbox sidecar previews order
-    `$rp_interrupt: true` messages ahead of ordinary unread ones (stable FIFO
-    order within each group), and the `PreInvocation` hook nudge starts with
-    `URGENT` naming the urgent message first.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -146,6 +109,51 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.16] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Project blackboard for Pi and MCP peers (plan/184 PR1 + PR2, pi-extension)**:
+  adds a machine-local, per-project shared board (`~/.pi/piper/blackboard/<repo>-<hash>.json`,
+  shared across all worktrees of the main git repository, or per working
+  directory outside git) with locked read-modify-write + atomic rename, 200
+  entries / 4000-char text / 64-char key & topic limits, and three shared tools
+  (`blackboard_read`, `blackboard_put`, `blackboard_update` for
+  `claim`/`release`/`done`/`reopen`/`remove`) registered for both Pi sessions
+  and MCP peers (`agy` / Claude via `mesh_server`) with identical parameters
+  and output. The `agent-network` skill documents the tools and usage rules for
+  both runtimes.
+- **Priority interrupts for busy Pi and MCP mesh peers (plan/183, PR1+PR2, pi-extension)**:
+  urgent `agent_send({ ..., interrupt: true })` messages reach a busy Pi peer
+  after its current tool batch and before its next model call, without aborting
+  running work, and prioritize urgent messages for MCP/AGY hosts.
+  - **Wire marker & steer path**: `$rp_interrupt: true` steers directly via
+    `pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })` while busy,
+    bypassing the FIFO and triggering a terminal `ui.notify` alongside the app
+    tool pair. Idle peers, non-interrupt bodies, and failed steers use the
+    ordinary FIFO.
+  - **Three guards**: explicit `interrupt: true` flag on Pi and MCP
+    `agent_send` (never broadcast or `agent_request`), a per-run cap of 3
+    steered messages reset at `agent_start` (excess messages queue in the
+    FIFO), and `/remote-pi interrupt on|off|status` plus `REMOTE_PI_INTERRUPT=off`
+    for supervised daemons.
+  - **`steered` receipts & `interrupt` presence**: a steered message sends
+    `{ "$rp_steered": "<id>" }` (`re: null`, informational only) surfaced in
+    `mesh_inbox_peek` and the inbox notice next to `seen` receipts. Brokers,
+    cross-PC `BrokerRemote`, and `received` ACKs carry optional `interrupt`
+    presence (`details.interrupt`, raw ACK tail, and an explicit warning when
+    `interrupt: false`).
+  - **AGY / MCP inbox order & `PreInvocation` nudge (PR2)**: MCP `agent_send`
+    accepts optional `interrupt?: boolean` (unicast only, sharing
+    `withInterruptKey`). On AGY, urgent messages cannot steer a running turn;
+    instead `get_messages`, `wait_for_message`, and inbox sidecar previews order
+    `$rp_interrupt: true` messages ahead of ordinary unread ones (stable FIFO
+    order within each group), and the `PreInvocation` hook nudge starts with
+    `URGENT` naming the urgent message first.
 
 ## [0.10.15] - 2026-12-16
 
