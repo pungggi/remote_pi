@@ -92,6 +92,18 @@ Em unicast, cada chamada de `agent_send` aguarda um ACK rápido (default 5s) ger
 | `denied` | Nenhum broker confirmou o endereço. Cross-PC, só é final após uma espera curta em que um `received` vence; `answers` lista os brokers que negaram (pid). |
 | `timeout` | ACK não chegou em 5s; silêncio genuíno não tem reason. |
 
+**Target presence on `received` ACKs (plan/182 PR2):** when `status` is `received`, the broker (local `Broker` or cross-PC `BrokerRemote`) copies three optional observability fields from the target's peer record into the ACK body:
+
+| Optional field | Type | Meaning |
+|---|---|---|
+| `busy` | `boolean` | Whether the target is currently mid-turn, from its published `register` / `peer_meta` presence (plan/180). |
+| `busy_since` | `number` | Start of the target's current turn (positive safe integer, ms epoch). Present only while `busy: true`; cleared when the turn ends. |
+| `queue` | `number` | Messages waiting in the target's inbox at ACK time, ahead of this message (safe integer `>= 0`). |
+
+- **Source of truth:** Pi peers publish `busy` and `busy_since` on turn start/end and coalesce `queue` changes (at most one `peer_meta` frame per 100 ms window). MCP peers (`mesh_server`) publish `busy` from the host's conversation state (AGY hooks) and `queue` from their unread count.
+- **Compatibility:** every field is optional and observability-only. A target or broker on an older build omits the fields; absence means "busy state unknown", never "idle", and never gates delivery or changes ACK timing (plan/25, plan/34).
+- **No roster flood:** `busy_since` and `queue` update the broker's peer record without broadcasting `peer_updated` events.
+
 Os motivos fechados do relay são `offline`, `not_authorized` e `bad_envelope`: `offline → timeout`; `not_authorized | bad_envelope → denied`. O resultado carrega reason/error explícito (`transport_error: <reason>`) quando o relay confiável o informou.
 
 No cross-PC o relay entrega o envelope às conexões do PC alvo que anunciam o endereço no roster `peers_update` (a todas, quando nenhuma anuncia; issue #140), e cada broker local responde pelos seus peers. Um `denied` por isso é segurado 500 ms no destino e mais 300 ms no sender, para um `received` chegar primeiro (issue #140). O host deve ter um só broker: a eleição de líder só remove o socket que o próprio probe recusou, e um líder cujo caminho foi tomado se retira. Os motivos do relay não esperam.
