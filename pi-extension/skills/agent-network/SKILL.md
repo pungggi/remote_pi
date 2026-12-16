@@ -156,10 +156,11 @@ inspect the status — it dictates what to do next.**
 
 **Target busy state and queue depth in `received` ACKs (plan/182 PR2):** a `received` ACK still means queued, never "read". When the target publishes presence, the ACK tells you whether it is mid-turn and how many messages are already waiting ahead of yours:
 
-- **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours.` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox_take` (Pi) or `get_messages` (AGY).
-- **Idle target with empty inbox (`busy: false, queue: 0`):** bare `Delivered to "<to>" ...` text (on MCP: `Delivered to <to>`). The peer can pick it up right away.
-- **Older target or broker (no presence fields):** appends `(busy state unknown)`. This is never an error; treat it as unknown, not idle.
-- **Structured `details` (Pi tool):** carries optional `busy` (boolean), `busy_since` (ms epoch, only while busy), and `queue` (messages queued ahead of yours).
+- **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours. [busy=true busy_since=1734000000000 queue=2]` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox_take` (Pi) or `get_messages` (AGY).
+- **Idle target:** `Delivered to "<to>" — peer idle, nothing queued ahead of yours. [busy=false queue=0]` (on MCP without the quotes). The peer can pick it up right away.
+- **Older target or broker (no presence fields):** the generic delivered text plus `(busy state unknown)`, with no bracket. This is never an error; treat it as unknown, not idle.
+- **Raw fields:** every ACK that carries presence ends with `[busy=… busy_since=… queue=…]`, listing only the fields present. `busy_since` is ms epoch.
+- **Structured `details` (Pi tool):** carries the same optional `busy` (boolean), `busy_since` (ms epoch, only while busy), and `queue` (messages queued ahead of yours).
 
 For a trusted Relay failure on a cross-PC unicast, the public statuses remain
 unchanged and the closed transport reason is returned in `details`:

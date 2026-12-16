@@ -1,5 +1,5 @@
 import { describeUnconfirmedDenial } from "../session/ack_policy.js";
-import { describePeerLoad } from "../session/ack_state.js";
+import { describeReceived } from "../session/ack_state.js";
 import type { AckResult } from "../session/peer.js";
 
 type MeshAckResult = {
@@ -25,12 +25,10 @@ export function formatMeshAckResult(to: string, ack: AckResult): MeshAckResult {
   }
 }
 
-/** Plan/182 — `Delivered to X`, plus the target's load when the ACK says it. */
+/** Plan/182 — `Delivered to X`, plus the target's load and the raw fields. */
 function formatReceived(to: string, ack: AckResult): string {
   const delivered = `Delivered to ${ack.target ?? to}`;
-  const load = describePeerLoad(ack);
-  if (!load) return delivered;
-  return load.known ? `${delivered} — ${load.text}.` : `${delivered} (${load.text})`;
+  return describeReceived(ack, delivered, delivered);
 }
 
 function formatDenied(to: string, ack: AckResult): string {
