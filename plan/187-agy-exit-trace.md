@@ -43,7 +43,7 @@ is kept, a view in the app.
 4. **The file is `agy-registry.log` under `.pi/piper`** of the same root
    as the registry (`REMOTE_PI_HOME` or the home directory), next to the
    supervisor and watchdog logs. JSON lines, cut to the last 500 lines
-   above 1 MB.
+   above 1 MB, through a temporary file and a rename.
 5. **The trace never gets in the way.** Writing it cannot throw into the
    prune or the shutdown.
 
@@ -70,6 +70,9 @@ is kept, a view in the app.
 
 - `pnpm typecheck`, the full test suite and `pnpm build` are green.
 - No session behaves differently: only a log line is added.
+- The root `CHANGELOG.md` has the entry. `app/assets/CHANGELOG.md` gets
+  none: the watchdog and this extension are not app code (same as plan/185
+  and plan/186).
 - The manager session is told when the change is merged, because the trace
   starts with the next build and restart of the sessions.
 
@@ -80,3 +83,10 @@ is kept, a view in the app.
 - **The file grows with every session end.** The cut above 1 MB bounds it.
 - **An AGY that never joined the mesh has no record** and therefore no
   line.
+- **A crash between the unlink and the log line loses that one line.** The
+  order is deliberate: a line only for a file that is really gone. The
+  window is one statement.
+- **The logged content is what was read just before the unlink.** A record
+  rewritten in that instant is logged with its older content.
+- **A line that cannot be written** (full disk, no right) is reported once
+  on the mesh server's stderr, nowhere else.

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import {
   buildWakeDedupKey,
@@ -429,5 +429,28 @@ describe("exit trace of AGY sessions (plan/187)", () => {
     // Nothing of that host is left: a later prune does not add a line.
     expect(pruneDeadConversations()).toBe(0);
     expect(traceLines().length).toBe(2);
+  });
+
+  test("above 1 MB the log is cut to its last 500 lines before the new line", () => {
+    const path = registryLogPath();
+    mkdirSync(dirname(path), { recursive: true });
+    const filler = `${Array.from(
+      { length: 16_000 },
+      (_, index) => JSON.stringify({ ts: new Date(0).toISOString(), event: "pruned-dead", hostPid: index }),
+    ).join("\n")}\n`;
+    expect(filler.length).toBeGreaterThan(1024 * 1024);
+    writeFileSync(path, filler, "utf8");
+
+    writeConversationRecord({
+      conversationId: "late",
+      workspacePath: tempHome,
+      hostPid: 999_999_995,
+    });
+    expect(pruneDeadConversations()).toBe(1);
+
+    const kept = readFileSync(path, "utf8").split("\n").filter((line) => line.trim().length > 0);
+    expect(kept.length).toBe(501);
+    expect((JSON.parse(kept[499] ?? "{}") as TraceLine)["hostPid"]).toBe(15_999);
+    expect((JSON.parse(kept[500] ?? "{}") as TraceLine)["conversationId"]).toBe("late");
   });
 });

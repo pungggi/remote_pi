@@ -276,8 +276,15 @@ function appendRegistryLog(
     mkdirSync(dirname(path), { recursive: true });
     try {
       if (existsSync(path) && statSync(path).size > REGISTRY_LOG_MAX_BYTES) {
-        const tail = readFileSync(path, "utf8").split("\n").slice(-500).join("\n");
-        writeFileSync(path, tail.endsWith("\n") ? tail : `${tail}\n`, "utf8");
+        // Keep the last 500 lines, through a temporary file and a rename, so
+        // a second mesh server never reads a half written log.
+        const lines = readFileSync(path, "utf8")
+          .split("\n")
+          .filter((candidate) => candidate.trim().length > 0);
+        const tail = `${lines.slice(-500).join("\n")}\n`;
+        const temporary = `${path}.${process.pid}.tmp`;
+        writeFileSync(temporary, tail, "utf8");
+        renameSync(temporary, path);
       }
     } catch {
       // Rotation is best effort.
@@ -294,8 +301,12 @@ function appendRegistryLog(
         : null,
     };
     appendFileSync(path, `${JSON.stringify(line)}\n`, "utf8");
-  } catch {
-    // The trace never breaks the removal.
+  } catch (error) {
+    // The trace never breaks the removal. But a trace that stays empty should
+    // be visible where the mesh server's stderr goes (full disk, no right).
+    console.error(
+      `[remote-pi] registry log line not written: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
