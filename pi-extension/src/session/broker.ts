@@ -46,6 +46,8 @@ export interface PeerInfo {
   busy_since?: number;
   /** Plan/182 — messages waiting in the peer's inbox (observability only). */
   queue?: number;
+  /** Plan/183 — whether this peer accepts priority interrupts (`$rp_interrupt`). */
+  interrupt?: boolean;
 }
 
 /**
@@ -166,6 +168,8 @@ interface PeerConn {
   /** Plan/182 — see `PeerInfo`. Never broadcast: they only feed the ACK. */
   busy_since?: number;
   queue?: number;
+  /** Plan/183 — see `PeerInfo`. */
+  interrupt?: boolean;
   socket: Socket;
   buf: string;
 }
@@ -174,12 +178,13 @@ const BROKER_NAME = "broker";
 
 /** Plan/182 — the optional presence fields an ACK carries for its target. */
 function ackPresenceFields(
-  peer: Pick<PeerConn, "busy" | "busy_since" | "queue">,
-): Pick<AckBody, "busy" | "busy_since" | "queue"> {
+  peer: Pick<PeerConn, "busy" | "busy_since" | "queue" | "interrupt">,
+): Pick<AckBody, "busy" | "busy_since" | "queue" | "interrupt"> {
   return {
     ...(peer.busy !== undefined ? { busy: peer.busy } : {}),
     ...(peer.busy === true && peer.busy_since !== undefined ? { busy_since: peer.busy_since } : {}),
     ...(peer.queue !== undefined ? { queue: peer.queue } : {}),
+    ...(typeof peer.interrupt === "boolean" ? { interrupt: peer.interrupt } : {}),
   };
 }
 
@@ -213,6 +218,8 @@ interface AckBody {
   busy?: boolean;
   busy_since?: number;
   queue?: number;
+  /** Plan/183 — whether the target accepts priority interrupts; absent = unknown. */
+  interrupt?: boolean;
 }
 
 interface RegisterMsg {
@@ -232,6 +239,8 @@ interface RegisterMsg {
   /** Plan/182 — see `PeerInfo`. */
   busy_since?: number;
   queue?: number;
+  /** Plan/183 — see `PeerInfo`. */
+  interrupt?: boolean;
 }
 
 interface RegisterAck {
@@ -344,7 +353,7 @@ export class Broker {
   }
 
   /** Plan/182 — target's published presence for cross-PC ACKs (`broker_remote`). */
-  localPeerPresence(address: string): Pick<AckBody, "busy" | "busy_since" | "queue"> {
+  localPeerPresence(address: string): Pick<AckBody, "busy" | "busy_since" | "queue" | "interrupt"> {
     const peer = this.peers.get(address);
     return peer ? ackPresenceFields(peer) : {};
   }
@@ -466,6 +475,7 @@ export class Broker {
     if (isValidPeerModel(req.model)) conn.model = req.model;
     if (conn.busy === true && isValidBusySince(req.busy_since)) conn.busy_since = req.busy_since;
     if (isValidQueueDepth(req.queue)) conn.queue = req.queue;
+    if (typeof req.interrupt === "boolean") conn.interrupt = req.interrupt;
     // Candidate validity is established before a takeover evicts its prior
     // connection, so a rejected replacement cannot drop a healthy peer.
     if (identity.replaceAddress) this._dropPeerAt(identity.replaceAddress);
@@ -553,6 +563,7 @@ export class Broker {
       ...(p.model !== undefined ? { model: p.model } : {}),
       ...(p.busy_since !== undefined ? { busy_since: p.busy_since } : {}),
       ...(p.queue !== undefined ? { queue: p.queue } : {}),
+      ...(typeof p.interrupt === "boolean" ? { interrupt: p.interrupt } : {}),
     }));
   }
 
@@ -754,6 +765,7 @@ export class Broker {
         model?: unknown;
         busy_since?: unknown;
         queue?: unknown;
+        interrupt?: unknown;
       };
       let changed = false;
       if (isValidPeerKind(meta.kind) && peer.kind !== meta.kind) {
@@ -770,6 +782,7 @@ export class Broker {
       if (peer.busy !== true) delete peer.busy_since;
       else if (isValidBusySince(meta.busy_since)) peer.busy_since = meta.busy_since;
       if (isValidQueueDepth(meta.queue)) peer.queue = meta.queue;
+      if (typeof meta.interrupt === "boolean") peer.interrupt = meta.interrupt;
       if (meta.model === null) {
         if (peer.model !== undefined) {
           delete peer.model;

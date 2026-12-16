@@ -38,7 +38,7 @@ export function isValidQueueDepth(value: unknown): value is number {
 
 export function isBoundedPeerInfo(value: unknown): value is PeerInfo {
   if (!value || typeof value !== "object") return false;
-  const { cwd, name, address, kind, busy, model, busy_since, queue } = value as PeerInfo;
+  const { cwd, name, address, kind, busy, model, busy_since, queue, interrupt } = value as PeerInfo;
   if (
     typeof cwd !== "string" || cwd.length > MAX_CWD_LENGTH ||
     typeof name !== "string" || name.length > MAX_NAME_LENGTH ||
@@ -51,6 +51,7 @@ export function isBoundedPeerInfo(value: unknown): value is PeerInfo {
   if (model !== undefined && !isValidPeerModel(model)) return false;
   if (busy_since !== undefined && !isValidBusySince(busy_since)) return false;
   if (queue !== undefined && !isValidQueueDepth(queue)) return false;
+  if (interrupt !== undefined && typeof interrupt !== "boolean") return false;
   return true;
 }
 

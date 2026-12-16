@@ -44,6 +44,7 @@ export interface WirePeerInfo {
   kind?: PeerKind;
   busy?: boolean;
   model?: string;
+  interrupt?: boolean;
 }
 
 export interface RemotePeerEntry {
@@ -98,6 +99,8 @@ interface AckBody {
   busy?: boolean;
   busy_since?: number;
   queue?: number;
+  /** Plan/183 — target's interrupt state when `status === "received"`. */
+  interrupt?: boolean;
 }
 
 interface PendingFill {
@@ -412,6 +415,7 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
         ...(peer.kind !== undefined ? { kind: peer.kind } : {}),
         ...(peer.busy !== undefined ? { busy: peer.busy } : {}),
         ...(peer.model !== undefined ? { model: peer.model } : {}),
+        ...(typeof peer.interrupt === "boolean" ? { interrupt: peer.interrupt } : {}),
       })),
     };
   }
@@ -466,6 +470,7 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
           ...(info.kind !== undefined ? { kind: info.kind } : {}),
           ...(info.busy !== undefined ? { busy: info.busy } : {}),
           ...(info.model !== undefined ? { model: info.model } : {}),
+          ...(typeof info.interrupt === "boolean" ? { interrupt: info.interrupt } : {}),
         });
       }
     }
@@ -838,6 +843,7 @@ function _parsePeersUpdate(body: PeersUpdateBody): WirePeerInfo[] | null {
       ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
       ...(entry.busy !== undefined ? { busy: entry.busy } : {}),
       ...(entry.model !== undefined ? { model: entry.model } : {}),
+      ...(typeof entry.interrupt === "boolean" ? { interrupt: entry.interrupt } : {}),
     }));
   }
 

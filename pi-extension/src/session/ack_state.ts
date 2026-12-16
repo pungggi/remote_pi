@@ -14,6 +14,8 @@ export interface AckPresence {
   busy_since?: number;
   /** Messages waiting at the target, ahead of the one just sent. */
   queue?: number;
+  /** Plan/183 — whether the target accepts priority interrupts; absent = unknown. */
+  interrupt?: boolean;
 }
 
 /** Phrase for an ACK from a target that published no presence at all. */
@@ -47,6 +49,7 @@ function validPresence(ack: AckPresence): AckPresence {
     ...(typeof ack.busy === "boolean" ? { busy: ack.busy } : {}),
     ...(ack.busy === true && isValidBusySince(ack.busy_since) ? { busy_since: ack.busy_since } : {}),
     ...(isValidQueueDepth(ack.queue) ? { queue: ack.queue } : {}),
+    ...(typeof ack.interrupt === "boolean" ? { interrupt: ack.interrupt } : {}),
   };
 }
 
@@ -88,11 +91,12 @@ export function describePeerLoad(
  * ACK carried none.
  */
 export function rawPresence(ack: AckPresence): string {
-  const { busy, busy_since: busySince, queue } = validPresence(ack);
+  const { busy, busy_since: busySince, queue, interrupt } = validPresence(ack);
   const parts: string[] = [];
   if (busy !== undefined) parts.push(`busy=${busy}`);
   if (busySince !== undefined) parts.push(`busy_since=${busySince}`);
   if (queue !== undefined) parts.push(`queue=${queue}`);
+  if (interrupt !== undefined) parts.push(`interrupt=${interrupt}`);
   return parts.length > 0 ? ` [${parts.join(" ")}]` : "";
 }
 
@@ -110,8 +114,14 @@ export function describeReceived(
   delivered: string,
   bare: string,
   now: number = Date.now(),
+  wasInterrupt: boolean = false,
 ): string {
-  const load = describePeerLoad(ack, now);
+  const valid = validPresence(ack);
+  const load = describePeerLoad(valid, now);
   const head = load.known ? `${delivered} — ${load.text}.` : `${bare} (${load.text})`;
-  return head + rawPresence(ack);
+  const interruptOffNote =
+    wasInterrupt && valid.interrupt === false
+      ? " Target has interrupts off; message waits as an ordinary one."
+      : "";
+  return head + interruptOffNote + rawPresence(valid);
 }

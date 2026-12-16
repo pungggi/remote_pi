@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MeshEnvelope } from "../extension-state.js";
 import { NOTICE_PREVIEW_CHARS, bodyPreview, type InboxSnapshot } from "./inbox_text.js";
+import { MAX_STEERS_PER_RUN } from "./interrupt_policy.js";
 
 export type MeshDrainContext = Pick<ExtensionContext, "isIdle">;
 
@@ -68,6 +69,7 @@ export class MeshDeliveryController {
   private wakeRequest: MeshWakeRequest | null = null;
   private wakeToken = 0;
   private disposed = false;
+  private steersInRun = 0;
   private readonly depthListeners = new Set<InboxDepthListener>();
   private notifiedDepth = 0;
 
@@ -91,6 +93,7 @@ export class MeshDeliveryController {
     if (this.disposed) return;
     this.agentRunActive = true;
     this.agentRunGeneration += 1;
+    this.steersInRun = 0;
     this.agentEndSettling = false;
     if (this.agentEndSettleTimer) {
       clearTimeout(this.agentEndSettleTimer);
@@ -117,6 +120,38 @@ export class MeshDeliveryController {
     this.notifyDepth();
     this.scheduleDrain();
     return true;
+  }
+
+  /** Plan/183 — true while the owner is busy and still has steer budget left in this run. */
+  canSteer(): boolean {
+    return !this.disposed && this.isBusy() && this.steersInRun < MAX_STEERS_PER_RUN;
+  }
+
+  /**
+   * Plan/183 — inject an urgent message directly into the running turn via
+   * `deliverAs: "steer"`, bypassing the FIFO so `depth()` and pending order
+   * stay unchanged. Returns `true` when handed to Pi, `false` when idle,
+   * disposed, over the per-run limit, or if `sendMessage` threw (in which
+   * case it falls back to `deliver` so nothing is lost).
+   */
+  steer(env: MeshEnvelope): boolean {
+    if (!this.canSteer()) return false;
+    try {
+      this.pi.sendMessage(meshMessageForAgent(env), { deliverAs: "steer", triggerTurn: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.onError(`[remote-pi] priority steer failed: ${detail}`);
+      this.deliver(env);
+      return false;
+    }
+    this.steersInRun += 1;
+    return true;
+  }
+
+  private isBusy(): boolean {
+    if (this.agentRunActive) return true;
+    if (!this.context) return false;
+    return this.readContextIdle(this.context, this.contextGeneration) === false;
   }
 
   /** Plan/182 — messages waiting in the FIFO right now. */
@@ -189,6 +224,7 @@ export class MeshDeliveryController {
     this.scheduled = false;
     this.agentEndSettling = false;
     this.agentRunActive = false;
+    this.steersInRun = 0;
     this.pending = [];
     this.notifyDepth();
     this.depthListeners.clear();
