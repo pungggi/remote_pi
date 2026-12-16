@@ -184,8 +184,9 @@ carries no special delivery semantics.
   ends. From plan/182 on, a busy Pi peer sees an inbox notice on each further
   model call and may read one message early with `mesh_inbox_take`. Taking a
   message sends you a `seen` receipt.
-- **AGY peer**: nudged at its next tool boundary with the count and the
-  senders. It reads with `get_messages`.
+- **AGY peer**: nudged at its next tool boundary with the count, the
+  senders, and a preview of up to three messages (#177). It reads with
+  `get_messages`.
 - **Other MCP peers**: notified by their runtime's channel. They read with
   `get_messages` or `wait_for_message`.
 

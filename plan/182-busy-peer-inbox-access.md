@@ -210,14 +210,17 @@ blackboard file (F), the full receipt chain (`handled`, `message_status`,
 ### PR3: E
 
 1. **Nudge preview** (`mesh_hook.mjs`)
-   - `PreInvocation` appends up to three previews of 300 characters each,
-     with the truncation `buildWakeNotificationMessage` uses. The whole
-     nudge stays under 1.2 KB. The `Stop` path is unchanged.
+   - `PreInvocation` appends up to three previews, in the line format
+     `buildWakeNotificationMessage` uses. The inbox store already cuts a
+     preview at 120 characters; the hook's bound is 300. The preview block
+     yields when it would push the nudge past 1.2 KB. The senders in the
+     first line are not bounded, as before. The `Stop` path is unchanged.
    - The hook script is standalone (it runs under AGY's node without the
      bundle), so the formatting is ported and a comment in both places
      keeps them in sync.
-   - AC: `agy_plugin.test.ts`: two unread messages give sender plus preview
-     inside the limit; none give `{}`; `Stop` output is unchanged.
+   - AC: `agy_plugin.test.ts`: unread messages give sender plus preview, a
+     block past the cap loses its last lines, none give `{}`; `Stop` output
+     is unchanged.
 
 ## DoD
 
