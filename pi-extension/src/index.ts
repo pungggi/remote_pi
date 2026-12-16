@@ -166,19 +166,20 @@ function _isPureDataContextMessage(message: unknown): boolean {
 function _inboxNoticeFor(pi: ExtensionAPI): InboxNoticeMessage | null {
   const snapshot = ext.meshDelivery
     .find(pi)?.waiting(Date.now(), NOTICE_PREVIEW_CHARS, NOTICE_MAX_LINES);
-  const unread = ext.seenReceipts.unreadCount();
-  const shownMessages = unread > 0 ? ext.seenReceipts.unreadMessageCount() : 0;
+  const shownMessages = ext.seenReceipts.unreadMessageCount();
+  const shownSteered = ext.seenReceipts.unreadSteeredMessageCount();
+  const hasUnread = shownMessages > 0 || shownSteered > 0;
   let content: string | null = null;
   if (snapshot) {
-    content = formatInboxNotice(snapshot, shownMessages);
-  } else if (unread > 0) {
-    // A sender learns that its message was read early, even while nothing else waits.
-    content = formatReceiptNotice(shownMessages);
+    content = formatInboxNotice(snapshot, shownMessages, shownSteered);
+  } else if (hasUnread) {
+    // A sender learns that its message was read early or steered, even while nothing else waits.
+    content = formatReceiptNotice(shownMessages, shownSteered);
   }
   if (content === null) return null;
   // What this call renders may be retired when the turn ends. A receipt that
   // no model call rendered stays unread, so the next turn gets to show it.
-  if (unread > 0) ext.seenReceipts.markShown();
+  if (hasUnread) ext.seenReceipts.markShown();
   return inboxNoticeMessage(content);
 }
 
@@ -849,6 +850,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
         "config",
         "peers",  // plan/25 Wave D — local + cross-PC inventory
         "mesh",   // plan/180 — interactive Mesh & Headless Inspector dialog
+        "interrupt", "interrupt on", "interrupt off", "interrupt status", // plan/183
         "create", "remove", "daemons",  // daemon registry (plan/26 W1)
         "doctor",  // plan/159 — stack pre-flight
         // Fleet ops use the `daemon` prefix so `/remote-pi stop` keeps
@@ -907,6 +909,11 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   pi.registerCommand("remote-pi mesh", {
     description: "Open the Mesh & Headless Inspector dialog (current session, active nodes, delegations; Alt+M)",
     handler: async (_, ctx) => { ext.lastCtx = ctx; await dispatch("mesh", ctx); },
+  });
+  // Plan/183 — toggle priority interrupts for incoming urgent mesh messages.
+  pi.registerCommand("remote-pi interrupt", {
+    description: "Toggle or check priority interrupts for incoming mesh messages (on | off | status)",
+    handler: async (args, ctx) => { ext.lastCtx = ctx; await dispatch(`interrupt ${args.trim()}`, ctx); },
   });
   if (typeof pi.registerShortcut === "function") {
     pi.registerShortcut("alt+m", {

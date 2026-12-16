@@ -99,10 +99,11 @@ Em unicast, cada chamada de `agent_send` aguarda um ACK rápido (default 5s) ger
 | `busy` | `boolean` | Whether the target is currently mid-turn, from its published `register` / `peer_meta` presence (plan/180). |
 | `busy_since` | `number` | Start of the target's current turn (positive safe integer, ms epoch). Present only while `busy: true`; cleared when the turn ends. |
 | `queue` | `number` | Messages waiting in the target's inbox at ACK time, ahead of this message (safe integer `>= 0`). |
+| `interrupt` | `boolean` | Whether the target accepts priority interrupts (`$rp_interrupt`, plan/183). Absent on older builds or MCP hosts; absence means unknown, never off. |
 
-- **Source of truth:** Pi peers publish `busy` and `busy_since` on turn start/end and coalesce `queue` changes (at most one `peer_meta` frame per 100 ms window). MCP peers (`mesh_server`) publish `busy` from the host's conversation state (AGY hooks) and `queue` from their unread count.
-- **Compatibility:** every field is optional and observability-only. A target or broker on an older build omits the fields; absence means "busy state unknown", never "idle", and never gates delivery or changes ACK timing (plan/25, plan/34).
-- **No roster flood:** `busy_since` and `queue` update the broker's peer record without broadcasting `peer_updated` events.
+- **Source of truth:** Pi peers publish `busy` and `busy_since` on turn start/end, `interrupt` at join (from `REMOTE_PI_INTERRUPT`, default `true`) and on `/remote-pi interrupt on|off`, and coalesce `queue` changes (at most one `peer_meta` frame per 100 ms window). MCP peers (`mesh_server`) publish `busy` from the host's conversation state (AGY hooks) and `queue` from their unread count.
+- **Compatibility:** every field is optional and observability-only. A target or broker on an older build omits the fields; absence means "unknown", never "idle" or "interrupts off", and never gates delivery or changes ACK timing (plan/25, plan/34).
+- **No roster flood:** `busy_since`, `queue`, and `interrupt` update the broker's peer record without broadcasting `peer_updated` events.
 
 Os motivos fechados do relay são `offline`, `not_authorized` e `bad_envelope`: `offline → timeout`; `not_authorized | bad_envelope → denied`. O resultado carrega reason/error explícito (`transport_error: <reason>`) quando o relay confiável o informou.
 
@@ -156,6 +157,23 @@ taken message with a reserved key, like `$rp_control`, and `re` stays `null`:
 - **MCP hosts** (AGY) drop receipts before the conversational inbox.
 - **Cross-PC** uses the same envelope. The receipt goes to the `from` the
   message carried, as ACKs do.
+
+---
+
+## Priority interrupts (plan/183)
+
+An urgent message reaches a busy Pi peer before its next model request (**priority, not abort**: running tool calls and generations still finish normally).
+
+- **Wire marker (`$rp_interrupt`):** `agent_send({ to, body, re?, interrupt: true })` sets the reserved body key `"$rp_interrupt": true` (wrapping non-object bodies under `{ "message": body, "$rp_interrupt": true }`). Broadcast and `agent_request` never set it. Additive: an older Pi peer delivers it as an ordinary message at turn end.
+- **Receiver steer path:** a busy Pi peer with interrupts enabled (`ext.interruptEnabled`) and per-run budget remaining (at most **3** steered messages per run, reset at `agent_start`) bypasses the FIFO via `pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })`, posts the app `tool_request`/`tool_result` pair plus a terminal `ctx.ui.notify`, and replies to `env.from` with a `steered` receipt:
+
+```json
+{ "$rp_steered": "<id of the steered message>" }
+```
+
+- **Fallbacks:** idle peers, sessions with interrupts switched off (`/remote-pi interrupt off` or `REMOTE_PI_INTERRUPT=off`), a 4th+ interrupt in the same run, or a thrown `sendMessage` fall back to the ordinary FIFO with no `steered` receipt.
+- **`steered` receipt rules:** `re` stays `null`; informational only (never starts a turn, never enters the inbox, and never settles a delegation or `agent_request`); surfaced in `mesh_inbox_peek` and the inbox notice line next to `seen` receipts.
+- **Presence (`interrupt`):** Pi peers publish `interrupt: true|false` in `register`, `peer_meta`, `list_peers` (`peers_detailed`), cross-PC `peers_update`, and `received` ACKs. The broker drops non-boolean values. If `agent_send(..., { interrupt: true })` receives an ACK with `interrupt: false`, the tool text notes that the target has interrupts off and the message waits as an ordinary one.
 
 ---
 

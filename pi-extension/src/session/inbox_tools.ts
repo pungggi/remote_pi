@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { SessionPeer } from "./peer.js";
 import { SEEN_RECEIPT_KEY } from "./envelope.js";
 import { meshMessageForAgent, type MeshDeliveryController } from "./mesh_delivery.js";
-import type { SeenReceipt, SeenReceipts } from "./receipts.js";
+import type { SeenReceipt, SeenReceipts, SteeredReceipt } from "./receipts.js";
 import { PEEK_MAX_ITEMS, PEEK_PREVIEW_CHARS, formatPeek, type InboxItem } from "./inbox_text.js";
 import { NOT_IN_SESSION } from "./tools.js";
 
@@ -26,6 +26,7 @@ interface PeekDetails {
   waiting: InboxItem[];
   hidden: number;
   seen: SeenReceipt[];
+  steered?: SteeredReceipt[];
 }
 
 interface TakeDetails {
@@ -47,9 +48,15 @@ function peekDetails(deps: InboxToolDeps): PeekDetails {
   const waiting = snapshot?.items ?? [];
   const shown = waiting.slice(0, PEEK_MAX_ITEMS);
   const seen = deps.receipts.list();
+  const steered = deps.receipts.listSteered();
   // Listing the receipts is reading them: the notice stops repeating them.
   deps.receipts.markAllRead();
-  return { waiting: shown, hidden: waiting.length - shown.length, seen };
+  return {
+    waiting: shown,
+    hidden: waiting.length - shown.length,
+    seen,
+    ...(steered.length > 0 ? { steered } : {}),
+  };
 }
 
 /**
@@ -98,7 +105,7 @@ export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void 
         return textResult(NOT_IN_SESSION, { waiting: [], hidden: 0, seen: [] } satisfies PeekDetails);
       }
       const details = peekDetails(deps);
-      return textResult(formatPeek(details.waiting, details.hidden, details.seen), details);
+      return textResult(formatPeek(details.waiting, details.hidden, details.seen, details.steered ?? []), details);
     },
   });
 

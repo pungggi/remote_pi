@@ -39,6 +39,7 @@ import { MeshDeliveryRegistry } from "./session/mesh_delivery.js";
 import { DelegationTracker } from "./session/delegations.js";
 import { SeenReceipts } from "./session/receipts.js";
 import { createOriginState, type OriginState } from "./session/message_origins.js";
+import { interruptDefaultEnabled } from "./session/interrupt_policy.js";
 import type { Ed25519Keypair } from "./pairing/crypto.js";
 import type { JournaledFrame, QueuedMessageItem, ThinkingLevel, WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
 import type { PlanUsage } from "./plan-usage.js";
@@ -255,6 +256,10 @@ export interface ExtensionState {
   delegationFooterUnsub: (() => void) | null;
   /** Plan/182 — stop handle for the coalesced inbox-depth presence publisher. */
   stopQueuePresence: (() => void) | null;
+  /** Plan/183 — whether priority interrupts (`$rp_interrupt`) are enabled for this session. */
+  interruptEnabled: boolean;
+  /** Plan/183 — explicit `/remote-pi interrupt on|off` choice; null = follow `REMOTE_PI_INTERRUPT`. */
+  interruptOverride: boolean | null;
 
   // lifecycle flags
   disposed: boolean;
@@ -377,6 +382,8 @@ export const ext: ExtensionState = {
   uiStateListeners: new Set<() => void>(),
   delegationFooterUnsub: null,
   stopQueuePresence: null,
+  interruptEnabled: interruptDefaultEnabled(),
+  interruptOverride: null,
 
   // lifecycle flags
   disposed: false,
@@ -512,6 +519,8 @@ export function resetExtensionState(): void {
     uiStateListeners: ext.uiStateListeners,
     delegationFooterUnsub: null,
   stopQueuePresence: null,
+    interruptEnabled: interruptDefaultEnabled(),
+    interruptOverride: null,
     disposed: false,
     autoInited: false,
     hasGlobalPairings: false,
