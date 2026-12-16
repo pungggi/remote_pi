@@ -21,7 +21,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { MeshNode } from "../session/mesh_node.js";
 import { loadLocalConfig, defaultAgentName, localConfigExists } from "../session/local_config.js";
-import { formatMeshAckResult } from "./mesh_result.js";
+import { AGENT_SEND_INPUT_SCHEMA, executeAgentSend } from "./mesh_send.js";
 import { SAFE_MODEL_TOKEN } from "../protocol/types.js";
 import {
   DEFAULT_WAIT_TIMEOUT_MS,
@@ -302,26 +302,10 @@ mcp.registerTool("mesh_status", {
 
 mcp.registerTool("agent_send", {
   description: 'Send a message to another agent. Use "broadcast" to send to all peers.',
-  inputSchema: {
-    to: z.string().describe('Peer address from list_peers (form "<cwd>@<name>", or "<pc>:<cwd>@<name>" cross-PC) echoed verbatim, or "broadcast"'),
-    body: z.unknown().describe("Message body — any JSON value"),
-    re: z.string().optional().describe("Optional: id of the message you are replying to"),
-  },
-}, async ({ to, body, re }) => {
+  inputSchema: AGENT_SEND_INPUT_SCHEMA,
+}, async ({ to, body, re, interrupt }) => {
   if (!(await awaitMeshReady()) || !_mesh) return notReady();
-  if (to === _mesh.address() || to === _mesh.name()) {
-    return { content: [{ type: "text" as const, text: "Cannot send to yourself" }], isError: true };
-  }
-  try {
-    if (to === "broadcast") {
-      await _mesh.send(to, body, re ?? null);
-      return { content: [{ type: "text" as const, text: "Broadcast sent" }] };
-    }
-    const ack = await _mesh.sendWithAck(to, body, re ?? null);
-    return formatMeshAckResult(to, ack);
-  } catch (e) {
-    return { content: [{ type: "text" as const, text: `send failed: ${String(e)}` }], isError: true };
-  }
+  return executeAgentSend(_mesh, { to, body, re, interrupt });
 });
 
 mcp.registerTool("get_messages", {

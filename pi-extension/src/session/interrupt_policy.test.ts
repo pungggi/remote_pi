@@ -8,6 +8,7 @@ import {
   steeredReceiptBody,
   steeredReceiptId,
   withInterruptKey,
+  withoutInterruptKey,
 } from "./interrupt_policy.js";
 
 const VALID_UUID = "0195a000-0000-7000-8000-0000000000a1";
@@ -47,6 +48,19 @@ describe("interrupt_policy (plan/183)", () => {
     expect(withInterruptKey("stop now")).toEqual({ message: "stop now", $rp_interrupt: true });
     expect(withInterruptKey([1, 2])).toEqual({ message: [1, 2], $rp_interrupt: true });
     expect(withInterruptKey(null)).toEqual({ message: null, $rp_interrupt: true });
+  });
+
+  test("withoutInterruptKey strips $rp_interrupt from objects without mutating and leaves other values intact", () => {
+    const spoofed = { task: "check", $rp_interrupt: true, extra: 1 };
+    expect(withoutInterruptKey(spoofed)).toEqual({ task: "check", extra: 1 });
+    expect(spoofed).toEqual({ task: "check", $rp_interrupt: true, extra: 1 });
+
+    const clean = { task: "check" };
+    expect(withoutInterruptKey(clean)).toBe(clean);
+    expect(withoutInterruptKey("plain string")).toBe("plain string");
+    const arr = [{ $rp_interrupt: true }];
+    expect(withoutInterruptKey(arr)).toBe(arr);
+    expect(withoutInterruptKey(null)).toBeNull();
   });
 
   test("steeredReceiptBody and steeredReceiptId round-trip UUIDs and reject non-receipts", () => {

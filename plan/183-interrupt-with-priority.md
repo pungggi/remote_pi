@@ -227,3 +227,14 @@ for AGY targets beyond the inbox order.
    deterministic local OpenAI-completions SSE server, keeping the real host
    broker pipe untouched and timing deterministic across the multi-tool batch
    and fourth-interrupt check.
+5. **Idle wake and `Stop` continuation parity (decision 11).** Decision 11 now
+   also covers the idle `mesh-watcher` wake notification
+   (`conversation_registry.ts` / `watcher.mjs`) and the `Stop` continuation
+   (`mesh_hook.mjs`), starting both with `URGENT` when the lead preview item
+   is urgent.
+6. **Strip spoofed `$rp_interrupt` keys when `interrupt !== true`.** Both
+   `agent_send` implementations (Pi `tools.ts` and MCP `mesh_send.ts`),
+   broadcast sends, and `agent_request` remove any caller-supplied
+   `$rp_interrupt` property from object bodies via `withoutInterruptKey` unless
+   `interrupt: true` is explicitly passed on unicast `agent_send`, so the
+   explicit flag is the sole trigger.
