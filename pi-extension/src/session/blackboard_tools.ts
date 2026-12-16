@@ -81,7 +81,7 @@ function resolveCwd(ctx: unknown, getCwd: () => string): string {
   return getCwd();
 }
 
-function canonicalizeCallerCwd(cwd: string): string {
+export function canonicalizeCallerCwd(cwd: string): string {
   try {
     return realpathSync.native(cwd);
   } catch {

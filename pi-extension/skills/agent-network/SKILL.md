@@ -266,8 +266,12 @@ Pi sessions and MCP peers (`agy` and Claude via `remote-pi-mesh`) working in
 the same repository (including across linked worktrees on this machine) share
 one plain-JSON blackboard under `~/.pi/piper/blackboard/` (outside git, one board
 per working directory). Both runtimes expose the same three tools with
-identical parameters, output, and `<cwd>@<name>` caller identity. Nothing
-expires silently, and the file is touched only when a tool is called.
+identical parameters and output, using the peer's `<cwd>@<name>` address as
+caller. Before joining the mesh, an unjoined session falls back to
+`<cwd>@<name>` from local config, so two unjoined sessions in one directory
+share that identity and a `#N` collision suffix assigned later on join can make
+earlier entries belong to another author. Nothing expires silently, and the
+file is touched only when a tool is called.
 
 | Tool | Does |
 |---|---|

@@ -58,6 +58,7 @@ import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock
 import { composeAddress, sanitizeMeshName } from "../session/broker.js";
 import {
   BLACKBOARD_TOOL_METADATA,
+  canonicalizeCallerCwd,
   createBlackboardToolHandlers,
   type BlackboardToolDeps,
 } from "../session/blackboard_tools.js";
@@ -89,12 +90,8 @@ for (let i = 0; i < _argv.length; i++) {
   else if (_argv[i] === "--no-bridge") { _bridgeEnabled = false; }
 }
 
-function canonicalizeCwd(rawCwd: string): string {
-  try {
-    return realpathSync(rawCwd);
-  } catch {
-    return rawCwd;
-  }
+export function canonicalizeCwd(rawCwd: string): string {
+  return canonicalizeCallerCwd(rawCwd);
 }
 
 function resolveBaseAgentName(cwd: string, nameOverride?: string): string {
@@ -230,7 +227,7 @@ let degradedReason = "connecting to the mesh…";
 
 // ── MCP server setup ──────────────────────────────────────────────────────────
 
-const mcp = new McpServer(
+export const mcp = new McpServer(
   { name: "remote-pi-mesh", version: "0.10.15" },
   {
     capabilities: { experimental: { "claude/channel": {} } },
@@ -569,12 +566,12 @@ export function registerBlackboardMcpTools(server: McpServer, deps: BlackboardTo
     meta.read.name,
     {
       description: meta.read.description,
-      inputSchema: {
+      inputSchema: z.strictObject({
         key: z.string().optional().describe(meta.read.fields.key),
         sinceRevision: z.number().int().min(0).optional().describe(meta.read.fields.sinceRevision),
         state: z.enum(["open", "claimed", "done"]).optional().describe(meta.read.fields.state),
         topic: z.string().optional().describe(meta.read.fields.topic),
-      },
+      }),
     },
     async (args) => {
       const res = await handlers.read(args);
@@ -586,12 +583,12 @@ export function registerBlackboardMcpTools(server: McpServer, deps: BlackboardTo
     meta.put.name,
     {
       description: meta.put.description,
-      inputSchema: {
+      inputSchema: z.strictObject({
         key: z.string().describe(meta.put.fields.key),
         text: z.string().describe(meta.put.fields.text),
         topic: z.string().optional().describe(meta.put.fields.topic),
         expectedVersion: z.number().int().min(1).optional().describe(meta.put.fields.expectedVersion),
-      },
+      }),
     },
     async (args) => {
       const res = await handlers.put(args);
@@ -603,12 +600,12 @@ export function registerBlackboardMcpTools(server: McpServer, deps: BlackboardTo
     meta.update.name,
     {
       description: meta.update.description,
-      inputSchema: {
+      inputSchema: z.strictObject({
         key: z.string().describe(meta.update.fields.key),
         action: z
           .enum(["claim", "release", "done", "reopen", "remove"])
           .describe(meta.update.fields.action),
-      },
+      }),
     },
     async (args) => {
       const res = await handlers.update(args);
@@ -856,11 +853,20 @@ function shutdown(): void {
 }
 
 function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
   try {
-    const entry = process.argv[1];
-    if (!entry) return false;
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
-  } catch {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync(entry);
+    if (selfPath === entryPath) return true;
+    process.stderr.write(
+      `[remote-pi-mesh] skipped direct startup: argv[1] (${entryPath}) does not match ${selfPath}\n`,
+    );
+    return false;
+  } catch (err) {
+    process.stderr.write(
+      `[remote-pi-mesh] skipped direct startup: could not resolve argv[1] (${entry}): ${String(err)}\n`,
+    );
     return false;
   }
 }

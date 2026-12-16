@@ -1,16 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
+import { composeAddress, sanitizeMeshName } from "../session/broker.js";
 import { registerBlackboardTools } from "../session/blackboard_tools.js";
 import { MeshInbox, formatIncomingMessages, type InboxMessageLike } from "./inbox_state.js";
-import { registerBlackboardMcpTools } from "./mesh_server.js";
+import { canonicalizeCwd, mcp as moduleMcp, registerBlackboardMcpTools } from "./mesh_server.js";
 import { z } from "zod";
 import { AGENT_SEND_INPUT_SCHEMA, executeAgentSend, type MeshSendTarget } from "./mesh_send.js";
 
@@ -361,6 +364,137 @@ describe("mesh_server blackboard tools (plan/184 PR2)", () => {
     expect(piSingle).toContain("state: done");
     expect(piSingle).toContain(`assignee: ${agyAddress}`);
   });
+
+  test("refuses foreign keys on all three MCP tools including expected_version typo (MED-1)", async () => {
+    const home = makeDir("rp-mcp-bb-home-");
+    const repo = makeDir("rp-mcp-bb-repo-");
+    const env = { ...process.env, REMOTE_PI_HOME: home };
+    const mcpAgy = await startMcpBlackboardClient({
+      cwd: repo,
+      address: `${repo}@agy`,
+      env,
+      resolveGitRoot: async () => repo,
+    });
+
+    await mcpAgy.call("blackboard_put", { key: "item-1", text: "v1 text" });
+
+    const badRead = await mcpAgy.call("blackboard_read", { Key: "item-1" });
+    expect(badRead.isError).toBe(true);
+    expect(badRead.text).toContain("Key");
+
+    const badPut = await mcpAgy.call("blackboard_put", {
+      key: "item-1",
+      text: "should not overwrite",
+      expected_version: 1,
+    });
+    expect(badPut.isError).toBe(true);
+    expect(badPut.text).toContain("expected_version");
+
+    // Confirm the entry text was NOT overwritten by the typo'd expected_version write.
+    const check = await mcpAgy.call("blackboard_read", { key: "item-1" });
+    expect(check.text).toContain("v1 text");
+    expect(check.text).toContain("version: 1");
+
+    const badUpdate = await mcpAgy.call("blackboard_update", {
+      key: "item-1",
+      action: "done",
+      force: true,
+    });
+    expect(badUpdate.isError).toBe(true);
+    expect(badUpdate.text).toContain("force");
+  });
+
+  test.skipIf(process.platform !== "win32")(
+    "on win32, two casings of one directory give the same canonical MCP address (LOW-2)",
+    () => {
+      const base = makeDir("rp-mcp-win-");
+      const dir = join(base, "MixedCaseProject");
+      mkdirSync(dir, { recursive: true });
+      const realDir = realpathSync.native(dir);
+      const lower = canonicalizeCwd(realDir.toLowerCase().replaceAll("\\", "/"));
+      const upper = canonicalizeCwd(realDir.toUpperCase().replaceAll("/", "\\"));
+      expect(lower).toBe(upper);
+      expect(composeAddress({ cwd: lower, name: sanitizeMeshName("agy") })).toBe(
+        composeAddress({ cwd: upper, name: sanitizeMeshName("agy") }),
+      );
+    },
+  );
+
+  test("module-level MCP server wiring uses the fallback <cwd>@<name> address and reads cleanly (LOW-3)", async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "module-test-client", version: "0.0.0" });
+    await Promise.all([moduleMcp.connect(serverTransport), client.connect(clientTransport)]);
+    cleanups.push(async () => {
+      await client.close();
+      await moduleMcp.close();
+    });
+
+    const statusRes = await client.callTool({ name: "mesh_status", arguments: {} });
+    const statusJson = JSON.parse(
+      ((statusRes.content ?? []) as Array<{ text?: string }>)[0]?.text ?? "{}",
+    ) as { address?: string };
+    expect(statusJson.address).toMatch(/^.+@.+$/);
+
+    const readRes = await client.callTool({ name: "blackboard_read", arguments: {} });
+    const readText = ((readRes.content ?? []) as Array<{ text?: string }>)[0]?.text ?? "";
+    expect(readRes.isError).not.toBe(true);
+    expect(readText).toContain("Blackboard");
+
+    const putKey = "mcp-module-wiring-check";
+    const putRes = await client.callTool({
+      name: "blackboard_put",
+      arguments: { key: putKey, text: "module fallback check" },
+    });
+    expect(putRes.isError).not.toBe(true);
+
+    const getRes = await client.callTool({
+      name: "blackboard_read",
+      arguments: { key: putKey },
+    });
+    const getText = ((getRes.content ?? []) as Array<{ text?: string }>)[0]?.text ?? "";
+    expect(getText).toContain(`author: ${statusJson.address}`);
+
+    // Clean up our entry from the test-home board.
+    await client.callTool({
+      name: "blackboard_update",
+      arguments: { key: putKey, action: "remove" },
+    });
+  });
+
+  const distServerPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "../../dist/mcp/mesh_server.js",
+  );
+  test.skipIf(!existsSync(distServerPath))(
+    "spawning built dist/mcp/mesh_server.js exposes blackboard tools via listTools (LOW-4)",
+    async () => {
+      const sandbox = makeDir("rp-mcp-dist-");
+      const home = join(sandbox, "home");
+      const cwd = join(sandbox, "project");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [distServerPath, "--cwd", cwd],
+        env: { ...process.env, REMOTE_PI_HOME: home },
+        stderr: "pipe",
+      });
+      const client = new Client({ name: "dist-smoke-client", version: "0.0.0" });
+      await client.connect(transport);
+      cleanups.push(async () => {
+        await client.close();
+        await transport.close();
+      });
+
+      const { tools } = await client.listTools();
+      const names = tools.map((t) => t.name);
+      expect(names).toContain("blackboard_read");
+      expect(names).toContain("blackboard_put");
+      expect(names).toContain("blackboard_update");
+    },
+    15_000,
+  );
 });
 
 describe("agent_send interrupt parameter (plan/183 PR2)", () => {

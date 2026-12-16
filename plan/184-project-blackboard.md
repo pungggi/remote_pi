@@ -185,3 +185,8 @@ notifications on change, a view in the app, expiry of entries.
    path is lowercased before SHA-256 hashing on `win32`; and unjoined callers
    canonicalize `cwd` with `realpathSync.native` and format the address via
    `sanitizeMeshName` and `composeAddress` to match joined mesh peers.
+5. **MCP strict schemas and pre-join caller identity (PR2 review).** Over MCP an
+   unknown tool parameter is refused (`z.strictObject`), and the caller identity
+   of an unjoined AGY session is `<cwd>@<name>` (canonicalized via
+   `realpathSync.native`) with the documented pre-join limit (two unjoined
+   sessions share that address and a later `#N` join suffix diverges from it).
