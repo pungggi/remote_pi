@@ -42,8 +42,11 @@ is kept, a view in the app.
    the end; a dead session is noticed only when another mesh server prunes.
 4. **The file is `agy-registry.log` under `.pi/piper`** of the same root
    as the registry (`REMOTE_PI_HOME` or the home directory), next to the
-   supervisor and watchdog logs. JSON lines, cut to the last 500 lines
-   above 1 MB, through a temporary file and a rename.
+   supervisor and watchdog logs. JSON lines. Above 1 MB the file is moved
+   aside once (`agy-registry.log.<time>.<pid>.old`) and the log starts
+   empty; only the newest archive stays, so the trace takes about 2 MB at
+   most. Rotation renames and never rewrites: two mesh servers that rotate
+   at once cannot overwrite each other's lines.
 5. **The trace never gets in the way.** Writing it cannot throw into the
    prune or the shutdown.
 
@@ -90,3 +93,7 @@ is kept, a view in the app.
   rewritten in that instant is logged with its older content.
 - **A line that cannot be written** (full disk, no right) is reported once
   on the mesh server's stderr, nowhere else.
+- **A line another mesh server appends between the size check and the
+  rename** lands in the archive, not in the live log. It is not lost.
+- **The size is checked before every line** (two file calls per removed
+  record). Removals are rare, so that costs nothing worth caching.

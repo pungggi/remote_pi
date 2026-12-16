@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
@@ -20,6 +20,7 @@ import {
   writeConversationRecord,
 } from "./conversation_registry.js";
 import {
+  isProcessAlive,
   normalizeWorkspacePath,
   readUnreadInboxStates,
   writeInboxState,
@@ -341,6 +342,14 @@ describe("exit trace of AGY sessions (plan/187)", () => {
   });
 
   type TraceLine = Record<string, unknown>;
+  // A pid that is certainly not running on this machine right now: a fixed
+  // large number could come alive through pid reuse.
+  const deadPid = (): number => {
+    for (let pid = process.pid + 1; pid < process.pid + 1_000_000; pid += 1) {
+      if (!isProcessAlive(pid)) return pid;
+    }
+    throw new Error("no unused pid found");
+  };
   const traceLines = (): TraceLine[] => {
     const path = registryLogPath();
     if (!existsSync(path)) return [];
@@ -356,7 +365,7 @@ describe("exit trace of AGY sessions (plan/187)", () => {
     writeConversationRecord({
       conversationId: "gone",
       workspacePath: tempHome,
-      hostPid: 999_999_996,
+      hostPid: deadPid(),
     });
     expect(pruneDeadConversations()).toBe(1);
     expect(existsSync(registryLogPath())).toBe(true);
@@ -365,10 +374,11 @@ describe("exit trace of AGY sessions (plan/187)", () => {
   test("pruning a dead host leaves exactly one line with the record's fields, never a second", () => {
     const workspace = join(tempHome, "repo with spaces");
     const updatedAt = Date.UTC(2026, 11, 15, 23, 5, 0);
+    const dead = deadPid();
     writeConversationRecord({
       conversationId: "gone",
       workspacePath: workspace,
-      hostPid: 999_999_997,
+      hostPid: dead,
       state: "idle",
       updatedAt,
     });
@@ -387,7 +397,7 @@ describe("exit trace of AGY sessions (plan/187)", () => {
     expect(written.length).toBe(1);
     expect(written[0]).toMatchObject({
       event: "pruned-dead",
-      hostPid: 999_999_997,
+      hostPid: dead,
       conversationId: "gone",
       state: "idle",
       updatedAt: "2026-12-15T23:05:00.000Z",
@@ -431,26 +441,40 @@ describe("exit trace of AGY sessions (plan/187)", () => {
     expect(traceLines().length).toBe(2);
   });
 
-  test("above 1 MB the log is cut to its last 500 lines before the new line", () => {
+  test("above 1 MB the log is moved aside once; only the newest archive stays", () => {
     const path = registryLogPath();
-    mkdirSync(dirname(path), { recursive: true });
+    const dir = dirname(path);
+    mkdirSync(dir, { recursive: true });
     const filler = `${Array.from(
       { length: 16_000 },
       (_, index) => JSON.stringify({ ts: new Date(0).toISOString(), event: "pruned-dead", hostPid: index }),
     ).join("\n")}\n`;
     expect(filler.length).toBeGreaterThan(1024 * 1024);
-    writeFileSync(path, filler, "utf8");
+    const archives = (): string[] =>
+      readdirSync(dir)
+        .filter((name) => name.startsWith("agy-registry.log.") && name.endsWith(".old"))
+        .sort();
+    const liveLines = (): string[] => readFileSync(path, "utf8").split("\n").filter((line) => line.trim().length > 0);
 
-    writeConversationRecord({
-      conversationId: "late",
-      workspacePath: tempHome,
-      hostPid: 999_999_995,
-    });
+    writeFileSync(path, filler, "utf8");
+    writeConversationRecord({ conversationId: "late", workspacePath: tempHome, hostPid: deadPid() });
     expect(pruneDeadConversations()).toBe(1);
 
-    const kept = readFileSync(path, "utf8").split("\n").filter((line) => line.trim().length > 0);
-    expect(kept.length).toBe(501);
-    expect((JSON.parse(kept[499] ?? "{}") as TraceLine)["hostPid"]).toBe(15_999);
-    expect((JSON.parse(kept[500] ?? "{}") as TraceLine)["conversationId"]).toBe("late");
+    // The live log holds only the new line, byte for byte; the archive the old content.
+    expect(liveLines().length).toBe(1);
+    expect((JSON.parse(liveLines()[0] ?? "{}") as TraceLine)["conversationId"]).toBe("late");
+    const first = archives();
+    expect(first.length).toBe(1);
+    expect(readFileSync(join(dir, first[0] ?? ""), "utf8")).toBe(filler);
+
+    // A second rotation replaces the archive instead of piling a second one up.
+    writeFileSync(path, filler, "utf8");
+    writeConversationRecord({ conversationId: "late-2", workspacePath: tempHome, hostPid: deadPid() });
+    expect(pruneDeadConversations()).toBe(1);
+    const second = archives();
+    expect(second.length).toBe(1);
+    expect(second[0]).not.toBe(first[0]);
+    expect(readFileSync(join(dir, second[0] ?? ""), "utf8")).toBe(filler);
+    expect((JSON.parse(liveLines()[0] ?? "{}") as TraceLine)["conversationId"]).toBe("late-2");
   });
 });

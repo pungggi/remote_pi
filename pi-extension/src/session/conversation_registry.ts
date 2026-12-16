@@ -264,8 +264,8 @@ type RegistryLogEvent = "pruned-dead" | "removed-on-shutdown";
  * a session that ended only made its record disappear, and nothing on the
  * machine said when. The line carries the process, the conversation, its
  * last sign of life (`updatedAt`) and the moment the record went. JSON
- * lines; above 1 MB the file is cut to its last 500 lines. Never throws: a
- * trace must not stand in the way of the removal.
+ * lines; above 1 MB the file is moved aside once (only the newest archive
+ * stays). Never throws: a trace must not stand in the way of the removal.
  */
 function appendRegistryLog(
   event: RegistryLogEvent,
@@ -276,18 +276,24 @@ function appendRegistryLog(
     mkdirSync(dirname(path), { recursive: true });
     try {
       if (existsSync(path) && statSync(path).size > REGISTRY_LOG_MAX_BYTES) {
-        // Keep the last 500 lines, through a temporary file and a rename, so
-        // a second mesh server never reads a half written log.
-        const lines = readFileSync(path, "utf8")
-          .split("\n")
-          .filter((candidate) => candidate.trim().length > 0);
-        const tail = `${lines.slice(-500).join("\n")}\n`;
-        const temporary = `${path}.${process.pid}.tmp`;
-        writeFileSync(temporary, tail, "utf8");
-        renameSync(temporary, path);
+        // Rotate by renaming, never by rewriting: two mesh servers that rotate
+        // at once cannot overwrite each other's lines. Whoever renames first
+        // wins, the other one's rename fails and its line goes to the new
+        // file. Only the newest archive stays next to the log.
+        const archive = `${path}.${Date.now()}.${process.pid}.old`;
+        renameSync(path, archive);
+        const keep = basename(archive);
+        for (const entry of readdirSync(dirname(path))) {
+          if (!entry.startsWith(`${basename(path)}.`) || !entry.endsWith(".old") || entry === keep) continue;
+          try {
+            unlinkSync(join(dirname(path), entry));
+          } catch {
+            // Another mesh server removed it first.
+          }
+        }
       }
     } catch {
-      // Rotation is best effort.
+      // Rotation is best effort: another server may have rotated first.
     }
     const line = {
       ts: new Date().toISOString(),
