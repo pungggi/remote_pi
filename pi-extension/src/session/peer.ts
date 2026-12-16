@@ -20,6 +20,7 @@ import {
 import { Broker, type PeerKind } from "./broker.js";
 import { CROSS_PC_DENIED_GRACE_MS } from "./ack_policy.js";
 import { usesNamedPipe } from "./ipc.js";
+import { isValidBusySince, isValidQueueDepth } from "./peer_limits.js";
 import { describeRegistrationBlocker, describeSocketOwner } from "./socket_owner.js";
 
 export { CROSS_PC_DENIED_GRACE_MS } from "./ack_policy.js";
@@ -63,12 +64,19 @@ export interface SessionPeerOptions {
   kind?: PeerKind;
   busy?: boolean;
   model?: string;
+  /** Plan/182 — start of the current turn (ms epoch); meaningful with `busy: true`. */
+  busy_since?: number;
+  /** Plan/182 — messages waiting in this peer's inbox. */
+  queue?: number;
 }
 
 export interface PeerMetaPatch {
   kind?: PeerKind;
   busy?: boolean;
   model?: string | null;
+  /** Applied only while the peer is busy; cleared by `busy: false`. */
+  busy_since?: number;
+  queue?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -99,6 +107,16 @@ export interface AckResult {
   /** Every broker answer behind a cross-PC `denied` (issue #140): who said
  *  it, so the tool text and the session log can name them. */
   answers?: ReadonlyArray<AckAnswer>;
+  /**
+   * Plan/182 — the target's presence when the broker ACKed (`received` only).
+   * Each field is absent when the target or its broker predates the feature:
+   * absence means "unknown", never "idle".
+   */
+  busy?: boolean;
+  /** Start of the target's current turn (ms epoch); only with `busy: true`. */
+  busy_since?: number;
+  /** Messages waiting in the target's inbox, ahead of the one just sent. */
+  queue?: number;
 }
 
 export class MeshTransportError extends Error {
@@ -117,6 +135,10 @@ interface AckBody {
   target: string;
   /** Process of the broker that answered (cross-PC bridges set it). */
   pid?: number;
+  /** Plan/182 — optional presence of the target; see `AckResult`. */
+  busy?: boolean;
+  busy_since?: number;
+  queue?: number;
 }
 
 /** What the register handshake tells a joining peer. `foreign` is set when a
@@ -166,22 +188,30 @@ function asAckBody(body: unknown): AckBody | null {
     return null;
   }
 
-  const { status, target, pid } = body as {
+  const { status, target, pid, busy, busy_since, queue } = body as {
     type: "ack";
     status: unknown;
     target: unknown;
     pid?: unknown;
+    busy?: unknown;
+    busy_since?: unknown;
+    queue?: unknown;
   };
   if ((status !== "received" && status !== "busy" && status !== "denied")
     || typeof target !== "string") {
     return null;
   }
 
+  // The presence fields are optional and observability only: a malformed one
+  // is dropped, never a reason to lose the ACK itself.
   return {
     type: "ack",
     status,
     target,
     ...(typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? { pid } : {}),
+    ...(typeof busy === "boolean" ? { busy } : {}),
+    ...(busy === true && isValidBusySince(busy_since) ? { busy_since } : {}),
+    ...(isValidQueueDepth(queue) ? { queue } : {}),
   };
 }
 
@@ -215,7 +245,13 @@ export class SessionPeer {
   /** A stand-down in progress; `leave` and `rename` wait for it. */
   private stepDownInFlight: Promise<void> | null = null;
   /** Plan/180 — latest peer metadata retained across reconnects/failover. */
-  private peerMeta: { kind?: PeerKind; busy?: boolean; model?: string };
+  private peerMeta: {
+    kind?: PeerKind;
+    busy?: boolean;
+    model?: string;
+    busy_since?: number;
+    queue?: number;
+  };
 
   constructor(opts: SessionPeerOptions) {
     this.opts = opts;
@@ -225,6 +261,8 @@ export class SessionPeer {
       ...(opts.kind !== undefined ? { kind: opts.kind } : {}),
       ...(opts.busy !== undefined ? { busy: opts.busy } : {}),
       ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.busy === true && opts.busy_since !== undefined ? { busy_since: opts.busy_since } : {}),
+      ...(opts.queue !== undefined ? { queue: opts.queue } : {}),
     };
   }
 
@@ -276,6 +314,24 @@ export class SessionPeer {
     if (patch.busy !== undefined && patch.busy !== this.peerMeta.busy) {
       this.peerMeta.busy = patch.busy;
       wire["busy"] = patch.busy;
+      // The start of a turn means nothing once it is over.
+      if (!patch.busy) delete this.peerMeta.busy_since;
+      changed = true;
+    }
+    // Plan/182 — `busy_since` rides with `busy: true` (a new run while still
+    // busy restarts it); `queue` rides on every depth change.
+    if (
+      patch.busy_since !== undefined &&
+      this.peerMeta.busy === true &&
+      patch.busy_since !== this.peerMeta.busy_since
+    ) {
+      this.peerMeta.busy_since = patch.busy_since;
+      wire["busy_since"] = patch.busy_since;
+      changed = true;
+    }
+    if (patch.queue !== undefined && patch.queue !== this.peerMeta.queue) {
+      this.peerMeta.queue = patch.queue;
+      wire["queue"] = patch.queue;
       changed = true;
     }
     if (patch.model !== undefined) {
@@ -591,6 +647,10 @@ export class SessionPeer {
         ...(this.peerMeta.kind !== undefined ? { kind: this.peerMeta.kind } : {}),
         ...(this.peerMeta.busy !== undefined ? { busy: this.peerMeta.busy } : {}),
         ...(this.peerMeta.model !== undefined ? { model: this.peerMeta.model } : {}),
+        ...(this.peerMeta.busy === true && this.peerMeta.busy_since !== undefined
+          ? { busy_since: this.peerMeta.busy_since }
+          : {}),
+        ...(this.peerMeta.queue !== undefined ? { queue: this.peerMeta.queue } : {}),
       }) + "\n";
       try {
         sock.write(req);
@@ -668,6 +728,9 @@ export class SessionPeer {
               status: ackBody.status,
               id: env.re,
               target: ackBody.target,
+              ...(ackBody.busy !== undefined ? { busy: ackBody.busy } : {}),
+              ...(ackBody.busy_since !== undefined ? { busy_since: ackBody.busy_since } : {}),
+              ...(ackBody.queue !== undefined ? { queue: ackBody.queue } : {}),
             });
           }
         }

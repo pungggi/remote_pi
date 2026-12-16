@@ -253,6 +253,8 @@ export interface ExtensionState {
   uiStateListeners: Set<() => void>;
   /** Plan/180 — unsubscribe handle for the runtime's delegation footer hook. */
   delegationFooterUnsub: (() => void) | null;
+  /** Plan/182 — stop handle for the coalesced inbox-depth presence publisher. */
+  stopQueuePresence: (() => void) | null;
 
   // lifecycle flags
   disposed: boolean;
@@ -261,6 +263,9 @@ export interface ExtensionState {
 
   // agent run / turn
   agentRunActive: boolean;
+  /** Plan/182 — `Date.now()` at the start of the current run (published as
+   *  `busy_since`); null while idle. */
+  agentRunStartedAt: number | null;
   agentRunGeneration: number;
   /** Replayable text of the in-flight agent run (plan/143: moved from main's
    *  module scope so the thin entry's inline `message_update` path can
@@ -371,6 +376,7 @@ export const ext: ExtensionState = {
   supervisorDebounceTimer: null,
   uiStateListeners: new Set<() => void>(),
   delegationFooterUnsub: null,
+  stopQueuePresence: null,
 
   // lifecycle flags
   disposed: false,
@@ -379,6 +385,7 @@ export const ext: ExtensionState = {
 
   // agent run / turn
   agentRunActive: false,
+  agentRunStartedAt: null,
   agentRunGeneration: 0,
   turnText: "",
   turnTextTurn: null,
@@ -444,6 +451,8 @@ export function resetExtensionState(): void {
   if (ext.supervisorDebounceTimer !== null) clearTimeout(ext.supervisorDebounceTimer);
   ext.delegationFooterUnsub?.();
   ext.delegationFooterUnsub = null;
+  ext.stopQueuePresence?.();
+  ext.stopQueuePresence = null;
   ext.delegations.reset();
   ext.seenReceipts.clear();
   ext.uiStateListeners.clear();
@@ -502,10 +511,12 @@ export function resetExtensionState(): void {
     supervisorDebounceTimer: null,
     uiStateListeners: ext.uiStateListeners,
     delegationFooterUnsub: null,
+  stopQueuePresence: null,
     disposed: false,
     autoInited: false,
     hasGlobalPairings: false,
     agentRunActive: false,
+    agentRunStartedAt: null,
     agentRunGeneration: 0,
     turnText: "",
     turnTextTurn: null,

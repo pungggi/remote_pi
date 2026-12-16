@@ -26,9 +26,19 @@ export function isValidPeerModel(value: unknown): value is string {
     && !/[\0\r\n]/.test(value);
 }
 
+/** Plan/182 — start of the peer's current turn, in ms since the epoch. */
+export function isValidBusySince(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Plan/182 — messages waiting in the peer's inbox: an integer, zero or more. */
+export function isValidQueueDepth(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function isBoundedPeerInfo(value: unknown): value is PeerInfo {
   if (!value || typeof value !== "object") return false;
-  const { cwd, name, address, kind, busy, model } = value as PeerInfo;
+  const { cwd, name, address, kind, busy, model, busy_since, queue } = value as PeerInfo;
   if (
     typeof cwd !== "string" || cwd.length > MAX_CWD_LENGTH ||
     typeof name !== "string" || name.length > MAX_NAME_LENGTH ||
@@ -39,6 +49,8 @@ export function isBoundedPeerInfo(value: unknown): value is PeerInfo {
   if (kind !== undefined && !isValidPeerKind(kind)) return false;
   if (busy !== undefined && typeof busy !== "boolean") return false;
   if (model !== undefined && !isValidPeerModel(model)) return false;
+  if (busy_since !== undefined && !isValidBusySince(busy_since)) return false;
+  if (queue !== undefined && !isValidQueueDepth(queue)) return false;
   return true;
 }
 

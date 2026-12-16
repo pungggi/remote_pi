@@ -6180,6 +6180,60 @@ describe("remote-pi:name-assigned event", () => {
     // No collision in this isolated broker → assigned === requested.
     expect(ev!.details!["assigned"]).toBe(ev!.details!["requested"]);
   });
+
+  // Plan/182 PR2 — the presence a sender's ACK reports comes from these two
+  // publish sites: the run boundaries (busy + busy_since) and the delivery
+  // FIFO (queue, coalesced).
+  test("busy_since rides with busy, and the inbox depth is published as a coalesced queue", async () => {
+    const meshNodeModule = await import("./session/mesh_node.js");
+    const updateMeta = vi.spyOn(meshNodeModule.MeshNode.prototype, "updateMeta")
+      .mockImplementation(() => undefined);
+    const main = await import("./main.js");
+    const spyPi = {
+      on: () => undefined, registerCommand: () => undefined,
+      registerTool: () => undefined, registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: vi.fn(), sendUserMessage: () => undefined,
+    } as unknown as ExtensionAPI;
+    captureHandler("remote-pi");
+    _setPiForTest(spyPi);
+    const ctx = makeMockCtx(`/tmp/remote-pi-presence-${process.pid}-${Date.now()}`);
+    const queued = (id: string) => ({ id, from: "/work/repo@worker", re: null, body: { id } });
+    const queueFrames = () => updateMeta.mock.calls.filter(([patch]) => patch.queue !== undefined);
+
+    try {
+      await _connectForTest(ctx);
+      expect(_hasMeshNodeForTest()).toBe(true);
+
+      const before = Date.now();
+      main.onAgentStart(spyPi, ctx as never);
+      const busyFrame = updateMeta.mock.calls.find(([patch]) => patch.busy === true)?.[0];
+      expect(busyFrame).toBeDefined();
+      expect(busyFrame!.busy_since).toBeGreaterThanOrEqual(before);
+      expect(busyFrame!.busy_since).toBeLessThanOrEqual(Date.now());
+
+      // The context-less owner never drains, so three arrivals stay queued.
+      _deliverMeshMessageToAgentForTest(queued("q1"));
+      _deliverMeshMessageToAgentForTest(queued("q2"));
+      _deliverMeshMessageToAgentForTest(queued("q3"));
+      // The first change goes out at once; the other two fold into one frame.
+      expect(queueFrames()).toEqual([[{ queue: 1 }]]);
+      await vi.waitFor(() => expect(queueFrames()).toEqual([[{ queue: 1 }], [{ queue: 3 }]]), { timeout: 2_000 });
+
+      main.onAgentEnd(spyPi, ctx as never);
+      await vi.waitFor(
+        () => expect(updateMeta.mock.calls.some(([patch]) => patch.busy === false)).toBe(true),
+        { timeout: 2_000 },
+      );
+      // Ending the turn publishes busy: false alone; busy_since is dropped, not sent.
+      expect(updateMeta.mock.calls.find(([patch]) => patch.busy === false)?.[0]).toEqual({ busy: false });
+    } finally {
+      updateMeta.mockRestore();
+      const stop = captureHandler("remote-pi stop");
+      await stop("", ctx);
+    }
+  });
 });
 
 // ── Local config owns mesh name ───────────────────────────────────────────────

@@ -733,6 +733,34 @@ describe("BrokerRemote.handleIncoming (anti-spoof + injection)", () => {
     expect((acks[0]!.env.body as { status: string }).status).toBe("received");
   });
 
+  test("cross-PC received ACK forwards the target's published presence (plan/182 PR2)", () => {
+    const fakePi = new FakePi();
+    const { broker } = makeFakeBroker({ injectStatus: "received" });
+    (broker as unknown as { localPeerPresence: (addr: string) => unknown }).localPeerPresence = vi.fn(
+      () => ({ busy: true, busy_since: 1_800_000_000_000, queue: 2 }),
+    );
+    new BrokerRemote({
+      broker, pi: fakePi as never,
+      topology: topology(
+        { pcLabel: "casa-local", pcPubkey: KEY_A, legacyPcLabel: "casa wire" },
+        [{ pcLabel: "trab-local", pcPubkey: KEY_B, legacyPcLabel: "trab wire" }],
+      ),
+    });
+
+    const inbound = envelope("trab wire:agent-1", "casa wire:sess-3", { hello: "world" });
+    fakePi.emit("envelope", inbound, KEY_B);
+
+    const ack = fakePi.sent.find((s) => (s.env.body as { type?: string } | null)?.type === "ack");
+    expect(ack?.env.body).toMatchObject({
+      type: "ack",
+      status: "received",
+      target: "sess-3",
+      busy: true,
+      busy_since: 1_800_000_000_000,
+      queue: 2,
+    });
+  });
+
   test("target prefix is display-only after Relay selected this Pi", () => {
     const fakePi = new FakePi();
     const { broker, injectFromRemote } = makeFakeBroker();

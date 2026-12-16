@@ -117,6 +117,7 @@ import {
 } from "./session/file_registry.js";
 import { formatPeerInventory } from "./session/peer_inventory.js";
 import { MeshNode } from "./session/mesh_node.js";
+import { throttleLatest } from "./session/presence_throttle.js";
 import type { MeshDrainContext, MeshDeliveryController } from "./session/mesh_delivery.js";
 import {
   handleSessionCompact,
@@ -3656,13 +3657,16 @@ function _meshIdleContext(ctx: unknown): MeshDrainContext | undefined {
 
 export function onAgentStart(pi: ExtensionAPI, ctx: ExtensionContext): void {
   ext.meshDelivery.for(pi).agentStart(_meshIdleContext(ctx));
+  const runStartedAt = Date.now();
   ext.agentRunActive = true;
+  ext.agentRunStartedAt = runStartedAt;
   ext.agentRunGeneration += 1;
   ext.turnText = ""; // a fresh run's replayable text starts empty
   ext.turnTextTurn = null; // (and belongs to no turn until the first delta)
   ext.assistantMsgTs = null; // plan/172 — no LLM reply is streaming yet
   // Plan/180 — publish busy transition to local broker (observability only).
-  ext.meshNode?.updateMeta({ busy: true });
+  // Plan/182 — with the start of this run, so a sender's ACK can say for how long.
+  ext.meshNode?.updateMeta({ busy: true, busy_since: runStartedAt });
   _notifyMeshUiListeners();
 }
 
@@ -3874,6 +3878,7 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   setTimeout(() => {
     if (ext.agentRunGeneration !== endedGeneration) return;
     ext.agentRunActive = false;
+    ext.agentRunStartedAt = null;
     // Plan/180 — publish idle transition to local broker (observability only).
     ext.meshNode?.updateMeta({ busy: false });
     _notifyMeshUiListeners();
@@ -4083,6 +4088,10 @@ export function onSessionStart(
  *  Awaited by the SDK (`teardownCurrent`) BEFORE the replacement runtime is
  *  created, guaranteeing the next instance starts from a clean slate. */
 export async function onSessionShutdown(pi?: ExtensionAPI): Promise<void> {
+  // Plan/182 — detach the queue presence publisher before disposing the FIFO
+  // so shutdown does not emit a trailing `queue: 0` frame on a closing socket.
+  ext.stopQueuePresence?.();
+  ext.stopQueuePresence = null;
   // Invalidate this session's queued delivery before any teardown await. An
   // unrelated second session has a distinct controller and remains untouched.
   if (pi) ext.meshDelivery.dispose(pi);
@@ -4999,6 +5008,8 @@ async function _cmdStop(ctx: Pick<ExtensionContext, "ui">): Promise<void> {
   // published yet.
   ext.rootLifecycleGeneration += 1;
   ext.meshJoinGeneration += 1;
+  ext.stopQueuePresence?.();
+  ext.stopQueuePresence = null;
   ext.meshDelivery.disposeActive();
   const meshUp = ext.meshNode !== null;
   const relayUp = ext.state !== "idle";
@@ -5649,8 +5660,19 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     takeoverExisting: process.env["REMOTE_PI_DAEMON"] === "1",
     kind: _resolveSelfPeerKind(local),
     busy: ext.agentRunActive,
+    // Plan/182 — presence the first ACK after joining already reports.
+    ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
+    queue: joinedOwner?.depth() ?? 0,
     ...(typeof _currentPeerModelLabel() === "string" ? { model: _currentPeerModelLabel() } : {}),
   });
+  // Plan/182 — publish this session's inbox depth as `queue`, at most once per
+  // coalescing window. A superseded or failed join must not leave it attached.
+  const queuePublisher = throttleLatest((depth: number) => peer.updateMeta({ queue: depth }));
+  const unsubscribeQueue = joinedOwner?.onDepthChange(queuePublisher.push);
+  const stopQueuePresence = (): void => {
+    unsubscribeQueue?.();
+    queuePublisher.dispose();
+  };
   _ensureDelegationFooterWiring();
 
   peer.onMessage((env) => {
@@ -5725,10 +5747,13 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // newer join invalidates its generation; close it instead of publishing a
     // ghost peer or allowing _cmdRoot to continue into Relay startup.
     if (!isCurrentCandidate()) {
+      stopQueuePresence();
       try { await peer.close(); } catch { /* best-effort */ }
       return;
     }
     ext.meshNode = peer;
+    ext.stopQueuePresence?.();
+    ext.stopQueuePresence = stopQueuePresence;
     ext.sessionName = sessionName;
     ext.sessionPeerCount = 1;  // optimistic — overwritten by list_peers below
     // Broker broadcasts `peer_joined` only to existing peers when a new one
@@ -5771,6 +5796,7 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // election leaves this MeshNode owning the broker socket, so skipping close
     // would keep an idle session brokering the machine's mesh while it reports
     // "join failed" to the user.
+    stopQueuePresence();
     try { await peer.close(); } catch { /* best-effort */ }
     // A replacement/stop/newer join can invalidate this candidate before its
     // failure arrives; never notify the outgoing session ctx in that case.
