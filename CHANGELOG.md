@@ -92,16 +92,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   button. Outage window for the incident class: hours → minutes (replays:
   ≈41 s ping bounce, ≈105 s wedged-supervisor restart).
 
-### Changed
-
-- **`agent_send` ACK text names the idle case and ends with the raw fields**
-  (plan/182 follow-up, pi-extension). An idle target with an empty inbox now
-  reads `peer idle, nothing queued ahead of yours` instead of the bare
-  delivered text, which a model could not tell from a target that reports
-  nothing. Every ACK that carries presence ends with the raw fields, for
-  example `[busy=true busy_since=1734000000000 queue=2]`, listing only the
-  fields present. The Pi tool and the MCP tool give the same words.
-
 ### Fixed
 
 - **Relay: a cross-PC unicast goes to the connection that owns the target**
@@ -119,6 +109,21 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.15] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Changed
+
+- **`agent_send` ACK text names the idle case and ends with the raw fields**
+  (plan/182 follow-up, pi-extension). An idle target with an empty inbox now
+  reads `peer idle, nothing queued ahead of yours` instead of the bare
+  delivered text, which a model could not tell from a target that reports
+  nothing. Every ACK that carries presence ends with the raw fields, for
+  example `[busy=true busy_since=1734000000000 queue=2]`, listing only the
+  fields present. The Pi tool and the MCP tool give the same words.
 
 ## [0.10.14] - 2026-12-16
 
