@@ -53,6 +53,11 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     AGY section.
   - **Window labels**: `list_models` output says `[in window 17-01 UTC]` for a
     window that is open right now and `[outside window …]` for a closed one.
+- **AGY `PreInvocation` nudge with sender and preview (plan/182, PR3, pi-extension)**:
+  a busy AGY agent sees at its next tool boundary who wrote what, so it can
+  judge urgency without a `get_messages` round trip. The nudge previews up to
+  three messages, 120 characters each (the inbox store cuts them there). The
+  `Stop` continuation, the idle wake, and the empty-inbox output are unchanged.
 - **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:
   gives interactive Pi users immediate TUI visibility when headless supervisor
   workers or mesh delegations are active, without manually calling `list_peers`
