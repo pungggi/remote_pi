@@ -373,7 +373,9 @@ function buildSendersSummary(records) {
   return { total, fromPart, lastMsgId };
 }
 
-// Plan/182 — bounds of the content preview in the PreInvocation nudge.
+// Plan/182 — bounds of the content preview in the PreInvocation nudge. The
+// inbox store already cuts a preview at 120 characters; PREVIEW_CHARS is the
+// defensive bound for a hand-edited state file.
 const PREVIEW_ITEMS = 3;
 const PREVIEW_CHARS = 300;
 const NUDGE_MAX_CHARS = 1_200;
@@ -384,6 +386,9 @@ const NUDGE_MAX_CHARS = 1_200;
  * `get_messages` round trip. Same lines as the idle wake formats in
  * `buildWakeNotificationMessage` (src/session/conversation_registry.ts).
  * This script is standalone, so keep the two in step by hand.
+ *
+ * Previews are other agents' text. They stay bounded and on one line, and
+ * they are nothing the agent would not read with `get_messages` anyway.
  */
 function buildPreviewLines(records) {
   const lines = [];
@@ -404,6 +409,8 @@ function buildPreviewLines(records) {
 /**
  * The nudge with its preview block. A block that would push the nudge past
  * the size cap loses its last lines first; without any it is the plain text.
+ * The senders in the first line are not bounded (as before), so the cap
+ * covers the preview block only.
  */
 function buildPreInvocationNudge(baseText, callToAction, records) {
   let lines = buildPreviewLines(records);

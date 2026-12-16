@@ -345,19 +345,26 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     const convId = "9d1f0a44-5f6e-4a7b-8c3d-0e1f2a3b4c5d";
 
     // No CLI flag: the event is inferred from `invocationNum`, as Antigravity sends it.
-    const runPreInvocation = (): string => {
+    const payload = JSON.stringify({ conversationId: convId, workspacePaths: [workspace], invocationNum: 2 });
+    const runRaw = (): Record<string, unknown> => {
       const r = spawnSync(process.execPath, [paths.hookScriptPath], {
-        input: JSON.stringify({ conversationId: convId, workspacePaths: [workspace], invocationNum: 2 }),
+        input: payload,
         encoding: "utf8",
         env: { ...process.env, REMOTE_PI_HOME: tempDir },
       });
       expect(r.status).toBe(0);
-      const out = JSON.parse(r.stdout.trim()) as { injectSteps?: Array<{ ephemeralMessage: string }> };
+      return JSON.parse(r.stdout.trim()) as Record<string, unknown>;
+    };
+    const runPreInvocation = (): string => {
+      const out = runRaw() as { injectSteps?: Array<{ ephemeralMessage: string }> };
       expect(out.injectSteps).toHaveLength(1);
       return out.injectSteps?.[0]?.ephemeralMessage ?? "";
     };
     const previewLines = (text: string): string[] =>
       text.split("\n").filter((line) => line.startsWith("[from "));
+
+    // Empty inbox: `{}` and no injection, as before.
+    expect(runRaw()).toEqual({});
 
     // Five unread messages: the nudge shows the first three and stays small.
     writeInboxState({
@@ -409,6 +416,41 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     expect(plain).not.toContain("Preview:");
     expect(plain).toContain("5 unread mesh message(s)");
     expect(plain).toContain("get_messages");
+
+    // Long senders: three preview lines would push the nudge past its cap, so
+    // it drops the last line until the block fits.
+    const longFrom = (n: number): string => `${"s".repeat(97)}${n}${n}`;
+    const longBody = "p".repeat(120);
+    const callToAction =
+      "Call `get_messages` on the `remote-pi-mesh` MCP server now to read and handle them.";
+    writeInboxState({
+      cwd: workspace,
+      name: "agy",
+      address: `${workspace}@agy`,
+      ppid: process.pid,
+      messages: [1, 2, 3, 4, 5].map((n) => ({
+        id: `m-${n}`,
+        from: longFrom(n),
+        body: longBody,
+        re: null,
+        at: "2026-10-31T18:00:00.000Z",
+      })),
+    });
+    const trimmed = runPreInvocation();
+    const head = trimmed.split("\n")[0];
+    expect(head).toBe(
+      `📨 [remote-pi mesh] You have 5 unread mesh message(s) waiting from ` +
+        [1, 2, 3, 4, 5].map(longFrom).join(", ") + ".",
+    );
+    expect(previewLines(trimmed)).toEqual([
+      `[from ${longFrom(1)}]: ${longBody}`,
+      `[from ${longFrom(2)}]: ${longBody}`,
+    ]);
+    expect(trimmed.endsWith(`\n${callToAction}`)).toBe(true);
+    expect(trimmed.length).toBeLessThanOrEqual(1_200);
+    // The precondition of this case: the full three-line block would not fit.
+    const full = `${head}\nPreview:\n${[1, 2, 3].map((n) => `[from ${longFrom(n)}]: ${longBody}`).join("\n")}\n${callToAction}`;
+    expect(full.length).toBeGreaterThan(1_200);
   });
 
   test("shell-wrapped mesh_hook.mjs records session host PID (not transient shell PID) even before MCP inbox exists", () => {
