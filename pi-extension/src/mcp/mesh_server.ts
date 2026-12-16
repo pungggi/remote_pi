@@ -39,7 +39,12 @@ import {
   pruneDeadConversations,
   removeConversationsForHost,
 } from "../session/conversation_registry.js";
-import { createMcpPresence, type McpPresence, type McpTurnState } from "./presence.js";
+import {
+  createMcpPresence,
+  syncMcpInboxChange,
+  type McpPresence,
+  type McpTurnState,
+} from "./presence.js";
 import {
   attemptWakeForInbox,
   createAgyWakeState,
@@ -186,31 +191,35 @@ function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
 
 function syncInboxState(messages: readonly InboxMessageLike[]): void {
   const address = _mesh?.address() ?? `${_canonCwd}@${_lockedAgentName}`;
-  const path = writeInboxStateSafe({
-    cwd: _canonCwd,
-    name: _lockedAgentName,
-    address,
-    messages,
+  syncMcpInboxChange(messages, {
+    // Plan/182 — the unread count is the `queue` other peers see in their ACKs.
+    // Refresh before writing the sidecar so a sidecar failure does not delay it.
+    refreshPresence: () => _presence?.refresh(),
+    writeSidecar: (items) => writeInboxStateSafe({
+      cwd: _canonCwd,
+      name: _lockedAgentName,
+      address,
+      messages: items,
+    }),
+    onSidecarError: () => {
+      // The sidecar only feeds Antigravity lifecycle hooks — it must never take
+      // the connected mesh down (a throw here previously landed in the join
+      // catch AFTER _joined was set, permanently disabling every mesh tool).
+      logErr("inbox sidecar write failed — hooks cannot see unread messages until it succeeds");
+    },
+    onSidecarSynced: (path) => {
+      _inboxStatePath = path;
+      if (messages.length > 0) {
+        _wakeErrorCount = 0;
+        scheduleAgyWake();
+      } else {
+        _wakeErrorCount = 0;
+        _wakeState.lastColdStartWokenKey = null;
+        _wakeState.lastTerminalWakeAt = null;
+        clearWakeTimer();
+      }
+    },
   });
-  if (path === null) {
-    // The sidecar only feeds Antigravity lifecycle hooks — it must never take
-    // the connected mesh down (a throw here previously landed in the join
-    // catch AFTER _joined was set, permanently disabling every mesh tool).
-    logErr("inbox sidecar write failed — hooks cannot see unread messages until it succeeds");
-    return;
-  }
-  _inboxStatePath = path;
-  // Plan/182 — the unread count is the `queue` other peers see in their ACKs.
-  _presence?.refresh();
-  if (messages.length > 0) {
-    _wakeErrorCount = 0;
-    scheduleAgyWake();
-  } else {
-    _wakeErrorCount = 0;
-    _wakeState.lastColdStartWokenKey = null;
-    _wakeState.lastTerminalWakeAt = null;
-    clearWakeTimer();
-  }
 }
 
 const inbox = new MeshInbox((messages) => {

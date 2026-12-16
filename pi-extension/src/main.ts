@@ -5665,14 +5665,6 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     queue: joinedOwner?.depth() ?? 0,
     ...(typeof _currentPeerModelLabel() === "string" ? { model: _currentPeerModelLabel() } : {}),
   });
-  // Plan/182 — publish this session's inbox depth as `queue`, at most once per
-  // coalescing window. A superseded or failed join must not leave it attached.
-  const queuePublisher = throttleLatest((depth: number) => peer.updateMeta({ queue: depth }));
-  const unsubscribeQueue = joinedOwner?.onDepthChange(queuePublisher.push);
-  const stopQueuePresence = (): void => {
-    unsubscribeQueue?.();
-    queuePublisher.dispose();
-  };
   _ensureDelegationFooterWiring();
 
   peer.onMessage((env) => {
@@ -5747,13 +5739,25 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // newer join invalidates its generation; close it instead of publishing a
     // ghost peer or allowing _cmdRoot to continue into Relay startup.
     if (!isCurrentCandidate()) {
-      stopQueuePresence();
       try { await peer.close(); } catch { /* best-effort */ }
       return;
     }
     ext.meshNode = peer;
+    // Plan/182 — subscribe depth updates only once connected (so nothing mutates
+    // peerMeta behind `_preAckListener` without writing on the wire) and re-sync
+    // any turn-state or queue change that landed while `peer.connect()` was pending.
+    const queuePublisher = throttleLatest((depth: number) => peer.updateMeta({ queue: depth }));
+    const unsubscribeQueue = joinedOwner?.onDepthChange(queuePublisher.push);
     ext.stopQueuePresence?.();
-    ext.stopQueuePresence = stopQueuePresence;
+    ext.stopQueuePresence = () => {
+      unsubscribeQueue?.();
+      queuePublisher.dispose();
+    };
+    peer.updateMeta({
+      busy: ext.agentRunActive,
+      ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
+      queue: joinedOwner?.depth() ?? 0,
+    });
     ext.sessionName = sessionName;
     ext.sessionPeerCount = 1;  // optimistic — overwritten by list_peers below
     // Broker broadcasts `peer_joined` only to existing peers when a new one
@@ -5796,7 +5800,6 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // election leaves this MeshNode owning the broker socket, so skipping close
     // would keep an idle session brokering the machine's mesh while it reports
     // "join failed" to the user.
-    stopQueuePresence();
     try { await peer.close(); } catch { /* best-effort */ }
     // A replacement/stop/newer join can invalidate this candidate before its
     // failure arrives; never notify the outgoing session ctx in that case.

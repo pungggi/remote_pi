@@ -80,3 +80,27 @@ export function createMcpPresence(deps: McpPresenceDeps): McpPresence {
     },
   };
 }
+
+/**
+ * Plan/182 — runs the presence refresh before the inbox sidecar write so a
+ * sidecar I/O failure (`writeSidecar` returning `null`) never delays an
+ * in-memory `queue` update until the next poll tick.
+ */
+export function syncMcpInboxChange<T>(
+  messages: readonly T[],
+  deps: {
+    refreshPresence: () => void;
+    writeSidecar: (messages: readonly T[]) => string | null;
+    onSidecarError: () => void;
+    onSidecarSynced: (path: string) => void;
+  },
+): boolean {
+  deps.refreshPresence();
+  const path = deps.writeSidecar(messages);
+  if (path === null) {
+    deps.onSidecarError();
+    return false;
+  }
+  deps.onSidecarSynced(path);
+  return true;
+}

@@ -60,4 +60,41 @@ describe("throttleLatest (plan/182 PR2)", () => {
     expect(published).toEqual([1]);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  test("dispose called synchronously inside publish() leaves no dangling timer", async () => {
+    vi.useFakeTimers();
+    const published: number[] = [];
+    let throttle!: ReturnType<typeof throttleLatest<number>>;
+    throttle = throttleLatest((value: number) => {
+      published.push(value);
+      throttle.dispose();
+    });
+
+    throttle.push(1);
+    throttle.push(2);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(PRESENCE_COALESCE_MS * 3);
+    expect(published).toEqual([1]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("dispose called synchronously inside the trailing flush leaves no dangling timer", async () => {
+    vi.useFakeTimers();
+    const published: number[] = [];
+    let throttle!: ReturnType<typeof throttleLatest<number>>;
+    throttle = throttleLatest((value: number) => {
+      published.push(value);
+      if (value === 2) throttle.dispose();
+    });
+
+    throttle.push(1);
+    throttle.push(2);
+    await vi.advanceTimersByTimeAsync(PRESENCE_COALESCE_MS);
+    expect(published).toEqual([1, 2]);
+    expect(vi.getTimerCount()).toBe(0);
+    throttle.push(3);
+    await vi.advanceTimersByTimeAsync(PRESENCE_COALESCE_MS * 3);
+    expect(published).toEqual([1, 2]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

@@ -29,6 +29,7 @@ export function throttleLatest<T>(
   let disposed = false;
 
   const openWindow = (): void => {
+    if (disposed) return;
     timer = setTimeout(() => {
       timer = null;
       if (disposed || !hasTrailing) return;

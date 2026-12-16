@@ -13,7 +13,12 @@ import { Broker, type PeerInfo } from "../session/broker.js";
 import { SessionPeer, type PeerMetaPatch } from "../session/peer.js";
 import { ipcAddress } from "../session/ipc.js";
 import { PRESENCE_COALESCE_MS } from "../session/presence_throttle.js";
-import { MCP_PRESENCE_POLL_MS, createMcpPresence, type McpTurnState } from "./presence.js";
+import {
+  MCP_PRESENCE_POLL_MS,
+  createMcpPresence,
+  syncMcpInboxChange,
+  type McpTurnState,
+} from "./presence.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -123,6 +128,31 @@ describe("createMcpPresence (plan/182 PR2)", () => {
     published.length = 0;
     await vi.advanceTimersByTimeAsync(MCP_PRESENCE_POLL_MS * 3);
     expect(published).toHaveLength(0);
+  });
+
+  test("a failed sidecar write still refreshes presence immediately without waiting for the poll", async () => {
+    vi.useFakeTimers();
+    const { state, published, presence } = scripted("idle", 0);
+    presence.start();
+    await vi.advanceTimersByTimeAsync(PRESENCE_COALESCE_MS);
+    published.length = 0;
+
+    const onSidecarError = vi.fn();
+    const onSidecarSynced = vi.fn();
+    state.queue = 2;
+    const synced = syncMcpInboxChange(["m1", "m2"], {
+      refreshPresence: () => presence.refresh(),
+      writeSidecar: () => null,
+      onSidecarError,
+      onSidecarSynced,
+    });
+
+    expect(synced).toBe(false);
+    expect(onSidecarError).toHaveBeenCalledTimes(1);
+    expect(onSidecarSynced).not.toHaveBeenCalled();
+    // Published synchronously on the inbox change, not delayed to the 1 s poll.
+    expect(published).toEqual([{ queue: 2 }]);
+    presence.stop();
   });
 });
 

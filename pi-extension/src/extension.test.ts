@@ -6205,6 +6205,7 @@ describe("remote-pi:name-assigned event", () => {
     try {
       await _connectForTest(ctx);
       expect(_hasMeshNodeForTest()).toBe(true);
+      updateMeta.mockClear(); // isolate post-join transitions from the initial connect re-sync
 
       const before = Date.now();
       main.onAgentStart(spyPi, ctx as never);
@@ -6229,6 +6230,60 @@ describe("remote-pi:name-assigned event", () => {
       // Ending the turn publishes busy: false alone; busy_since is dropped, not sent.
       expect(updateMeta.mock.calls.find(([patch]) => patch.busy === false)?.[0]).toEqual({ busy: false });
     } finally {
+      updateMeta.mockRestore();
+      const stop = captureHandler("remote-pi stop");
+      await stop("", ctx);
+    }
+  });
+
+  // Plan/182 PR2 (L1) — turn-state and inbox-depth transitions during a pending
+  // `peer.connect()` must be re-synced as soon as the join resolves.
+  test("re-syncs busy, busy_since and queue changes that happen while peer.connect() is pending", async () => {
+    const meshNodeModule = await import("./session/mesh_node.js");
+    const joinGate = deferred<string>();
+    const connectSpy = vi.spyOn(meshNodeModule.MeshNode.prototype, "connect")
+      .mockReturnValueOnce(joinGate.promise);
+    const updateMeta = vi.spyOn(meshNodeModule.MeshNode.prototype, "updateMeta")
+      .mockImplementation(() => undefined);
+    const main = await import("./main.js");
+    const spyPi = {
+      on: () => undefined, registerCommand: () => undefined,
+      registerTool: () => undefined, registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: vi.fn(), sendUserMessage: () => undefined,
+    } as unknown as ExtensionAPI;
+    captureHandler("remote-pi");
+    _setPiForTest(spyPi);
+    const ctx = makeMockCtx(`/tmp/remote-pi-connect-race-${process.pid}-${Date.now()}`);
+    const queued = (id: string) => ({ id, from: "/work/repo@worker", re: null, body: { id } });
+
+    let joined = false;
+    try {
+      const joinPromise = _connectForTest(ctx);
+      await vi.waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+
+      // State changes while `peer.connect()` is still in flight.
+      const before = Date.now();
+      main.onAgentStart(spyPi, ctx as never);
+      _deliverMeshMessageToAgentForTest(queued("c1"));
+      _deliverMeshMessageToAgentForTest(queued("c2"));
+      expect(updateMeta).not.toHaveBeenCalled();
+
+      joined = true;
+      joinGate.resolve("connect-race");
+      await joinPromise;
+      expect(_hasMeshNodeForTest()).toBe(true);
+
+      const resync = updateMeta.mock.calls.find(([patch]) => patch.busy === true && patch.queue === 2)?.[0];
+      expect(resync).toBeDefined();
+      expect(resync!.busy_since).toBeGreaterThanOrEqual(before);
+      expect(resync!.busy_since).toBeLessThanOrEqual(Date.now());
+    } finally {
+      if (!joined) joinGate.resolve("connect-race");
+      main.onAgentEnd(spyPi, ctx as never);
+      await new Promise((r) => setTimeout(r, 15));
+      connectSpy.mockRestore();
       updateMeta.mockRestore();
       const stop = captureHandler("remote-pi stop");
       await stop("", ctx);
