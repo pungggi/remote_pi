@@ -16,66 +16,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
-- **Early read for busy Pi peers: inbox notice, `mesh_inbox_peek` / `mesh_inbox_take`, `seen` receipts (plan/182, pi-extension)**:
-  a busy agent can answer mesh messages before its turn ends, and senders
-  learn when their message was read early.
-  - **Inbox notice**: while messages wait behind the running turn, the next
-    model call gets one bounded notice (up to three entries with their ids).
-    It lives only in the model context, never in the transcript, and a
-    session with nothing to report gets nothing.
-  - **`mesh_inbox_peek` / `mesh_inbox_take`**: list what waits (the first 20
-    with a preview), or read ONE message now and remove it from the queue,
-    so the idle delivery cannot bring it twice. Delivery at turn end is
-    unchanged.
-  - **`seen` receipts**: taking a message tells its sender, with a reserved
-    `$rp_seen` body that an older build cannot mistake for a reply. A receipt
-    never starts a turn, settles neither a delegation nor a pending
-    `agent_request`, and shows up in `mesh_inbox_peek` and as one line of the
-    inbox notice until the sender peeks or the turn in which it was shown
-    ends. MCP hosts drop receipts before the conversational inbox.
-  - **Docs**: the agent-network skill states what "next turn" means per peer
-    kind and lists the countermeasures for time-critical messages.
-- **Model strength tiers, profiles, and filtered AGY inclusion in `list_models` (plan/181, pi-extension)**:
-  gives mesh orchestrators clear signal on model strength, availability windows, and
-  curated AGY options before spawning workers or switching models.
-  - **User-configurable profiles (`~/.pi/piper/models.json`)**: assign strength
-    tiers (`fast`, `mid`, `strong`, `frontier`), tags, notes, UTC windows
-    (`windowUtc`, e.g. `"17-01"`), and `hidden: true` using exact keys or `*`
-    globs (`pi:` / `agy:` scoped or unprefixed).
-  - **Filtered AGY inclusion**: `list_models()` now includes configured AGY models
-    alongside Pi in separate `## Pi` and `## AGY` sections when AGY is installed,
-    filtering out unconfigured AGY models by default (with a hidden-count hint and
-    `include_all: true` opt-in). Mobile app pickers keep their single-agent lists.
-  - **Resilient profiles and AGY probe**: a `models.json` that cannot be
-    parsed keeps the AGY allowlist active (instead of silently listing every
-    AGY model again) and logs what is wrong with the file. A failing AGY CLI
-    no longer degrades without a log line when `list_models()` builds its
-    AGY section.
-  - **Window labels**: `list_models` output says `[in window 17-01 UTC]` for a
-    window that is open right now and `[outside window …]` for a closed one.
-- **AGY `PreInvocation` nudge with sender and preview (plan/182, PR3, pi-extension)**:
-  a busy AGY agent sees at its next tool boundary who wrote what, so it can
-  judge urgency without a `get_messages` round trip. The nudge previews up to
-  three messages, 120 characters each (the inbox store cuts them there). The
-  `Stop` continuation, the idle wake, and the empty-inbox output are unchanged.
-- **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:
-  gives interactive Pi users immediate TUI visibility when headless supervisor
-  workers or mesh delegations are active, without manually calling `list_peers`
-  or `/remote-pi daemons`.
-  - **Statusline slot (`remote-pi:headless`)**: shows active headless workers,
-    daemon errors, and in-flight or failed delegations (for example
-    `🤖 2 headless (1 busy, 1 idle) · 1 deleg`), tinted with the active Pi theme
-    and hidden when idle.
-  - **Interactive dialog (`/remote-pi mesh`, shortcut `Alt+M`)**: opens a
-    floating overlay showing the current session, active local/remote mesh nodes
-    (distinguishing visible terminals, headless workers, daemons, device
-    daemons, and MCP bridges), active/recent delegations, and safe quick actions
-    (live refresh, two-step confirmed shutdown, clear finished delegations).
-  - **Backward-compatible metadata**: adds optional `kind`, `busy`, and `model`
-    fields on broker `PeerInfo`/`RegisterMsg` (plus `peer_meta` -> `peer_updated`
-    observability events) and optional `busy`, `agent_name`, and `model` fields
-    on supervisor `DaemonInfo`, while preserving Plan 34 reliable delivery and
-    Plan 143's thin-entry lazy boundary.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -154,6 +94,92 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **Relay: a cross-PC unicast goes to the connection that owns the target**
+  (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
+  to every connection of the target key. The relay now remembers which local
+  addresses a connection advertised in the `peers_update` frames it sent,
+  and delivers `to = "<pc>:<address>"` only to the connections that advertise
+  the address. When none does, every connection gets the frame, as before.
+  Control envelopes between brokers are never narrowed. Rosters live in
+  memory only: never logged, never persisted.
+  - **Rollout**: relay first is safe. An old relay keeps the fan-out, and the
+    extension has sent these rosters since plan/25 (`peers`) and plan/38
+    (`peers_detailed`), so nothing changes there.
+  - **With both halves in place** a unicast normally gets one answer, and
+    the extension's 0.8 s wait only applies to a send that really ends as
+    `denied`.
+- **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.13] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Early read for busy Pi peers: inbox notice, `mesh_inbox_peek` / `mesh_inbox_take`, `seen` receipts (plan/182, pi-extension)**:
+  a busy agent can answer mesh messages before its turn ends, and senders
+  learn when their message was read early.
+  - **Inbox notice**: while messages wait behind the running turn, the next
+    model call gets one bounded notice (up to three entries with their ids).
+    It lives only in the model context, never in the transcript, and a
+    session with nothing to report gets nothing.
+  - **`mesh_inbox_peek` / `mesh_inbox_take`**: list what waits (the first 20
+    with a preview), or read ONE message now and remove it from the queue,
+    so the idle delivery cannot bring it twice. Delivery at turn end is
+    unchanged.
+  - **`seen` receipts**: taking a message tells its sender, with a reserved
+    `$rp_seen` body that an older build cannot mistake for a reply. A receipt
+    never starts a turn, settles neither a delegation nor a pending
+    `agent_request`, and shows up in `mesh_inbox_peek` and as one line of the
+    inbox notice until the sender peeks or the turn in which it was shown
+    ends. MCP hosts drop receipts before the conversational inbox.
+  - **Docs**: the agent-network skill states what "next turn" means per peer
+    kind and lists the countermeasures for time-critical messages.
+- **Model strength tiers, profiles, and filtered AGY inclusion in `list_models` (plan/181, pi-extension)**:
+  gives mesh orchestrators clear signal on model strength, availability windows, and
+  curated AGY options before spawning workers or switching models.
+  - **User-configurable profiles (`~/.pi/piper/models.json`)**: assign strength
+    tiers (`fast`, `mid`, `strong`, `frontier`), tags, notes, UTC windows
+    (`windowUtc`, e.g. `"17-01"`), and `hidden: true` using exact keys or `*`
+    globs (`pi:` / `agy:` scoped or unprefixed).
+  - **Filtered AGY inclusion**: `list_models()` now includes configured AGY models
+    alongside Pi in separate `## Pi` and `## AGY` sections when AGY is installed,
+    filtering out unconfigured AGY models by default (with a hidden-count hint and
+    `include_all: true` opt-in). Mobile app pickers keep their single-agent lists.
+  - **Resilient profiles and AGY probe**: a `models.json` that cannot be
+    parsed keeps the AGY allowlist active (instead of silently listing every
+    AGY model again) and logs what is wrong with the file. A failing AGY CLI
+    no longer degrades without a log line when `list_models()` builds its
+    AGY section.
+  - **Window labels**: `list_models` output says `[in window 17-01 UTC]` for a
+    window that is open right now and `[outside window …]` for a closed one.
+- **AGY `PreInvocation` nudge with sender and preview (plan/182, PR3, pi-extension)**:
+  a busy AGY agent sees at its next tool boundary who wrote what, so it can
+  judge urgency without a `get_messages` round trip. The nudge previews up to
+  three messages, 120 characters each (the inbox store cuts them there). The
+  `Stop` continuation, the idle wake, and the empty-inbox output are unchanged.
+- **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:
+  gives interactive Pi users immediate TUI visibility when headless supervisor
+  workers or mesh delegations are active, without manually calling `list_peers`
+  or `/remote-pi daemons`.
+  - **Statusline slot (`remote-pi:headless`)**: shows active headless workers,
+    daemon errors, and in-flight or failed delegations (for example
+    `🤖 2 headless (1 busy, 1 idle) · 1 deleg`), tinted with the active Pi theme
+    and hidden when idle.
+  - **Interactive dialog (`/remote-pi mesh`, shortcut `Alt+M`)**: opens a
+    floating overlay showing the current session, active local/remote mesh nodes
+    (distinguishing visible terminals, headless workers, daemons, device
+    daemons, and MCP bridges), active/recent delegations, and safe quick actions
+    (live refresh, two-step confirmed shutdown, clear finished delegations).
+  - **Backward-compatible metadata**: adds optional `kind`, `busy`, and `model`
+    fields on broker `PeerInfo`/`RegisterMsg` (plus `peer_meta` -> `peer_updated`
+    observability events) and optional `busy`, `agent_name`, and `model` fields
+    on supervisor `DaemonInfo`, while preserving Plan 34 reliable delivery and
+    Plan 143's thin-entry lazy boundary.
+
+### Fixed
+
 - **Antigravity (`agy`) mesh wake, cold-start, and `$rp_control` handling (pi-extension)**:
   resolved three gaps found during live Windows orchestration with `agy` CLI 1.5.x.
   - **Cold-start and idle wake (`src/session/agy_wake.ts`, `agy-plugin/scripts/console_wake.ps1`)**:
@@ -174,21 +200,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   - **Stale conversation cleanup (`src/session/conversation_registry.ts`)**:
     `mesh_server.ts` now prunes dead-PID and host-owned conversation records on join
     and shutdown so ephemeral `agy -p` runs do not accumulate stale files.
-- **Relay: a cross-PC unicast goes to the connection that owns the target**
-  (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
-  to every connection of the target key. The relay now remembers which local
-  addresses a connection advertised in the `peers_update` frames it sent,
-  and delivers `to = "<pc>:<address>"` only to the connections that advertise
-  the address. When none does, every connection gets the frame, as before.
-  Control envelopes between brokers are never narrowed. Rosters live in
-  memory only: never logged, never persisted.
-  - **Rollout**: relay first is safe. An old relay keeps the fan-out, and the
-    extension has sent these rosters since plan/25 (`peers`) and plan/38
-    (`peers_detailed`), so nothing changes there.
-  - **With both halves in place** a unicast normally gets one answer, and
-    the extension's 0.8 s wait only applies to a send that really ends as
-    `denied`.
-- **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
 
 ## [0.10.12] - 2026-12-08
 
