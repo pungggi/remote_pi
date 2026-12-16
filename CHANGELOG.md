@@ -16,6 +16,11 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Watchdog keeps the local model server up** (plan/185, pi-extension
+  script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
+  every cycle, starts it through the owner's shortcut when no process is
+  running, and replaces it when a process stays silent for ten minutes. The
+  heartbeat line ends with `strata=OK|FAIL|start`.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an

@@ -33,6 +33,18 @@
 #     --continue. Rate-limited so a longer relay outage cannot turn this
 #     into a kill loop; a non-running child (plan/159 crash-loop backoff)
 #     is never bounced from here.
+#
+# Plan/185 — third watch: the local model server (Strata on 127.0.0.1:8080).
+# The device daemon answers with a local model, so a dead server means a
+# silent daemon. Rules:
+#   - HEALTH-FIRST, like the relay: while /v1/models answers, nothing is
+#     started, whatever the process list says.
+#   - NO PROCESS -> start once through the owner's shortcut (it opens the
+#     same console as a double click), then keep hands off for
+#     $StrataCooldownSec so a slow start never becomes a start loop.
+#   - PROCESS BUT SILENT -> the model may still be loading; after
+#     $StrataMaxFail cycles (10 min) kill it and start again.
+#   - A watchdog test runs under another mutex name ($MutexName).
 $ErrorActionPreference = 'Continue'
 
 # ── Config ────────────────────────────────────────────────────────────────
@@ -50,6 +62,16 @@ $MaxLogBytes = 1MB
 $RoomsJson        = 'C:\Users\Alessandro\.pi\piper\rooms.json'
 $StaleSec         = 300   # daemon heartbeats every 60 s; 5 min = 5 missed ticks
 $BounceCooldownSec = 600   # min seconds between supervisor bounces
+# Plan/185 — local model server (Strata) for the device daemon
+$StrataHealthUrl   = 'http://127.0.0.1:8080/v1/models'
+$StrataStartLnk    = 'C:\Users\Alessandro\Desktop\Strata Qwen4-35B 180K - Start.lnk'
+# Both parts of a launch count as present: the server (serve.server --port 8080)
+# and its runtime host (strata_control.runtime --host launch-…). A host whose
+# server is still loading or restarting must not get a second launch.
+$StrataProcPattern = 'serve\.server.*--port\s+8080|strata_control\.runtime.*--host launch-'
+$StrataMaxFail     = 20    # 20 x 30 s = 10 min to load the model, then kill + start
+$StrataCooldownSec = 180   # min seconds between two starts (the model loads for about two)
+$MutexName         = 'Local\PiperWatchdog'   # a test run uses another name
 
 function Log([string]$msg) {
   $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
@@ -63,7 +85,7 @@ function Log([string]$msg) {
 }
 
 # ── Single-Instance-Guard (Task feuert evtl. mehrfach) ────────────────────
-$mutex = New-Object System.Threading.Mutex($false, 'Local\PiperWatchdog')
+$mutex = New-Object System.Threading.Mutex($false, $MutexName)
 if (-not $mutex.WaitOne(0)) { exit 0 }
 
 # ── Checks / Starters ─────────────────────────────────────────────────────
@@ -140,10 +162,38 @@ function Start-Supervisor {
   Start-Process -FilePath 'cmd.exe' -ArgumentList $cmd -WorkingDirectory $SupCwd -WindowStyle Hidden
 }
 
+# ── Strata (plan/185) ─────────────────────────────────────────────────────
+function Test-Strata {
+  # /v1/models answers 200 with a model list as soon as the server is up.
+  try {
+    $r = Invoke-WebRequest -Uri $StrataHealthUrl -UseBasicParsing -TimeoutSec 5
+    return ($r.StatusCode -eq 200 -and $r.Content -match '"data"')
+  } catch { return $false }
+}
+function Get-StrataProcess {
+  # The server is a python interpreter started with `-m serve.server`; the
+  # process name alone (python.exe) is ambiguous on this host.
+  Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match $StrataProcPattern }
+}
+function Start-Strata {
+  # The owner's shortcut: cmd /k D:\Strata\start-180k.cmd, a visible console
+  # in the interactive session this watchdog runs in. Nothing to start when
+  # the shortcut is missing; the log says so.
+  if (Test-Path -LiteralPath $StrataStartLnk) {
+    Start-Process -FilePath $StrataStartLnk
+    return $true
+  }
+  Log "strata: shortcut not found: $StrataStartLnk"
+  return $false
+}
+
 # ── Loop ──────────────────────────────────────────────────────────────────
 $failRelay = 0
 $failSup   = 0
 $lastBounce = [datetime]::MinValue   # plan/168 — staleness-bounce rate limit
+$failStrata = 0                     # plan/185 — health fails while the process exists
+$lastStrataStart = [datetime]::MinValue
 Log "watchdog gestartet (pid=$PID; alle ${IntervalSec}s; restart nach $MaxFail fails)"
 
 while ($true) {
@@ -225,12 +275,49 @@ while ($true) {
     }
   }
 
+  # ── Strata / local model (plan/185) ──
+  # Health-first: an answering server is left alone. Without a process the
+  # shortcut is used once and then hands stay off for the cooldown. A
+  # process that stays silent gets $StrataMaxFail cycles to load the model.
+  $strataOk = Test-Strata
+  $strataTxt = 'OK'
+  if ($strataOk) {
+    $failStrata = 0
+  }
+  elseif (((Get-Date) - $lastStrataStart).TotalSeconds -lt $StrataCooldownSec) {
+    $strataTxt = 'start'   # just started: the model is loading, do not start again
+  }
+  elseif (-not (Get-StrataProcess)) {
+    Log 'strata: health FAIL + Prozess fehlt -> starte (plan/185)'
+    $null = Start-Strata
+    $lastStrataStart = Get-Date
+    $failStrata = 0
+    $strataTxt = 'FAIL'
+  }
+  else {
+    $failStrata++
+    $strataTxt = 'FAIL'
+    if ($failStrata -eq 1) { Log "strata: health FAIL, Prozess da (Modell laedt? wartet bis $StrataMaxFail Zyklen)" }
+    if ($failStrata -ge $StrataMaxFail) {
+      Log "strata: $failStrata fails mit Prozess -> kill + restart (plan/185)"
+      Get-StrataProcess | ForEach-Object {
+        Log "strata: kill python pid=$($_.ProcessId)"
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+      }
+      Start-Sleep -Seconds 2
+      $null = Start-Strata
+      $lastStrataStart = Get-Date
+      $failStrata = 0
+      $strataTxt = 'start'
+    }
+  }
+
   # ── Heartbeat-Statuszeile ──
   $relayPid = ($proc | Select-Object -First 1).Id
   $devAgeTxt = if ($null -ne $devAge) { '{0:n0}s' -f $devAge } else { 'n/a' }
-  Log ("heartbeat relay={0} pid={1} supervisor={2} device_age={3}" -f `
+  Log ("heartbeat relay={0} pid={1} supervisor={2} device_age={3} strata={4}" -f `
     $(if ($relayOk) { 'OK' } else { 'FAIL' }), $relayPid, `
-    $(if ($supOk) { 'OK' } else { 'FAIL' }), $devAgeTxt)
+    $(if ($supOk) { 'OK' } else { 'FAIL' }), $devAgeTxt, $strataTxt)
 
   Start-Sleep -Seconds $IntervalSec
 }
