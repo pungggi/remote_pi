@@ -453,6 +453,70 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     expect(full.length).toBeGreaterThan(1_200);
   });
 
+  // Plan/183 PR2 — urgent messages lead the senders list and preview block,
+  // and the nudge starts with URGENT when the first listed message is urgent.
+  test("PreInvocation nudge starts with URGENT and lists the urgent message first (plan/183)", () => {
+    const configDir = join(tempDir, ".gemini", "config");
+    const paths = ensureAgyMeshPluginInstalled({ configDir });
+    const workspace = join(tempDir, "urgent-repo");
+    const convId = "9d1f0a44-5f6e-4a7b-8c3d-0e1f2a3b4c5e";
+
+    const runPreInvocation = (): string => {
+      const r = spawnSync(process.execPath, [paths.hookScriptPath], {
+        input: JSON.stringify({ conversationId: convId, workspacePaths: [workspace], invocationNum: 2 }),
+        encoding: "utf8",
+        env: { ...process.env, REMOTE_PI_HOME: tempDir },
+      });
+      expect(r.status).toBe(0);
+      const out = JSON.parse(r.stdout.trim()) as { injectSteps?: Array<{ ephemeralMessage: string }> };
+      expect(out.injectSteps).toHaveLength(1);
+      return out.injectSteps?.[0]?.ephemeralMessage ?? "";
+    };
+
+    writeInboxState({
+      cwd: workspace,
+      name: "agy",
+      address: `${workspace}@agy`,
+      ppid: process.pid,
+      messages: [
+        {
+          id: "m-ord-1",
+          from: `${workspace}@normal1`,
+          body: "first routine task",
+          re: null,
+          at: "2026-10-31T18:00:00.000Z",
+        },
+        {
+          id: "m-urg-1",
+          from: `${workspace}@boss`,
+          body: { text: "abort deploy now", $rp_interrupt: true },
+          re: null,
+          at: "2026-10-31T18:00:01.000Z",
+        },
+        {
+          id: "m-ord-2",
+          from: `${workspace}@normal2`,
+          body: "second routine task",
+          re: null,
+          at: "2026-10-31T18:00:02.000Z",
+        },
+      ],
+    });
+
+    const urgentNudge = runPreInvocation();
+    const lines = urgentNudge.split("\n");
+    expect(lines[0]!.startsWith("URGENT")).toBe(true);
+    expect(lines[0]).toBe(
+      `URGENT — [remote-pi mesh] You have 3 unread mesh message(s) waiting from ` +
+        `${workspace}@boss, ${workspace}@normal1, ${workspace}@normal2.`,
+    );
+    expect(lines[1]).toBe("Preview:");
+    expect(lines[2]).toBe(`[from ${workspace}@boss]: {"text":"abort deploy now","$rp_interrupt":true}`);
+    expect(lines[3]).toBe(`[from ${workspace}@normal1]: first routine task`);
+    expect(lines[4]).toBe(`[from ${workspace}@normal2]: second routine task`);
+    expect(urgentNudge.length).toBeLessThanOrEqual(1_200);
+  });
+
   test("shell-wrapped mesh_hook.mjs records session host PID (not transient shell PID) even before MCP inbox exists", () => {
     const configDir = join(tempDir, ".gemini", "config");
     const paths = ensureAgyMeshPluginInstalled({ configDir });
