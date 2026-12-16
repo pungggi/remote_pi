@@ -207,7 +207,7 @@ What to do when an answer is time-critical:
 - **State a deadline** in the message, for example "answer by 15:30,
   otherwise I decide alone".
 - **Keep your own turns short**, so replies do not wait behind your work.
-- **Keep non-urgent state in a shared file** (a blackboard), not in messages.
+- **Keep shared state on the project blackboard** (`blackboard_read`, `blackboard_put`, `blackboard_update`), not in messages — see [Project blackboard](#project-blackboard).
 - **Check receipts instead of re-sending**: `mesh_inbox_peek` lists `seen`
   and `steered` receipts for your sends. A `seen` receipt means the peer read
   your message early; a `steered` receipt means your `interrupt: true` message
@@ -256,6 +256,36 @@ A `seen` or `steered` receipt means "read early" or "steered into active run",
 not "answered". It never starts a turn: `mesh_inbox_peek` lists it, and the
 inbox notice carries one line about it until you peek or the turn in which it
 was shown ends.
+
+---
+
+## Project blackboard
+
+Agents working in the same repository (including across linked worktrees on this
+machine) share one plain-JSON blackboard under `~/.pi/piper/blackboard/` (outside
+git, one board per working directory). Nothing expires silently, and the file is
+touched only when a tool is called.
+
+| Tool | Does |
+|---|---|
+| `blackboard_read({ key?, sinceRevision?, state?, topic? })` | With `key`, reads one full entry. Otherwise lists up to 30 matching entries with 160-character previews. Pass `sinceRevision` to poll cheaply for changes after a known revision. |
+| `blackboard_put({ key, text, topic?, expectedVersion? })` | Creates an `open` entry (`version: 1`) or replaces its text (`version + 1`). Pass `expectedVersion` for optimistic concurrency; omit it for last-write-wins. |
+| `blackboard_update({ key, action })` | `claim` (sets you as `assignee`, `state: "claimed"`; refused if another address holds it), `release` (`open`), `done` (`done`), `reopen` (`open`), or `remove`. |
+
+Rules of use:
+
+- **One fact per entry**: keep entries focused and within limits (200 entries per
+  board, 4000 characters of text, 64 characters of `topic`).
+- **Readable keys**: choose descriptive keys up to 64 characters using `a-z`,
+  `0-9`, `.`, `_`, and `-` (for example `auth.jwt-shape` or `pr1-review`).
+- **Claim before working on a task**: call `blackboard_update({ key, action: "claim" })`
+  before starting so peers see who owns it and duplicate work is refused.
+- **Mark done**: set `action: "done"` when finished (or `release` if you step
+  back).
+- **Never remove another agent's open entry**: `remove` is allowed only to the
+  entry's author while `open` or `claimed`, and to any agent once `done`.
+- **No credentials in the board**: the board is plain JSON on disk — never
+  store secrets, tokens, or passwords.
 
 ---
 

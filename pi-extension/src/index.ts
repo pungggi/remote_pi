@@ -44,6 +44,7 @@ import { ext, CTRL_PREFIX } from "./extension-state.js";
 export type { RemoteState, RelayConnectivity } from "./extension-state.js";
 import type { BufferMsg, ExtensionState } from "./extension-state.js";
 import { registerAgentTools } from "./session/tools.js";
+import { registerBlackboardTools } from "./session/blackboard_tools.js";
 import { registerInboxTools } from "./session/inbox_tools.js";
 import {
   NOTICE_MAX_LINES,
@@ -479,6 +480,11 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     getController: () => ext.meshDelivery.find(pi),
     getPeer: () => ext.meshNode?.peer() ?? null,
     receipts: ext.seenReceipts,
+  });
+  // Plan/184 — project blackboard: `blackboard_read` / `blackboard_put` / `blackboard_update`.
+  registerBlackboardTools(pi, {
+    getCwd: () => ext.lastCtx?.cwd ?? process.cwd(),
+    getAddress: () => ext.meshNode?.peer()?.address() ?? null,
   });
 
   // Plan/161 — session-control tools (compact / reset / model / spawn),

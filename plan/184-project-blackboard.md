@@ -148,6 +148,8 @@ notifications on change, a view in the app, expiry of entries.
   plan.
 - **No notification.** An agent learns of a change when it reads, or with
   `sinceRevision` when it polls.
+- **PID reuse on stale locks.** A dead holder whose PID was reused by another
+  live process makes waiters refuse after the lock timeout instead of reaping.
 
 ## Decisions on the open points (approved 2026-12-16)
 
@@ -162,3 +164,24 @@ notifications on change, a view in the app, expiry of entries.
 - A line in the context notice when the board's revision changed since the
   session last read it.
 - A board view in the app.
+
+## Amendments after implementation and review (2026-12-16)
+
+1. **Per-entry `revision` stored next to `version`.** Tracks the board revision of
+   each entry's last change so `sinceRevision` reflects both `put` and `update`
+   transitions (`claim`, `release`, `done`, `reopen`) without conflating them with
+   per-entry `version`.
+2. **Unjoined Pi caller fallback (`<cwd>@<agent_name>`).** Sessions not joined to
+   the mesh derive their caller address instead of refusing, so Pi and AGY can
+   use the board without the mesh as planned.
+3. **`resolveMainRepositoryRoot` export and lazy-boundary assertion.**
+   `actions/git_status.ts` exports `resolveMainRepositoryRoot` so the library
+   reuses `mainRepositoryRoot`, and `entry_lazy.test.ts` asserts no blackboard
+   directory or file is created when the tools are never called.
+4. **Post-review lock, Windows hash, and caller-normalization hardening.** Locks
+   carry a `token` and `pid`; a lock counts as stale only when older than the
+   limit and its PID is not alive, with reaping serialized under a `.reap` lock;
+   both `release()` and the pre-rename write check verify the `token`; the root
+   path is lowercased before SHA-256 hashing on `win32`; and unjoined callers
+   canonicalize `cwd` with `realpathSync.native` and format the address via
+   `sanitizeMeshName` and `composeAddress` to match joined mesh peers.

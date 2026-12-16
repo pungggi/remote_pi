@@ -16,6 +16,14 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Project blackboard for Pi sessions (plan/184 PR1, pi-extension)**:
+  adds a machine-local, per-project shared board (`~/.pi/piper/blackboard/<repo>-<hash>.json`,
+  shared across all worktrees of the main git repository, or per working
+  directory outside git) with locked read-modify-write + atomic rename, 200
+  entries / 4000-char text / 64-char key & topic limits, and three Pi tools
+  (`blackboard_read`, `blackboard_put`, `blackboard_update` for
+  `claim`/`release`/`done`/`reopen`/`remove`). The `agent-network` skill now
+  documents the tools and usage rules.
 - **Priority interrupts for busy Pi and AGY mesh peers (plan/183, PR1+PR2, pi-extension)**:
   urgent `agent_send({ ..., interrupt: true })` messages reach a busy Pi peer
   after its current tool batch and before its next model call, without aborting
