@@ -1,4 +1,5 @@
-# Isolated test of the Strata watch in piper-watchdog.ps1 (plan/185).
+# Isolated test of piper-watchdog.ps1: the Strata watch (plan/185) and the
+# review sweep dispatch (plan/186).
 # Lives next to the script. Run it with the engine of the live watchdog:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File test-piper-watchdog-strata.ps1 -Script .\piper-watchdog.ps1
 #
@@ -27,6 +28,7 @@ $warnings = 0
 function Expect([string]$label, [bool]$cond) { if ($cond) { "  ok   $label" } else { $script:failed += 1; "  FAIL $label" } }
 function Warn([string]$label, [bool]$cond) { if (-not $cond) { $script:warnings += 1; "  WARN $label" } }
 function Count-Starts { if (Test-Path -LiteralPath $marker) { return @(Get-Content -LiteralPath $marker).Count } else { return 0 } }
+function Gh-Calls([string]$pattern) { if (Test-Path -LiteralPath $ghCalls) { return @(Get-Content -LiteralPath $ghCalls | Where-Object { $_ -match $pattern }).Count } else { return 0 } }
 
 # One config line = one replacement, done through a MatchEvaluator so a '$'
 # in the replacement text is never read as a group reference.
@@ -53,6 +55,9 @@ function Make-Copy([string]$name, [hashtable]$cfg, [int]$maxCycles) {
   $t = Set-Cfg $t 'SupProcPattern' "'wd-test-nothing-matches-this'"
   $t = Set-Cfg $t 'HealthUrl' "'http://127.0.0.1:18099/health'"
   $t = Set-Cfg $t 'StaleSec' '999999'
+  # No copy may dispatch the real review sweep; the sweep cases point the
+  # gh path at a fake that only records its arguments.
+  $t = Set-Cfg $t 'SweepEnabled' '$false'
   $t = Set-Cfg $t 'RoomsJson' ("'" + (Join-Path $tmp 'no-rooms.json') + "'")
   $t = Set-Cfg $t 'MaxFail' '1000'
   # The only Strata process a copy may see or kill is the dummy of this test.
@@ -128,6 +133,17 @@ try {
   $sh = New-Object -ComObject WScript.Shell
   $l = $sh.CreateShortcut($lnk); $l.TargetPath = 'C:\Windows\System32\cmd.exe'; $l.Arguments = '/c "' + $startCmd + '"'; $l.WindowStyle = 7; $l.Save()
   $dummyPattern = "'wd-dummy.*--port\s+8080'"
+
+  # Fake gh for the sweep cases (plan/186): it records every call first, then
+  # answers `run list` (completed, or in progress), or fails the dispatch;
+  # nothing is dispatched anywhere.
+  $ghCalls = Join-Path $tmp 'gh-calls.txt'
+  $ghDone = Join-Path $tmp 'gh-done.cmd'
+  [System.IO.File]::WriteAllText($ghDone, "@echo %*>> `"$ghCalls`"`r`n@if `"%1 %2`"==`"run list`" (echo [{`"status`":`"completed`"}]& exit /b 0)`r`n@exit /b 0`r`n")
+  $ghRunning = Join-Path $tmp 'gh-running.cmd'
+  [System.IO.File]::WriteAllText($ghRunning, "@echo %*>> `"$ghCalls`"`r`n@if `"%1 %2`"==`"run list`" (echo [{`"status`":`"in_progress`"}]& exit /b 0)`r`n@exit /b 0`r`n")
+  $ghFail = Join-Path $tmp 'gh-fail.cmd'
+  [System.IO.File]::WriteAllText($ghFail, "@echo %*>> `"$ghCalls`"`r`n@if `"%1 %2`"==`"run list`" (echo [{`"status`":`"completed`"}]& exit /b 0)`r`n@exit /b 1`r`n")
 
   # Nothing runs before the stub answers: without it a copy would judge the
   # real relay (its paths are cut off, but the rule stays).
@@ -267,6 +283,60 @@ try {
   $cLog = Log-Of 'c'
   Expect 'heartbeat shows strata=OK' (@($cLog | Where-Object { $_ -match 'strata=OK' }).Count -ge 1)
   Expect 'nothing is started' ((Count-Starts) -eq $before)
+
+  # --- Case S1: sweep inside the slot, one dispatch per one-minute slice ---
+  'Case S1: sweep inside the slot (always), one dispatch per minute slice'
+  $s1 = Make-Copy 's1' @{ SweepEnabled = '$true'; SweepGhExe = ("'" + $ghDone + "'"); SweepRepo = "'punggistest/none'"; SweepSlotStartUtc = '0'; SweepSlotEndUtc = '0'; SweepEveryMin = '1' } 9
+  Run-Copy 's1' $s1 40
+  $s1Log = Log-Of 's1'
+  $dispatched = @($s1Log | Where-Object { $_ -match 'sweep: dispatched \d\d:\d\d UTC' } | ForEach-Object { [regex]::Match($_, 'dispatched (\d\d:\d\d) UTC').Groups[1].Value })
+  'dispatched at (UTC): ' + ($dispatched -join ', ')
+  Expect 'at least one dispatch went out' ($dispatched.Count -ge 1)
+  Expect 'never two dispatches in the same minute' (@($dispatched | Select-Object -Unique).Count -eq $dispatched.Count)
+  Expect 'each dispatch is one call of the fake gh with workflow run' ((Gh-Calls 'workflow run sweep_run.yml --repo punggistest/none') -eq $dispatched.Count)
+  Expect 'the heartbeat reports sent' (@($s1Log | Where-Object { $_ -match 'sweep=sent' }).Count -ge 1)
+  Warn 'the heartbeat reports done in the same slice' (@($s1Log | Where-Object { $_ -match 'sweep=done' }).Count -ge 1)
+
+  # --- Case S2: a run that is still going blocks the dispatch, across slice boundaries ---
+  'Case S2: previous run still in progress -> no dispatch, also across slice boundaries'
+  $s2 = Make-Copy 's2' @{ SweepEnabled = '$true'; SweepGhExe = ("'" + $ghRunning + "'"); SweepRepo = "'punggistest/none'"; SweepSlotStartUtc = '0'; SweepSlotEndUtc = '0'; SweepEveryMin = '1' } 5
+  $before = Gh-Calls 'workflow run'
+  $asked = Gh-Calls 'run list'
+  Run-Copy 's2' $s2 26
+  $s2Log = Log-Of 's2'
+  Expect 'no dispatch while a run is in progress' ((Gh-Calls 'workflow run') -eq $before)
+  Expect 'the run status was asked in every cycle (at least four)' (((Gh-Calls 'run list') - $asked) -ge 4)
+  Expect 'the heartbeat reports running' (@($s2Log | Where-Object { $_ -match 'sweep=running' }).Count -ge 3)
+
+  # --- Case S3: outside the slot nothing is called ---
+  'Case S3: outside the slot -> gh is not called at all'
+  $hNow = [datetime]::UtcNow.Hour
+  $s3 = Make-Copy 's3' @{ SweepEnabled = '$true'; SweepGhExe = ("'" + $ghDone + "'"); SweepRepo = "'punggistest/none'"; SweepSlotStartUtc = [string](($hNow + 2) % 24); SweepSlotEndUtc = [string](($hNow + 3) % 24); SweepEveryMin = '15' } 3
+  $before = Gh-Calls '.'
+  Run-Copy 's3' $s3 18
+  $s3Log = Log-Of 's3'
+  Expect 'no gh call outside the slot' ((Gh-Calls '.') -eq $before)
+  Expect 'the heartbeat reports idle' (@($s3Log | Where-Object { $_ -match 'sweep=idle' }).Count -ge 1)
+
+  # --- Case S4: gh missing -> no dispatch, attempts counted, logged once ---
+  'Case S4: gh missing -> no dispatch, counted in the heartbeat, logged once'
+  $s4 = Make-Copy 's4' @{ SweepEnabled = '$true'; SweepGhExe = ("'" + (Join-Path $tmp 'no-gh.exe') + "'"); SweepRepo = "'punggistest/none'"; SweepSlotStartUtc = '0'; SweepSlotEndUtc = '0'; SweepEveryMin = '15' } 3
+  $before = Gh-Calls '.'
+  Run-Copy 's4' $s4 18
+  $s4Log = Log-Of 's4'
+  Expect 'no gh call (the path does not exist)' ((Gh-Calls '.') -eq $before)
+  Expect 'the heartbeat counts the attempts (gh?*1, later gh?*2)' ((@($s4Log | Where-Object { $_ -match 'sweep=gh\?\*1' }).Count -ge 1) -and (@($s4Log | Where-Object { $_ -match 'sweep=gh\?\*2' }).Count -ge 1))
+  Expect 'the failure is logged once, for the first attempt' (@($s4Log | Where-Object { $_ -match 'gh run list failed \(1 x' }).Count -eq 1)
+
+  # --- Case S5: a failing dispatch is counted, logged once and retried ---
+  'Case S5: dispatch fails -> counted, logged once, retried in the next cycle'
+  $s5 = Make-Copy 's5' @{ SweepEnabled = '$true'; SweepGhExe = ("'" + $ghFail + "'"); SweepRepo = "'punggistest/none'"; SweepSlotStartUtc = '0'; SweepSlotEndUtc = '0'; SweepEveryMin = '15' } 4
+  $before = Gh-Calls 'workflow run'
+  Run-Copy 's5' $s5 22
+  $s5Log = Log-Of 's5'
+  Expect 'the dispatch is attempted again in the next cycle (at least two calls)' (((Gh-Calls 'workflow run') - $before) -ge 2)
+  Expect 'the heartbeat counts the attempts (FAIL*1, later FAIL*2)' ((@($s5Log | Where-Object { $_ -match 'sweep=FAIL\*1' }).Count -ge 1) -and (@($s5Log | Where-Object { $_ -match 'sweep=FAIL\*2' }).Count -ge 1))
+  Expect 'the failure is logged once, for the first attempt' (@($s5Log | Where-Object { $_ -match 'dispatch FAILED \(1 x' }).Count -eq 1)
 } catch {
   $script:failed += 1
   'TEST ABORTED: ' + $_.Exception.Message

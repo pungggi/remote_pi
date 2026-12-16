@@ -56,6 +56,23 @@
 #   - A watchdog test runs copies under other mutex names with its own
 #     relay and supervisor paths, pipe and process pattern ($SupPipeName,
 #     $SupProcPattern, $MaxCycles).
+#
+# Plan/186 — fourth block: the review sweep of pungggi/ai-review. GitHub
+# delivers the schedule of that repo about once a day at a random hour (its
+# own workflow file lists every earlier remedy that failed), so this watchdog
+# dispatches the sweep itself. Rules:
+#   - Only inside the review slot, $SweepSlotStartUtc to $SweepSlotEndUtc
+#     (UTC hours, end exclusive; start = end means always).
+#   - One dispatch per slice of $SweepEveryMin minutes, so at most four an
+#     hour, never two in the same slice.
+#   - The workflow queues overlapping runs, so a dispatch is skipped while
+#     the previous run has not completed; it is retried in the next cycle.
+#   - A failing gh call is logged and retried in the next cycle, never more
+#     than once per cycle. The heartbeat shows FAIL*n or gh?*n with the
+#     number of attempts in the slice; the log has the first and every
+#     tenth attempt.
+#   - A test copy sets $SweepEnabled = $false, or points $SweepGhExe at a
+#     fake that only records its arguments.
 $ErrorActionPreference = 'Continue'
 
 # ── Config ────────────────────────────────────────────────────────────────
@@ -94,6 +111,15 @@ $SupPipeName       = ''    # '' = remote-pi-supervisor-<user>
 $SupProcPattern    = 'supervisord\.js'
 $MaxCycles         = 0     # 0 = run forever
 $MutexName         = 'Local\PiperWatchdog'
+# Plan/186 — dispatch the review sweep inside the slot (GitHub's own schedule
+# of that repo fires about once a day at a random hour).
+$SweepEnabled       = $true
+$SweepGhExe         = 'C:\Program Files\GitHub CLI\gh.exe'
+$SweepRepo          = 'pungggi/ai-review'
+$SweepWorkflow      = 'sweep_run.yml'
+$SweepSlotStartUtc  = 16    # UTC hour, inclusive
+$SweepSlotEndUtc    = 0     # UTC hour, exclusive; equal to start means always
+$SweepEveryMin      = 15    # one dispatch per slice of this many minutes
 
 function Log([string]$msg) {
   $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
@@ -229,6 +255,36 @@ function Stop-Strata {
       $null = & taskkill.exe /PID $_.ProcessId /T /F 2>&1
     }
 }
+
+# ── Review sweep (plan/186) ───────────────────────────────────────────────
+function Test-SweepSlot([datetime]$utcNow) {
+  $h = $utcNow.Hour
+  if ($SweepSlotStartUtc -lt $SweepSlotEndUtc) {
+    return ($h -ge $SweepSlotStartUtc -and $h -lt $SweepSlotEndUtc)
+  }
+  if ($SweepSlotStartUtc -eq $SweepSlotEndUtc) { return $true }
+  return ($h -ge $SweepSlotStartUtc -or $h -lt $SweepSlotEndUtc)
+}
+function Test-SweepRunning {
+  # $true while the newest run has not completed (the workflow queues
+  # overlaps), $false when a dispatch may go out, $null when gh did not say.
+  try {
+    $json = (& $SweepGhExe run list --repo $SweepRepo --workflow $SweepWorkflow --limit 1 --json status 2>$null | Out-String)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    # No output is not "no run": gh prints [] for an empty list. Anything
+    # else counts as unknown, so a broken gh never passes as a free slot.
+    if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+    $runs = @($json | ConvertFrom-Json)
+    if ($runs.Count -eq 1 -and $runs[0] -and $runs[0].status -ne 'completed') { return $true }
+    return $false
+  } catch { return $null }
+}
+function Start-Sweep {
+  try {
+    & $SweepGhExe workflow run $SweepWorkflow --repo $SweepRepo 2>&1 | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch { return $false }
+}
 function Start-Strata {
   # The owner's shortcut: cmd /k D:\Strata\start-180k.cmd, a visible console
   # in the interactive session this watchdog runs in. Nothing to start when
@@ -249,6 +305,9 @@ $failStrata = 0                     # plan/185 — health fails while the proces
 $lastStrataStart = [datetime]::MinValue
 $strataStarts = 0                    # plan/185 — starts in a row without a healthy answer
 $cycle = 0                           # plan/185 — a test copy stops after $MaxCycles
+$lastSweepSlice = -1                 # plan/186 — the slice of the last dispatch
+$sweepTries = 0                      # plan/186 — failed attempts in the current slice
+$sweepTriesSlice = -1                # plan/186 — the slice those attempts belong to
 Log "watchdog gestartet (pid=$PID; alle ${IntervalSec}s; restart nach $MaxFail fails)"
 
 while ($true) {
@@ -382,12 +441,50 @@ while ($true) {
     }
   }
 
+  # ── Review sweep (plan/186) ──
+  # Inside the slot one dispatch per slice. A run that is still going, or a
+  # gh that did not answer, is retried in the next cycle, not stacked.
+  $sweepTxt = 'off'
+  if ($SweepEnabled) {
+    $sweepTxt = 'idle'
+    $utcNow = [datetime]::UtcNow
+    if (Test-SweepSlot $utcNow) {
+      $slice = [int][math]::Floor(($utcNow.Hour * 60 + $utcNow.Minute) / $SweepEveryMin)
+      if ($slice -ne $lastSweepSlice) {
+        if ($slice -ne $sweepTriesSlice) { $sweepTries = 0; $sweepTriesSlice = $slice }
+        $running = Test-SweepRunning
+        if ($running -eq $true) {
+          $sweepTxt = 'running'
+        } elseif ($null -eq $running) {
+          $sweepTries++
+          $sweepTxt = 'gh?*' + $sweepTries
+          if ($sweepTries -eq 1 -or $sweepTries % 10 -eq 0) {
+            Log "sweep: gh run list failed ($sweepTries x in diesem Slice) -> kein Dispatch (plan/186)"
+          }
+        } elseif (Start-Sweep) {
+          Log ('sweep: dispatched {0} UTC (plan/186)' -f $utcNow.ToString('HH:mm'))
+          $sweepTxt = 'sent'
+          $lastSweepSlice = $slice
+          $sweepTries = 0
+        } else {
+          $sweepTries++
+          $sweepTxt = 'FAIL*' + $sweepTries
+          if ($sweepTries -eq 1 -or $sweepTries % 10 -eq 0) {
+            Log "sweep: dispatch FAILED ($sweepTries x in diesem Slice) -> naechster Zyklus (plan/186)"
+          }
+        }
+      } else {
+        $sweepTxt = 'done'
+      }
+    }
+  }
+
   # ── Heartbeat-Statuszeile ──
   $relayPid = ($proc | Select-Object -First 1).Id
   $devAgeTxt = if ($null -ne $devAge) { '{0:n0}s' -f $devAge } else { 'n/a' }
-  Log ("heartbeat relay={0} pid={1} supervisor={2} device_age={3} strata={4}" -f `
+  Log ("heartbeat relay={0} pid={1} supervisor={2} device_age={3} strata={4} sweep={5}" -f `
     $(if ($relayOk) { 'OK' } else { 'FAIL' }), $relayPid, `
-    $(if ($supOk) { 'OK' } else { 'FAIL' }), $devAgeTxt, $strataTxt)
+    $(if ($supOk) { 'OK' } else { 'FAIL' }), $devAgeTxt, $strataTxt, $sweepTxt)
 
   Start-Sleep -Seconds $IntervalSec
   $cycle++
