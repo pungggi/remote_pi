@@ -5621,10 +5621,7 @@ function _deliverMeshMessageToAgent(
   // interrupts fall through to the ordinary FIFO.
   if (ext.interruptEnabled && isInterruptBody(env.body) && owner.canSteer()) {
     if (owner.steer(env)) {
-      const notify = (ext.lastEventCtx ?? ext.lastCtx)?.ui?.notify;
-      if (typeof notify === "function") {
-        notify(`[remote-pi] Priority message from "${env.from}"`, "info");
-      }
+      _safeNotify(`[remote-pi] Priority message from "${env.from}"`, "info");
       const senderPeer = ext.meshNode;
       if (senderPeer) {
         void senderPeer.send(env.from, steeredReceiptBody(env.id), null).catch((err) => {

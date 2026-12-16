@@ -203,3 +203,27 @@ for AGY targets beyond the inbox order.
 - An abort level ("stop now") if a real case needs it, with its own plan.
 - A visible interrupt line in the app's chat, beyond today's mesh message
   row.
+
+## Amendments after implementation (2026-12-16)
+
+1. **`display: true` kept on steered mesh messages (decision 10).** Decision 10
+   described the custom message as `display: false`, which would trigger
+   `_isPureDataContextMessage` (`index.ts`) and strip any `remote-pi:*`
+   message with `display: false` from LLM context. `meshMessageForAgent(env)`
+   keeps `display: true`, while `_safeNotify` still surfaces a terminal
+   notification alongside the app tool pair.
+2. **Nested `"remote-pi interrupt"` command registration.** Beyond the
+   `interrupt` branch in `dispatchRootCommand` (`main.ts`), `index.ts` also
+   registers `"remote-pi interrupt"` and its argument completions for slash
+   autocomplete (matching plan/159 and plan/180), updating `extension.test.ts`'s
+   command-count assertion from 26 to 27.
+3. **Wrapping of non-object bodies.** When `agent_send` is called with
+   `interrupt: true` and a non-object `body` (such as a string), `withInterruptKey`
+   wraps it as `{ message: body, $rp_interrupt: true }` so the wire marker can
+   travel as a JSON key without mutating caller inputs.
+4. **Isolated live validation setup (step 9).** `run-live-183.mjs` ran two
+   real headless `pi 1.10.0 --mode rpc` processes against a scratch copy of
+   `dist/` with `LOCAL_SESSION_NAME` overridden to a temporary pipe name and a
+   deterministic local OpenAI-completions SSE server, keeping the real host
+   broker pipe untouched and timing deterministic across the multi-tool batch
+   and fourth-interrupt check.

@@ -139,6 +139,37 @@ describe("interrupt with priority — extension integration (plan/183)", () => {
     );
   });
 
+  test("a context whose ui getter throws still sends the $rp_steered receipt", async () => {
+    const h = captureEventHarness();
+    const ctx = { isIdle: () => false, ui: { notify: vi.fn() }, cwd: testHome };
+    shutdowns.push(async () => { await h.handler("session_shutdown")({ type: "session_shutdown" }); });
+
+    h.handler("session_start")({ type: "session_start" }, ctx);
+    h.handler("agent_start")({ type: "agent_start" }, ctx);
+    main._activateMeshDeliveryOwnerForTest(h.pi, ctx);
+
+    const staleCtx = {
+      get ui() {
+        throw new Error("stale session ui");
+      },
+    };
+    ext.lastEventCtx = staleCtx as never;
+    ext.lastCtx = staleCtx as never;
+
+    const meshSend = vi.fn().mockResolvedValue(undefined);
+    ext.meshNode = { send: meshSend, updateMeta: vi.fn() } as never;
+
+    main._deliverMeshMessageToAgentForTest({
+      id: N1,
+      from: "/work/repo@orchestrator",
+      re: null,
+      body: { task: "urgent", $rp_interrupt: true },
+    });
+
+    expect(h.sendMessage).toHaveBeenCalledTimes(1);
+    expect(meshSend).toHaveBeenCalledWith("/work/repo@orchestrator", { $rp_steered: N1 }, null);
+  });
+
   test("interrupts off, non-interrupt body, zero budget, and idle session take the ordinary FIFO path", async () => {
     vi.useFakeTimers();
     const h = captureEventHarness();
