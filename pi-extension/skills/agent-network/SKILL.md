@@ -41,6 +41,8 @@ it.** How a message reaches you depends on your runtime:
   - **Start of turn (`PreInvocation` hook):** when unread messages are waiting
     before a prompt runs, the `PreInvocation` hook injects a
     `📨 [remote-pi mesh]` notification reminding you to call `get_messages()`.
+    It names the senders and previews up to three messages (plan/182), so
+    you can judge urgency before reading.
   - **End of turn (`Stop` hook):** if a message arrives while you are executing a
     turn, the `Stop` hook intercepts `NO_TOOL_CALL` and returns
     `decision: "continue"` so your turn continues automatically.

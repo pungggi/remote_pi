@@ -32,6 +32,11 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     AGY model again) and logs what is wrong with the file. A failing AGY CLI
     no longer degrades without a log line when `list_models()` builds its
     AGY section.
+- **AGY `PreInvocation` nudge with sender and preview (plan/182, PR3, pi-extension)**:
+  a busy AGY agent sees at its next tool boundary who wrote what, so it can
+  judge urgency without a `get_messages` round trip. The nudge lists up to
+  three messages with 300 characters each and stays under 1.2 KB. The `Stop`
+  continuation, the idle wake, and the empty-inbox output are unchanged.
   - **Window labels**: `list_models` output says `[in window 17-01 UTC]` for a
     window that is open right now and `[outside window …]` for a closed one.
 - **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:

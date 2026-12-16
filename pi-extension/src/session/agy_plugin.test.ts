@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -309,6 +309,9 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     expect(preOut.injectSteps).toHaveLength(1);
     expect(preOut.injectSteps?.[0]?.ephemeralMessage).toContain("1 unread mesh message(s)");
     expect(preOut.injectSteps?.[0]?.ephemeralMessage).toContain("get_messages");
+    // Plan/182 — sender and content travel with the nudge: no round trip to judge urgency.
+    expect(preOut.injectSteps?.[0]?.ephemeralMessage).toContain("Preview:");
+    expect(preOut.injectSteps?.[0]?.ephemeralMessage).toContain(`[from ${workspace}@pi]: please review PR`);
     expect(readConversationRecord(convId)?.state).toBe("busy");
 
     // 4. Stop with NO_TOOL_CALL returns decision: "continue" and keeps state "busy"
@@ -319,6 +322,9 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
     }) as { decision?: string; reason?: string };
     expect(stopOut.decision).toBe("continue");
     expect(stopOut.reason).toContain("get_messages");
+    expect(stopOut.reason).toContain("1 unread mesh message(s)");
+    // Plan/182 — the Stop path is unchanged: count and senders, no content.
+    expect(stopOut.reason).not.toContain("Preview:");
     expect(readConversationRecord(convId)?.state).toBe("busy");
 
     // 5. Stop with USER_CANCELLED does not force continue and transitions state to "idle"
@@ -330,6 +336,79 @@ describe("ensureAgyMeshPluginInstalled + mesh_hook.mjs + watcher.mjs", { timeout
       }),
     ).toEqual({});
     expect(readConversationRecord(convId)?.state).toBe("idle");
+  });
+
+  test("PreInvocation nudge carries at most three bounded previews and stays under its size cap (plan/182)", () => {
+    const configDir = join(tempDir, ".gemini", "config");
+    const paths = ensureAgyMeshPluginInstalled({ configDir });
+    const workspace = join(tempDir, "my-repo");
+    const convId = "9d1f0a44-5f6e-4a7b-8c3d-0e1f2a3b4c5d";
+
+    // No CLI flag: the event is inferred from `invocationNum`, as Antigravity sends it.
+    const runPreInvocation = (): string => {
+      const r = spawnSync(process.execPath, [paths.hookScriptPath], {
+        input: JSON.stringify({ conversationId: convId, workspacePaths: [workspace], invocationNum: 2 }),
+        encoding: "utf8",
+        env: { ...process.env, REMOTE_PI_HOME: tempDir },
+      });
+      expect(r.status).toBe(0);
+      const out = JSON.parse(r.stdout.trim()) as { injectSteps?: Array<{ ephemeralMessage: string }> };
+      expect(out.injectSteps).toHaveLength(1);
+      return out.injectSteps?.[0]?.ephemeralMessage ?? "";
+    };
+    const previewLines = (text: string): string[] =>
+      text.split("\n").filter((line) => line.startsWith("[from "));
+
+    // Five unread messages: the nudge shows the first three and stays small.
+    writeInboxState({
+      cwd: workspace,
+      name: "agy",
+      address: `${workspace}@agy`,
+      ppid: process.pid,
+      messages: [1, 2, 3, 4, 5].map((n) => ({
+        id: `m-${n}`,
+        from: `${workspace}@worker${n}`,
+        body: `task number ${n}`,
+        re: null,
+        at: "2026-10-31T18:00:00.000Z",
+      })),
+    });
+    const five = runPreInvocation();
+    expect(five.split("\n")[0]).toBe(
+      `📨 [remote-pi mesh] You have 5 unread mesh message(s) waiting from ` +
+        [1, 2, 3, 4, 5].map((n) => `${workspace}@worker${n}`).join(", ") + ".",
+    );
+    expect(five.split("\n")[1]).toBe("Preview:");
+    expect(previewLines(five)).toEqual([
+      `[from ${workspace}@worker1]: task number 1`,
+      `[from ${workspace}@worker2]: task number 2`,
+      `[from ${workspace}@worker3]: task number 3`,
+    ]);
+    expect(five.endsWith(
+      "Call `get_messages` on the `remote-pi-mesh` MCP server now to read and handle them.",
+    )).toBe(true);
+    expect(five.length).toBeLessThanOrEqual(1_200);
+
+    // A preview longer than the cap is cut with an ellipsis.
+    const inboxDir = join(tempDir, ".pi", "piper", "sessions", "local", "inbox");
+    const inboxFile = readdirSync(inboxDir).find((name) => name.endsWith(".json"))!;
+    const recordPath = join(inboxDir, inboxFile);
+    const record = JSON.parse(readFileSync(recordPath, "utf8")) as {
+      preview: Array<{ bodyPreview: string }>;
+    };
+    record.preview[0]!.bodyPreview = "x".repeat(500);
+    writeFileSync(recordPath, JSON.stringify(record), "utf8");
+    const cutLine = previewLines(runPreInvocation())[0]!;
+    expect(cutLine.endsWith(`${"x".repeat(299)}…`)).toBe(true);
+    expect(cutLine.length).toBe(`[from ${workspace}@worker1]: `.length + 300);
+
+    // A record without previews gives the plain nudge.
+    record.preview = [];
+    writeFileSync(recordPath, JSON.stringify(record), "utf8");
+    const plain = runPreInvocation();
+    expect(plain).not.toContain("Preview:");
+    expect(plain).toContain("5 unread mesh message(s)");
+    expect(plain).toContain("get_messages");
   });
 
   test("shell-wrapped mesh_hook.mjs records session host PID (not transient shell PID) even before MCP inbox exists", () => {

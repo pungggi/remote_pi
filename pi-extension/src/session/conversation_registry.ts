@@ -373,6 +373,10 @@ export function markConversationWoken(
 /**
  * Formats the prompt injected via `agentapi send-message` when waking an idle
  * Antigravity conversation.
+ *
+ * Plan/182 — the `PreInvocation` nudge in
+ * `agy-plugin/scripts/mesh_hook.mjs` mirrors the preview lines below (it is a
+ * standalone script without imports): keep both in step by hand.
  */
 export function buildWakeNotificationMessage(
   inbox: Pick<InboxStateRecord, "unreadCount" | "preview">,
