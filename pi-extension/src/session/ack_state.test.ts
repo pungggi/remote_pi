@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { describePeerLoad } from "./ack_state.js";
+import { describePeerLoad, describeReceived, rawPresence } from "./ack_state.js";
 
 const NOW = 1_000_000_000_000;
 const MINUTE = 60_000;
@@ -26,9 +26,12 @@ describe("describePeerLoad (plan/182 PR2)", () => {
       .toBe("peer busy since 0 s, 1 queued ahead of yours");
   });
 
-  test("idle with nothing queued has nothing to add (the bare text)", () => {
-    expect(describePeerLoad({ busy: false, queue: 0 }, NOW)).toBeNull();
-    expect(describePeerLoad({ busy: false }, NOW)).toBeNull();
+  test("idle with nothing queued says so out loud: the bare text could not be told from unknown", () => {
+    expect(describePeerLoad({ busy: false, queue: 0 }, NOW)).toEqual({
+      known: true,
+      text: "peer idle, nothing queued ahead of yours",
+    });
+    expect(describePeerLoad({ busy: false }, NOW)).toEqual({ known: true, text: "peer idle" });
   });
 
   test("idle with messages still queued says how many", () => {
@@ -48,5 +51,32 @@ describe("describePeerLoad (plan/182 PR2)", () => {
       text: "busy state unknown, 2 queued ahead of yours",
     });
     expect(describePeerLoad({ queue: 0 }, NOW)).toEqual({ known: false, text: "busy state unknown" });
+  });
+});
+
+describe("rawPresence and describeReceived (plan/182, ACK text)", () => {
+  test("raw fields exactly as delivered, only the ones present", () => {
+    expect(rawPresence({ busy: true, busy_since: NOW - 4 * MINUTE, queue: 2 }))
+      .toBe(" [busy=true busy_since=999999760000 queue=2]");
+    expect(rawPresence({ busy: false, queue: 0 })).toBe(" [busy=false queue=0]");
+    expect(rawPresence({ queue: 2 })).toBe(" [queue=2]");
+    expect(rawPresence({})).toBe("");
+  });
+
+  test("a malformed value is left out instead of printed", () => {
+    expect(rawPresence({ busy: true, busy_since: Number.NaN, queue: Number.POSITIVE_INFINITY }))
+      .toBe(" [busy=true]");
+  });
+
+  test("the Pi text: load sentence or bare sentence with a caveat, then the raw fields", () => {
+    const bare = 'Delivered to "backend" — handed to the peer\'s inbox; a busy Pi peer reads it when its current turn ends.';
+    const delivered = 'Delivered to "backend"';
+    expect(describeReceived({ busy: true, busy_since: NOW - 4 * MINUTE, queue: 2 }, delivered, bare, NOW))
+      .toBe('Delivered to "backend" — peer busy since 4 min, 2 queued ahead of yours. [busy=true busy_since=999999760000 queue=2]');
+    expect(describeReceived({ busy: false, queue: 0 }, delivered, bare, NOW))
+      .toBe('Delivered to "backend" — peer idle, nothing queued ahead of yours. [busy=false queue=0]');
+    expect(describeReceived({ queue: 2 }, delivered, bare, NOW))
+      .toBe(`${bare} (busy state unknown, 2 queued ahead of yours) [queue=2]`);
+    expect(describeReceived({}, delivered, bare, NOW)).toBe(`${bare} (busy state unknown)`);
   });
 });

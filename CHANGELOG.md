@@ -92,6 +92,16 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   button. Outage window for the incident class: hours → minutes (replays:
   ≈41 s ping bounce, ≈105 s wedged-supervisor restart).
 
+### Changed
+
+- **`agent_send` ACK text names the idle case and ends with the raw fields**
+  (plan/182 follow-up, pi-extension). An idle target with an empty inbox now
+  reads `peer idle, nothing queued ahead of yours` instead of the bare
+  delivered text, which a model could not tell from a target that reports
+  nothing. Every ACK that carries presence ends with the raw fields, for
+  example `[busy=true busy_since=1734000000000 queue=2]`, listing only the
+  fields present. The Pi tool and the MCP tool give the same words.
+
 ### Fixed
 
 - **Relay: a cross-PC unicast goes to the connection that owns the target**

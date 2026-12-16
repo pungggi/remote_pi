@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const jsonSchema = (s: object) => s as unknown as never;
 import type { TransportErrorReason } from "./envelope.js";
 import { describeUnconfirmedDenial } from "./ack_policy.js";
-import { describePeerLoad } from "./ack_state.js";
+import { describeReceived } from "./ack_state.js";
 import type { AckAnswer, AckResult, SessionPeer } from "./peer.js";
 import type { DelegationTracker } from "./delegations.js";
 
@@ -126,9 +126,11 @@ export function registerAgentTools(
       "broker confirmed the address; cross-PC this is final only after a " +
       "short grace, and `details.answers` names who denied), `timeout` (no ACK in 5s — peer offline / transport error), " +
       "`sent` (broadcast/multicast — no ACK semantics). On `received` the text " +
-      "also says whether the target is busy and how many messages wait ahead of " +
-      "yours (`details.busy`, `details.busy_since`, `details.queue`; absent = " +
-      "the target does not report it). Use `re` to mark this " +
+      "says whether the target is idle or busy and how many messages wait ahead " +
+      "of yours, and ends with the raw fields, for example " +
+      "`[busy=true busy_since=1734000000000 queue=2]`; absent fields mean the " +
+      "target does not report them (also in `details.busy`, `details.busy_since`, " +
+      "`details.queue`). Use `re` to mark this " +
       "message as a reply to an incoming envelope's `id` (correlation only).",
     promptSnippet:
       "agent_send({to, body, re?}): unicast → returns {status: received|denied|timeout} (received = handed to the peer's inbox, not read; the text and details.busy/busy_since/queue say if the peer is busy and how many messages wait ahead of yours; delivery is reliable; no retry-on-busy). Broadcast/multicast → fire-and-forget ({status:'sent'}).",
@@ -360,17 +362,12 @@ export function registerAgentTools(
 
 /**
  * Plan/182 — `received` plus what the ACK says about the target. Idle with an
- * empty inbox keeps the text this tool always had; a target that published
- * nothing gets a caveat; the rest replaces the generic sentence, because the
- * ACK now knows more than "handed to the peer's inbox".
+ * empty inbox is said out loud, a target that published nothing gets a
+ * caveat, and the raw fields follow for a model that wants the numbers.
  */
 function _formatReceived(to: string, ack: AckResult, reSuffix: string): string {
   const bare = `Delivered to "${to}"${reSuffix} — handed to the peer's inbox; a busy Pi peer reads it when its current turn ends.`;
-  const load = describePeerLoad(ack);
-  if (!load) return bare;
-  return load.known
-    ? `Delivered to "${to}"${reSuffix} — ${load.text}.`
-    : `${bare} (${load.text})`;
+  return describeReceived(ack, `Delivered to "${to}"${reSuffix}`, bare);
 }
 
 function _formatAck(to: string, ack: AckResult, re: string | null | undefined): string {

@@ -29,15 +29,20 @@ function queuedAhead(queue: number): string {
   return `${queue} queued ahead of yours`;
 }
 
+/** `nothing queued ahead of yours` when the target said `0`; null when it said nothing. */
+function nothingOrUnknown(queue: number | undefined): string | null {
+  return queue === 0 ? "nothing queued ahead of yours" : null;
+}
+
 /**
- * What to tell the sender about a delivered message, or `null` when there is
- * nothing to add: the target is idle and nothing waits, the case the bare
- * text has always covered.
+ * What to tell the sender about a delivered message. Never null: an idle
+ * target with an empty inbox is said out loud, because the bare text cannot be
+ * told apart from a target that published nothing.
  */
 export function describePeerLoad(
   ack: AckPresence,
   now: number = Date.now(),
-): PeerLoadNote | null {
+): PeerLoadNote {
   const waiting = ack.queue !== undefined && ack.queue > 0 ? queuedAhead(ack.queue) : null;
 
   if (ack.busy === true) {
@@ -46,14 +51,52 @@ export function describePeerLoad(
       : "peer busy";
     // A busy peer with an empty inbox still reads this one only after its
     // turn, so the empty queue is part of the answer rather than silence.
-    const ahead = waiting ?? (ack.queue === 0 ? "nothing queued ahead of yours" : null);
+    const ahead = waiting ?? nothingOrUnknown(ack.queue);
     return { known: true, text: ahead ? `${since}, ${ahead}` : since };
   }
   if (ack.busy === false) {
-    return waiting ? { known: true, text: `peer idle, ${waiting}` } : null;
+    const ahead = waiting ?? nothingOrUnknown(ack.queue);
+    return { known: true, text: ahead ? `peer idle, ${ahead}` : "peer idle" };
   }
   return {
     known: false,
     text: waiting ? `${BUSY_STATE_UNKNOWN}, ${waiting}` : BUSY_STATE_UNKNOWN,
   };
+}
+
+/**
+ * The ACK's presence fields exactly as delivered, for a model that wants the
+ * numbers and not the phrase: ` [busy=true busy_since=1734000000000 queue=2]`.
+ * Only fields the ACK carried are listed; empty when it carried none.
+ */
+export function rawPresence(ack: AckPresence): string {
+  const parts: string[] = [];
+  if (typeof ack.busy === "boolean") parts.push(`busy=${ack.busy}`);
+  if (typeof ack.busy_since === "number" && Number.isFinite(ack.busy_since)) {
+    parts.push(`busy_since=${ack.busy_since}`);
+  }
+  if (typeof ack.queue === "number" && Number.isFinite(ack.queue)) {
+    parts.push(`queue=${ack.queue}`);
+  }
+  return parts.length > 0 ? ` [${parts.join(" ")}]` : "";
+}
+
+/**
+ * The complete `received` text of `agent_send`, the same for the Pi tool and
+ * the MCP tool: the load sentence, or the tool's generic sentence plus a
+ * caveat when the target published nothing, then the raw fields.
+ *
+ * @param delivered `Delivered to <target>` in the tool's own quoting, with any
+ *   suffix such as ` (re=…)`.
+ * @param bare the generic sentence the tool returns without presence.
+ */
+export function describeReceived(
+  ack: AckPresence,
+  delivered: string,
+  bare: string,
+  now: number = Date.now(),
+): string {
+  const load = describePeerLoad(ack, now);
+  const head = load.known ? `${delivered} — ${load.text}.` : `${bare} (${load.text})`;
+  return head + rawPresence(ack);
 }
