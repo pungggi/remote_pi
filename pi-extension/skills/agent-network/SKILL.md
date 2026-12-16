@@ -13,12 +13,13 @@ send you messages, and you can send messages to them.
 Read this to the end before acting. The protocol is **event-driven**, not
 request/reply. Getting the receive model wrong leaves coordination broken.
 
-**Your tools:** `list_peers` and `agent_send` always, plus the session-control
-set (`session_compact`, `session_reset`, `model_set`, `list_models`,
-`spawn_worktree`). On Antigravity (`agy`) and Claude (MCP), you also have
-`get_messages`, `wait_for_message`, and `mesh_status` (a Pi agent receives
-messages directly into its turn instead — see below). On MCP runtimes the
-session-control tools take a REQUIRED `target` address (you have no Pi
+**Your tools:** `list_peers`, `agent_send`, the project blackboard set
+(`blackboard_read`, `blackboard_put`, `blackboard_update`), and the
+session-control set (`session_compact`, `session_reset`, `model_set`,
+`list_models`, `spawn_worktree`). On Antigravity (`agy`) and Claude (MCP), you
+also have `get_messages`, `wait_for_message`, and `mesh_status` (a Pi agent
+receives messages directly into its turn instead — see below). On MCP runtimes
+the session-control tools take a REQUIRED `target` address (you have no Pi
 session of your own).
 
 ---
@@ -253,10 +254,12 @@ was shown ends.
 
 ## Project blackboard
 
-Agents working in the same repository (including across linked worktrees on this
-machine) share one plain-JSON blackboard under `~/.pi/piper/blackboard/` (outside
-git, one board per working directory). Nothing expires silently, and the file is
-touched only when a tool is called.
+Pi sessions and MCP peers (`agy` and Claude via `remote-pi-mesh`) working in
+the same repository (including across linked worktrees on this machine) share
+one plain-JSON blackboard under `~/.pi/piper/blackboard/` (outside git, one board
+per working directory). Both runtimes expose the same three tools with
+identical parameters, output, and `<cwd>@<name>` caller identity. Nothing
+expires silently, and the file is touched only when a tool is called.
 
 | Tool | Does |
 |---|---|

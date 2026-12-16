@@ -55,6 +55,12 @@ import { classifyInboundEnvelope, toConversationalMessage } from "./inbound.js";
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
 import { resolveRelayUrl } from "../config.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
+import { composeAddress, sanitizeMeshName } from "../session/broker.js";
+import {
+  BLACKBOARD_TOOL_METADATA,
+  createBlackboardToolHandlers,
+  type BlackboardToolDeps,
+} from "../session/blackboard_tools.js";
 import { formatModelsCatalog, type FormattableModel } from "../session/control_tools.js";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -107,13 +113,6 @@ const { url: relayUrl } = resolveRelayUrl();
 function logErr(msg: string): void {
   process.stderr.write(`[remote-pi-mesh ${isoNow()}] ${msg}\n`);
 }
-
-process.on("unhandledRejection", (reason) => {
-  logErr(`unhandledRejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`);
-});
-process.on("uncaughtException", (err) => {
-  logErr(`uncaughtException: ${err.stack ?? err.message}`);
-});
 
 // ── Incoming message buffer + state file sync ─────────────────────────────────
 
@@ -242,6 +241,7 @@ const mcp = new McpServer(
       "Use agent_send to send messages — pass the exact address returned by list_peers (form `<cwd>@<name>`, `<pc>:` prefix cross-PC) VERBATIM; never build one by hand.",
       "Use wait_for_message when you have sent a request to another agent and want to block until their reply arrives.",
       "Use the session-control tools (session_compact, session_reset, session_shutdown, model_set, list_models, spawn_worktree) to manage a Pi peer's session by address — every one takes a required `target`.",
+      "Use blackboard_read, blackboard_put, and blackboard_update for shared project notes and tasks (claim before working, mark done when finished; never store credentials).",
       'Use "broadcast" as the target to send to all peers in your folder (cwd) at once.',
       "Follow the agent-network protocol for ACK statuses, replies via re, `<cwd>@<name>` addresses, and cross-PC `<pc>:` prefixes.",
     ].join("\n"),
@@ -575,6 +575,70 @@ mcp.registerTool("spawn_worktree", {
   });
 });
 
+// ── Plan/184 PR2 — project blackboard tools ──────────────────────────────────
+
+export function registerBlackboardMcpTools(server: McpServer, deps: BlackboardToolDeps): void {
+  const meta = BLACKBOARD_TOOL_METADATA;
+  const handlers = createBlackboardToolHandlers(deps);
+
+  server.registerTool(
+    meta.read.name,
+    {
+      description: meta.read.description,
+      inputSchema: {
+        key: z.string().optional().describe(meta.read.fields.key),
+        sinceRevision: z.number().int().min(0).optional().describe(meta.read.fields.sinceRevision),
+        state: z.enum(["open", "claimed", "done"]).optional().describe(meta.read.fields.state),
+        topic: z.string().optional().describe(meta.read.fields.topic),
+      },
+    },
+    async (args) => {
+      const res = await handlers.read(args);
+      return { content: res.content, ...(res.details.ok ? {} : { isError: true }) };
+    },
+  );
+
+  server.registerTool(
+    meta.put.name,
+    {
+      description: meta.put.description,
+      inputSchema: {
+        key: z.string().describe(meta.put.fields.key),
+        text: z.string().describe(meta.put.fields.text),
+        topic: z.string().optional().describe(meta.put.fields.topic),
+        expectedVersion: z.number().int().min(1).optional().describe(meta.put.fields.expectedVersion),
+      },
+    },
+    async (args) => {
+      const res = await handlers.put(args);
+      return { content: res.content, ...(res.details.ok ? {} : { isError: true }) };
+    },
+  );
+
+  server.registerTool(
+    meta.update.name,
+    {
+      description: meta.update.description,
+      inputSchema: {
+        key: z.string().describe(meta.update.fields.key),
+        action: z
+          .enum(["claim", "release", "done", "reopen", "remove"])
+          .describe(meta.update.fields.action),
+      },
+    },
+    async (args) => {
+      const res = await handlers.update(args);
+      return { content: res.content, ...(res.details.ok ? {} : { isError: true }) };
+    },
+  );
+}
+
+registerBlackboardMcpTools(mcp, {
+  getCwd: () => _canonCwd,
+  getAddress: () =>
+    _mesh?.address() ?? composeAddress({ cwd: _canonCwd, name: sanitizeMeshName(_lockedAgentName) }),
+});
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 function isoNow(): string {
@@ -807,7 +871,25 @@ function shutdown(): void {
     .finally(() => process.exit(0));
 }
 
-main().catch((err: unknown) => {
-  process.stderr.write(`[remote-pi-mesh] fatal: ${String(err)}\n`);
-  process.exit(1);
-});
+function isDirectRun(): boolean {
+  try {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  process.on("unhandledRejection", (reason) => {
+    logErr(`unhandledRejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`);
+  });
+  process.on("uncaughtException", (err) => {
+    logErr(`uncaughtException: ${err.stack ?? err.message}`);
+  });
+  main().catch((err: unknown) => {
+    process.stderr.write(`[remote-pi-mesh] fatal: ${String(err)}\n`);
+    process.exit(1);
+  });
+}

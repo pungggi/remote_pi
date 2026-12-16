@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
+import { registerBlackboardTools } from "../session/blackboard_tools.js";
 import { MeshInbox, formatIncomingMessages, type InboxMessageLike } from "./inbox_state.js";
+import { registerBlackboardMcpTools } from "./mesh_server.js";
 
 function sampleMsg(overrides: Partial<InboxMessageLike> = {}): InboxMessageLike {
   return {
@@ -126,5 +133,230 @@ describe("MeshInbox", () => {
     expect(text).toContain("from=/repo@pi re=r0");
     expect(text).toContain("id=m1");
     expect(text).toContain('"hello": "agy"');
+  });
+});
+
+describe("mesh_server blackboard tools (plan/184 PR2)", () => {
+  const dirs: string[] = [];
+  const cleanups: Array<() => Promise<void>> = [];
+
+  function makeDir(prefix = "rp-mcp-bb-"): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    dirs.push(dir);
+    return dir;
+  }
+
+  async function startMcpBlackboardClient(opts: {
+    cwd: string;
+    address: string;
+    env: NodeJS.ProcessEnv;
+    resolveGitRoot?: (cwd: string) => Promise<string | null>;
+  }) {
+    const server = new McpServer({ name: "remote-pi-mesh-test", version: "0.0.0" });
+    registerBlackboardMcpTools(server, {
+      getCwd: () => opts.cwd,
+      getAddress: () => opts.address,
+      env: opts.env,
+      resolveGitRoot: opts.resolveGitRoot,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    cleanups.push(async () => {
+      await client.close();
+      await server.close();
+    });
+    return {
+      client,
+      async call(name: "blackboard_read" | "blackboard_put" | "blackboard_update", args: Record<string, unknown> = {}) {
+        const res = await client.callTool({ name, arguments: args });
+        const content = (res.content ?? []) as Array<{ type: string; text?: string }>;
+        return {
+          text: content.map((c) => c.text ?? "").join("\n"),
+          isError: res.isError === true,
+        };
+      },
+    };
+  }
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+    while (dirs.length > 0) {
+      rmSync(dirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  test("registers blackboard_read, blackboard_put, blackboard_update and executes every operation and refusal", async () => {
+    const home = makeDir("rp-mcp-bb-home-");
+    const repo = makeDir("rp-mcp-bb-repo-");
+    const env = { ...process.env, REMOTE_PI_HOME: home };
+    const agyAddress = `${repo}@agy`;
+    const otherAddress = `${repo}@worker`;
+
+    const mcpAgy = await startMcpBlackboardClient({
+      cwd: repo,
+      address: agyAddress,
+      env,
+      resolveGitRoot: async () => repo,
+    });
+    const mcpOther = await startMcpBlackboardClient({
+      cwd: repo,
+      address: otherAddress,
+      env,
+      resolveGitRoot: async () => repo,
+    });
+
+    const { tools } = await mcpAgy.client.listTools();
+    const names = tools.map((t) => t.name).sort();
+    expect(names).toEqual(["blackboard_put", "blackboard_read", "blackboard_update"]);
+
+    // Empty read
+    const empty = await mcpAgy.call("blackboard_read");
+    expect(empty.isError).toBe(false);
+    expect(empty.text).toBe("Blackboard is empty (revision 0).");
+
+    // Put (create + update + stale expectedVersion refusal)
+    const created = await mcpAgy.call("blackboard_put", {
+      key: "api-contract",
+      text: "POST /login returns JWT",
+      topic: "auth",
+    });
+    expect(created.isError).toBe(false);
+    expect(created.text).toContain('Created "api-contract" (v1, rev 1, state=open, topic=auth)');
+
+    const stalePut = await mcpAgy.call("blackboard_put", {
+      key: "api-contract",
+      text: "stale",
+      expectedVersion: 99,
+    });
+    expect(stalePut.isError).toBe(true);
+    expect(stalePut.text).toContain("current version is 1");
+
+    const updatedPut = await mcpAgy.call("blackboard_put", {
+      key: "api-contract",
+      text: "POST /login returns JWT + refresh",
+      expectedVersion: 1,
+    });
+    expect(updatedPut.isError).toBe(false);
+    expect(updatedPut.text).toContain('Updated "api-contract" (v2, rev 2, state=open, topic=auth)');
+
+    // Read single & list
+    const single = await mcpAgy.call("blackboard_read", { key: "api-contract" });
+    expect(single.isError).toBe(false);
+    expect(single.text).toContain("POST /login returns JWT + refresh");
+
+    const list = await mcpAgy.call("blackboard_read", { topic: "auth", sinceRevision: 1 });
+    expect(list.isError).toBe(false);
+    expect(list.text).toContain("api-contract");
+
+    // Claim + refusal when held by another address + release + done + reopen
+    const claimAgy = await mcpAgy.call("blackboard_update", { key: "api-contract", action: "claim" });
+    expect(claimAgy.isError).toBe(false);
+    expect(claimAgy.text).toContain(`Claimed "api-contract" by ${agyAddress}`);
+
+    const claimOther = await mcpOther.call("blackboard_update", { key: "api-contract", action: "claim" });
+    expect(claimOther.isError).toBe(true);
+    expect(claimOther.text).toContain(agyAddress);
+
+    // Non-author cannot remove open/claimed entry
+    const removeByOther = await mcpOther.call("blackboard_update", { key: "api-contract", action: "remove" });
+    expect(removeByOther.isError).toBe(true);
+    expect(removeByOther.text).toContain(agyAddress);
+
+    const released = await mcpAgy.call("blackboard_update", { key: "api-contract", action: "release" });
+    expect(released.isError).toBe(false);
+    expect(released.text).toContain('Released "api-contract" (state=open');
+
+    const done = await mcpOther.call("blackboard_update", { key: "api-contract", action: "done" });
+    expect(done.isError).toBe(false);
+    expect(done.text).toContain('Marked "api-contract" done');
+
+    const reopened = await mcpOther.call("blackboard_update", { key: "api-contract", action: "reopen" });
+    expect(reopened.isError).toBe(false);
+    expect(reopened.text).toContain('Reopened "api-contract" (state=open');
+
+    // Mark done, then anyone (non-author) can remove it
+    await mcpOther.call("blackboard_update", { key: "api-contract", action: "done" });
+    const removedByOther = await mcpOther.call("blackboard_update", { key: "api-contract", action: "remove" });
+    expect(removedByOther.isError).toBe(false);
+    expect(removedByOther.text).toContain('Removed "api-contract"');
+  });
+
+  test("Pi and AGY agents in worktrees of one repository share the same board and produce identical text output", async () => {
+    const sandbox = makeDir("rp-mcp-pi-shared-");
+    const home = join(sandbox, "home");
+    const mainRepo = join(sandbox, "repo");
+    const piWorktree = join(sandbox, "repo-wt-pi");
+    const env = { ...process.env, REMOTE_PI_HOME: home };
+
+    mkdirSync(mainRepo, { recursive: true });
+    const runGit = (args: string[]) =>
+      execFileSync("git", args, { cwd: mainRepo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    runGit(["init"]);
+    runGit(["config", "user.email", "test@example.com"]);
+    runGit(["config", "user.name", "Test"]);
+    writeFileSync(join(mainRepo, "README.md"), "# shared\n", "utf8");
+    runGit(["add", "README.md"]);
+    runGit(["commit", "-m", "init"]);
+    runGit(["worktree", "add", "-b", "feat/pi-wt", piWorktree]);
+
+    // Pi side (in linked worktree)
+    const piTools = new Map<string, ToolDefinition>();
+    const pi = {
+      registerTool: (tool: ToolDefinition) => {
+        piTools.set(tool.name, tool);
+      },
+    } as unknown as ExtensionAPI;
+    const piAddress = `${piWorktree}@pi-worker`;
+    registerBlackboardTools(pi, {
+      getCwd: () => piWorktree,
+      getAddress: () => piAddress,
+      env,
+    });
+    const callPi = async (
+      name: "blackboard_read" | "blackboard_put" | "blackboard_update",
+      params: Record<string, unknown> = {},
+    ) => {
+      const tool = piTools.get(name)! as ToolDefinition<Record<string, never>, unknown>;
+      const res = (await tool.execute("tc_shared", params as never, undefined, undefined, { cwd: piWorktree } as never)) as {
+        content: Array<{ type: string; text?: string }>;
+      };
+      return res.content.map((c) => c.text ?? "").join("\n");
+    };
+
+    // AGY MCP side (in main repo)
+    const agyAddress = `${mainRepo}@agy`;
+    const mcpAgy = await startMcpBlackboardClient({ cwd: mainRepo, address: agyAddress, env });
+
+    // 1. Pi creates a task; AGY reads it with identical formatting.
+    const piPutText = await callPi("blackboard_put", {
+      key: "review-pr2",
+      text: "Check shared formatter output",
+      topic: "pr2",
+    });
+    expect(piPutText).toContain('Created "review-pr2"');
+
+    const agyList = await mcpAgy.call("blackboard_read", { sinceRevision: 0 });
+    const piList = await callPi("blackboard_read", { sinceRevision: 0 });
+    expect(agyList.text).toBe(piList);
+    expect(agyList.text).toContain("review-pr2");
+    expect(agyList.text).toContain(`author=${piAddress}`);
+
+    // 2. AGY claims and marks it done; Pi sees the state and claims/reads identically.
+    const agyClaim = await mcpAgy.call("blackboard_update", { key: "review-pr2", action: "claim" });
+    expect(agyClaim.text).toBe(`Claimed "review-pr2" by ${agyAddress} (v1, rev 2).`);
+
+    // Pi cannot steal AGY's claim.
+    const piClaimRefused = await callPi("blackboard_update", { key: "review-pr2", action: "claim" });
+    expect(piClaimRefused).toContain(agyAddress);
+
+    await mcpAgy.call("blackboard_update", { key: "review-pr2", action: "done" });
+    const piSingle = await callPi("blackboard_read", { key: "review-pr2" });
+    const agySingle = await mcpAgy.call("blackboard_read", { key: "review-pr2" });
+    expect(piSingle).toBe(agySingle.text);
+    expect(piSingle).toContain("state: done");
+    expect(piSingle).toContain(`assignee: ${agyAddress}`);
   });
 });
