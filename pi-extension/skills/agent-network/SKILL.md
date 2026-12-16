@@ -195,9 +195,10 @@ carries no special delivery semantics.
   ends. From plan/182 on, a busy Pi peer sees an inbox notice on each further
   model call and may read one message early with `mesh_inbox_take`. Taking a
   message sends you a `seen` receipt.
-- **AGY peer**: nudged at its next tool boundary with the count, the
-  senders, and a preview of up to three messages (plan/182). It reads with
-  `get_messages`.
+- **AGY peer**: nudged at its next hook with the count, the senders, and a
+  preview of up to three messages (plan/182), listing urgent (`interrupt: true`)
+  messages first and starting the nudge with `URGENT` when the lead message is
+  urgent (plan/183). It reads with `get_messages`.
 - **Other MCP peers**: notified by their runtime's channel. They read with
   `get_messages` or `wait_for_message`.
 
@@ -236,6 +237,13 @@ When a correction cannot wait for a busy Pi peer's turn to end, pass
   steer call succeeded. Shown in `mesh_inbox_peek` and the inbox notice line
   next to `seen` receipts. Informational only: never starts a turn or settles
   a delegation.
+- **MCP / AGY limits (plan/183 PR2):** MCP `agent_send` accepts the same
+  `interrupt: true` boolean on unicast sends (ignored on broadcast). When the
+  target is AGY, an urgent message **cannot preempt or steer a running turn**
+  and sends no `$rp_steered` receipt: it takes effect at AGY's next hook by
+  ordering urgent messages before ordinary unread ones in `get_messages`,
+  `wait_for_message`, and sidecar previews, and by starting the `PreInvocation`
+  nudge with `URGENT` naming the urgent message first.
 
 ### Reading your own inbox mid-turn (Pi peers)
 
