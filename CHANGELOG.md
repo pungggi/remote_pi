@@ -16,6 +16,12 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Exit trace for AGY sessions** (plan/187, pi-extension). Every removed
+  conversation registry record writes one JSON line to `agy-registry.log`
+  under `.pi/piper` of the home directory: `pruned-dead` when the process
+  was no longer alive, `removed-on-shutdown` when the host exited. A line
+  carries the process, the conversation, its last sign of life and the
+  moment the record went. Before, a session that ended left no trace.
 - **Watchdog dispatches the review sweep inside the slot** (plan/186,
   pi-extension script). GitHub delivers the schedule of `pungggi/ai-review`
   about once a day at a random hour, so `piper-watchdog.ps1` now dispatches
