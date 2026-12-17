@@ -1,15 +1,23 @@
 /**
- * Footer renderer for the Pi TUI. Three status slots + window title.
+ * Footer renderer for the Pi TUI. Four status slots + window title.
  *
  * Slot keys (intentionally namespaced so other extensions don't collide):
- *   - remote-pi:session   — current local session + peer count
- *   - remote-pi:relay     — relay state (off / on / paired)
+ *   - remote-pi:headless    — active headless workers / daemon errors / delegations (plan/180)
+ *   - remote-pi:session     — current local session + peer count
+ *   - remote-pi:relay       — relay state (off / on / paired)
  *   - remote-pi:peer-active — active mobile device, if paired
  */
+import type { HeadlessFooterBadge } from "./mesh_snapshot.js";
+
+export interface FooterTheme {
+  fg(color: "error" | "warning" | "accent" | "success" | "muted" | "dim", text: string): string;
+}
+
 export interface FooterContext {
   ui: {
     setStatus(key: string, value: string | undefined): void;
     setTitle(title: string): void;
+    theme?: FooterTheme;
   };
 }
 
@@ -29,13 +37,24 @@ export interface FooterState {
   /** Assigned agent name in the current session. Becomes the title prefix
    *  (e.g. "backend · foo · relay") when set. Falls back to "Pi" otherwise. */
   agentName?: string;
+  /** Plan/180 — active headless sessions / delegations badge. Undefined clears the slot. */
+  headlessBadge?: HeadlessFooterBadge;
 }
 
+const K_HEADLESS = "remote-pi:headless";
 const K_SESSION = "remote-pi:session";
 const K_RELAY = "remote-pi:relay";
 const K_PEER = "remote-pi:peer-active";
 
 export function updateFooter(ctx: FooterContext, state: FooterState): void {
+  if (state.headlessBadge) {
+    const { text, tone } = state.headlessBadge;
+    const styled = ctx.ui.theme ? ctx.ui.theme.fg(tone, text) : text;
+    ctx.ui.setStatus(K_HEADLESS, styled);
+  } else {
+    ctx.ui.setStatus(K_HEADLESS, undefined);
+  }
+
   if (state.session) {
     const count = state.peerCount ?? 0;
     ctx.ui.setStatus(K_SESSION, `📡 ${state.session} (${count})`);

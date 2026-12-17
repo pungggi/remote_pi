@@ -3,11 +3,24 @@ import 'package:app/ui/doc_viewer/html_viewer.dart';
 import 'package:app/ui/doc_viewer/markdown_viewer.dart';
 import 'package:app/ui/doc_viewer/mermaid_viewer.dart';
 import 'package:app/ui/doc_viewer/pdf_viewer.dart';
+import 'package:app/ui/doc_viewer/tab_viewer.dart';
 import 'package:app/ui/doc_viewer/text_viewer.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
+
+/// plan/179 — save/share name for a TAB push: the fetched bytes are HTML
+/// even though the announced name keeps the JSON identity, so a trailing
+/// .json is swapped for .tab.html and anything else gets the suffix appended.
+/// Other apps then open the file in a browser, not a JSON editor.
+String tabSheetSaveName(String cleaned) {
+  var name = cleaned;
+  if (name.toLowerCase().endsWith('.json')) {
+    name = name.substring(0, name.length - 5);
+  }
+  return name.isEmpty ? 'tab-sheet.tab.html' : '$name.tab.html';
+}
 
 /// Plan/126 - full-screen viewer for a document the agent pushed from the repo
 /// (`show_file` tool). Routes by [kind] to the right sub-viewer (Markdown /
@@ -19,20 +32,48 @@ import 'package:share_plus/share_plus.dart';
 class DocViewerPage extends StatefulWidget {
   final Uint8List bytes;
   final String kind; // markdown | text | pdf | html | mermaid | file
+  /// plan/179 — optional presentation hint from `agent_file_ref.viewer`,
+  /// only ever "tab" (a kind "html" push whose bytes are a filled bass TAB
+  /// sheet). Routes html pushes to [TabViewer] instead of [HtmlViewer];
+  /// ignored for every other kind. Absent on legacy pushes.
+  final String? viewer;
   final String? mime;
   final String title;
   final String caption;
   final bool allowNetwork; // HTML only
+
+  /// Test seam: replaces the kind's sub-viewer with [bodyOverride] when set.
+  /// The html and mermaid viewers embed a WebView, which cannot run under the
+  /// widget-test binding, while the gesture wiring AROUND the content is what
+  /// needs a test (see [_contentOwnsVerticalDrags]). Production code never
+  /// passes it.
+  @visibleForTesting
+  final Widget Function()? bodyOverride;
 
   const DocViewerPage({
     super.key,
     required this.bytes,
     required this.kind,
     required this.title,
+    this.viewer,
     this.mime,
     this.caption = '',
     this.allowNetwork = false,
+    this.bodyOverride,
   });
+
+  /// Kinds whose content owns every vertical drag: a WebView-based viewer
+  /// (html pages, the TAB sheet, mermaid) scrolls or pans itself. The
+  /// swipe-to-dismiss recognizer must then stay OFF the content: on a real
+  /// device it won the gesture arena over the platform view, which then only
+  /// received touchcancel — the page could not pan vertically at all, and a
+  /// fast downward pan closed the viewer instead (device report, plan/179
+  /// follow-up; plan/144 hit the same effect on mermaid). For these kinds the
+  /// gesture lives on the top bar only. Text, markdown, PDF and the binary
+  /// body keep the full-area detector: their own scrollables win the arena
+  /// where they scroll, and the swipe-to-dismiss stays available everywhere
+  /// else.
+  bool get _contentOwnsVerticalDrags => kind == 'html' || kind == 'mermaid';
 
   @override
   State<DocViewerPage> createState() => _DocViewerPageState();
@@ -142,6 +183,12 @@ class _DocViewerPageState extends State<DocViewerPage> {
     String cleaned = base.replaceAll(RegExp(r'[^[0-9A-Za-z_.\-]]'), '_');
     if (cleaned.isEmpty) cleaned = 'document';
     cleaned = cleaned.replaceAll(RegExp(r'\.+$'), '');
+    // plan/179 — the tab push's bytes are HTML even though the announced
+    // name keeps the JSON identity ("stay-with-me.json"): save/share as a
+    // .tab.html file so other apps open it in a browser, not an editor.
+    if (widget.kind == 'html' && widget.viewer == 'tab') {
+      return tabSheetSaveName(cleaned);
+    }
     final ext = switch (widget.kind) {
       'markdown' => 'md',
       'text' => 'txt',
@@ -166,6 +213,8 @@ class _DocViewerPageState extends State<DocViewerPage> {
   }
 
   Widget _bodyForKind() {
+    final override = widget.bodyOverride;
+    if (override != null) return override();
     switch (widget.kind) {
       case 'markdown':
         return MarkdownViewer(bytes: widget.bytes);
@@ -174,6 +223,15 @@ class _DocViewerPageState extends State<DocViewerPage> {
       case 'pdf':
         return PdfViewer(bytes: widget.bytes);
       case 'html':
+        // plan/179 — the tab presentation hint routes to the dedicated
+        // Bass TAB viewer (gesture bridge + toolbar); plain html keeps the
+        // generic WebView so an unknown viewer value degrades gracefully.
+        if (widget.viewer == 'tab') {
+          return TabViewer(
+            bytes: widget.bytes,
+            allowNetwork: widget.allowNetwork,
+          );
+        }
         return HtmlViewer(
           bytes: widget.bytes,
           allowNetwork: widget.allowNetwork,
@@ -203,6 +261,20 @@ class _DocViewerPageState extends State<DocViewerPage> {
     // the dark (black) and light (white) scaffold backgrounds (plan/126 #4).
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final iconBrightness = isDark ? Brightness.light : Brightness.dark;
+    final Widget page = Column(
+      children: [
+        // Swipe down fast -> dismiss (photo-app convention). It covers the
+        // whole page, or only the top bar for WebView-based viewers whose
+        // content must keep its vertical drags (see
+        // [_contentOwnsVerticalDrags]).
+        if (widget._contentOwnsVerticalDrags)
+          _swipeToDismiss(_topBar(context))
+        else
+          _topBar(context),
+        Expanded(child: _bodyForKind()),
+        _bottomBar(),
+      ],
+    );
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
@@ -213,31 +285,24 @@ class _DocViewerPageState extends State<DocViewerPage> {
       ),
       child: Scaffold(
         backgroundColor: colors.bg,
-        body: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          // Swipe down fast -> dismiss (photo-app convention). Use a small
-          // threshold so vertical scrolling inside text/markdown still works.
-          // Mermaid is exempt (plan/144): this vertical-drag recognizer wins
-          // the gesture arena over the WebView and would kill in-viewer
-          // panning; the mermaid viewer handles its own gestures.
-          onVerticalDragEnd: widget.kind == 'mermaid'
-              ? null
-              : (details) {
-                  if ((details.primaryVelocity ?? 0) > 600) {
-                    Navigator.of(context).pop();
-                  }
-                },
-          child: Column(
-            children: [
-              _topBar(context),
-              Expanded(child: _bodyForKind()),
-              _bottomBar(),
-            ],
-          ),
-        ),
+        body: widget._contentOwnsVerticalDrags
+            ? page
+            : _swipeToDismiss(page),
       ),
     );
   }
+
+  /// Swipe down fast -> dismiss (photo-app convention). The velocity
+  /// threshold keeps an ordinary scroll from closing the page.
+  Widget _swipeToDismiss(Widget child) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragEnd: (details) {
+          if ((details.primaryVelocity ?? 0) > 600) {
+            Navigator.of(context).pop();
+          }
+        },
+        child: child,
+      );
 
   Widget _topBar(BuildContext context) {
     final colors = context.colors;

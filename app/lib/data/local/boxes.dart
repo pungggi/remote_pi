@@ -15,6 +15,14 @@
 //   DURABLE  read_markers           key = <epk>:<roomId>   → int (Plan/149:
 //                                 last-read seq; unread = msgs box rows
 //                                 past it — NEVER a counter, plan/111=30 ev)
+//   DURABLE  delegation_queue       key = <entry id>         → Map (Plan/177:
+//                                 front desk's outbox toward offline
+//                                 orchestrators; text is IMMUTABLE, state
+//                                 forward-only; removed rows are hidden,
+//                                 not deleted)
+//   DURABLE  manager_audit          key = <counter>          → Map (Plan/177:
+//                                 one line per localhost-API request; keys
+//                                 only grow, trimmed to a cap)
 //   VOLATILE runtime  (wiped@boot)  key = <epk>:<roomId>   → RuntimeRecord
 
 import 'package:app/data/transport/epk_encoding.dart';
@@ -25,6 +33,8 @@ const String _kSessionsIndex = 'sessions_index';
 const String _kRuntime = 'runtime';
 const String _kNotifyPrefs = 'notify_prefs';
 const String _kReadMarkers = 'read_markers';
+const String _kDelegationQueue = 'delegation_queue';
+const String _kManagerAudit = 'manager_audit';
 
 /// Facade over the v2 Hive boxes. A single instance is shared by the
 /// [SyncService] (writer) and the read repositories (readers) so they observe
@@ -63,6 +73,12 @@ class LocalBoxes {
     // Plan/149 — per-session last-read seq markers (durable; unread
     // survives restarts).
     await Hive.openBox<dynamic>(_kReadMarkers);
+    // Plan/177 — the front desk's durable delegation queue. Opened with the
+    // always-on boxes so a queued delegation is readable before any UI.
+    await Hive.openBox<dynamic>(_kDelegationQueue);
+    // Plan/177 — the localhost API's audit trail. Durable: the trail must
+    // outlive the process that wrote it.
+    await Hive.openBox<dynamic>(_kManagerAudit);
     final runtime = await Hive.openBox<dynamic>(_kRuntime);
     await runtime.clear(); // VOLATILE — zero on boot (#3)
   }
@@ -81,6 +97,18 @@ class LocalBoxes {
   /// counted on demand — never stored (plan/111 verdict: derived state
   /// drifts; the box rows are the SSOT).
   Box<dynamic> readMarkersBox() => Hive.box<dynamic>(_kReadMarkers);
+
+  /// Plan/177 — name of the durable delegation-queue box (the queue
+  /// checks `Hive.isBoxOpen` against it before reading).
+  static const String kDelegationQueue = _kDelegationQueue;
+
+  /// Plan/177 — the front desk's outbox toward orchestrators. Key is the
+  /// entry id; value is a `DelegationEntry` map. Durable.
+  Box<dynamic> delegationQueueBox() => Hive.box<dynamic>(_kDelegationQueue);
+
+  /// Plan/177 — the localhost API's audit trail. Key is a number that only
+  /// grows; value is an `ApiAuditEntry` map. Durable.
+  Box<dynamic> managerAuditBox() => Hive.box<dynamic>(_kManagerAudit);
 
   /// Plan/141 — durable key in [notifyPrefsBox]: `true` once the proactive
   /// POST_NOTIFICATIONS ask has been made on this install. SHARED by both

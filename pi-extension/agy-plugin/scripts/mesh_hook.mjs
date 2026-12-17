@@ -8,8 +8,9 @@
  *     with `state: "busy"`.
  *   - PreInvocation: records `state: "busy"`, and when unread mesh messages
  *     are waiting in this session's inbox, injects an `ephemeralMessage`
- *     reminding agy to call `get_messages`. When inbox is empty, outputs `{}`
- *     (zero token overhead).
+ *     with the senders and a short preview of each message (plan/182), so agy
+ *     can judge urgency before it calls `get_messages`. When inbox is empty,
+ *     outputs `{}` (zero token overhead).
  *   - Stop: when agy is about to finish a turn (`NO_TOOL_CALL`) and unread mesh
  *     messages arrived during the turn, keeps `state: "busy"` and outputs
  *     `{ decision: "continue", reason }` so agy automatically continues its
@@ -352,7 +353,26 @@ function resolveEventName(argv, input) {
   return "";
 }
 
+/**
+ * Plan/183 PR2 — collects preview items across unread inbox records with
+ * urgent items (`urgent === true`) ordered before ordinary ones, preserving
+ * arrival order within each group.
+ */
+function collectOrderedPreviewItems(records) {
+  const urgent = [];
+  const normal = [];
+  for (const r of records) {
+    if (!Array.isArray(r.preview)) continue;
+    for (const item of r.preview) {
+      if (item?.urgent === true) urgent.push(item);
+      else normal.push(item);
+    }
+  }
+  return urgent.length === 0 ? normal : urgent.concat(normal);
+}
+
 function buildSendersSummary(records) {
+  const ordered = collectOrderedPreviewItems(records);
   const senders = new Set();
   let total = 0;
   let lastMsgId = null;
@@ -361,15 +381,69 @@ function buildSendersSummary(records) {
     if (typeof r.lastMessageId === "string" && r.lastMessageId) {
       lastMsgId = r.lastMessageId;
     }
-    if (Array.isArray(r.preview)) {
-      for (const item of r.preview) {
-        if (item?.from) senders.add(item.from);
-        if (!lastMsgId && item?.id) lastMsgId = item.id;
-      }
-    }
+  }
+  for (const item of ordered) {
+    if (item?.from) senders.add(item.from);
+    if (!lastMsgId && item?.id) lastMsgId = item.id;
   }
   const fromPart = senders.size > 0 ? ` from ${Array.from(senders).join(", ")}` : "";
-  return { total, fromPart, lastMsgId };
+  return { total, fromPart, lastMsgId, ordered };
+}
+
+// Plan/182 — bounds of the content preview in the PreInvocation nudge. The
+// inbox store already cuts a preview at 120 characters; PREVIEW_CHARS is the
+// defensive bound for a hand-edited state file.
+const PREVIEW_ITEMS = 3;
+const PREVIEW_CHARS = 300;
+const NUDGE_MAX_CHARS = 1_200;
+
+/**
+ * Plan/182 — `[from X]: <preview>` lines for the PreInvocation nudge, so a
+ * busy agent sees who wrote what at its next tool boundary without a
+ * `get_messages` round trip. Same lines as the idle wake formats in
+ * `buildWakeNotificationMessage` (src/session/conversation_registry.ts).
+ * This script is standalone, so keep the two in step by hand.
+ *
+ * Previews are other agents' text. They stay bounded and on one line, and
+ * they are nothing the agent would not read with `get_messages` anyway.
+ */
+function buildPreviewEntries(orderedItems) {
+  const entries = [];
+  for (const item of orderedItems) {
+    if (entries.length >= PREVIEW_ITEMS) return entries;
+    const from = typeof item?.from === "string" ? item.from : "";
+    const body = typeof item?.bodyPreview === "string" ? item.bodyPreview : "";
+    if (!from && !body) continue;
+    const text = body.length > PREVIEW_CHARS ? `${body.slice(0, PREVIEW_CHARS - 1)}…` : body;
+    entries.push({
+      line: `[from ${from}]: ${text}`,
+      urgent: item?.urgent === true,
+    });
+  }
+  return entries;
+}
+
+function isLeadUrgent(entries, orderedItems) {
+  return entries.length > 0 ? entries[0].urgent : orderedItems[0]?.urgent === true;
+}
+
+/**
+ * The nudge with its preview block. A block that would push the nudge past
+ * the size cap loses its last lines first; without any it is the plain text.
+ * The senders in the first line are not bounded (as before), so the cap
+ * covers the preview block only. When the first listed message is urgent,
+ * starts the nudge with `URGENT` (plan/183 PR2).
+ */
+function buildPreInvocationNudge(prefixText, callToAction, orderedItems) {
+  const entries = buildPreviewEntries(orderedItems);
+  const baseText = `${isLeadUrgent(entries, orderedItems) ? "URGENT — " : "📨 "}${prefixText}`;
+  let lines = entries.map((e) => e.line);
+  while (lines.length > 0) {
+    const text = `${baseText}\nPreview:\n${lines.join("\n")}\n${callToAction}`;
+    if (text.length <= NUDGE_MAX_CHARS) return text;
+    lines = lines.slice(0, -1);
+  }
+  return `${baseText} ${callToAction}`;
 }
 
 async function readStdinJson() {
@@ -422,10 +496,15 @@ async function main() {
     return;
   }
 
-  const { total, fromPart, lastMsgId } = buildSendersSummary(unreadRecords);
-  const msgText =
-    `📨 [remote-pi mesh] You have ${total} unread mesh message(s) waiting${fromPart}. ` +
-    `Call \`get_messages\` on the \`remote-pi-mesh\` MCP server now to read and handle them.`;
+  const { total, fromPart, lastMsgId, ordered } = buildSendersSummary(unreadRecords);
+  const coreText =
+    `[remote-pi mesh] You have ${total} unread mesh message(s) waiting${fromPart}.`;
+  const callToAction =
+    "Call `get_messages` on the `remote-pi-mesh` MCP server now to read and handle them.";
+  // The Stop path keeps the count and the senders, without content, while
+  // sharing the URGENT lead marker when an urgent message leads the queue.
+  const leadUrgent = isLeadUrgent(buildPreviewEntries(ordered), ordered);
+  const msgText = `${leadUrgent ? "URGENT — " : "📨 "}${coreText} ${callToAction}`;
   const wokenKey = conversationId ? `${conversationId}:${lastMsgId ?? ""}:${total}` : null;
 
   if (eventName === "PreInvocation") {
@@ -442,7 +521,7 @@ async function main() {
     }
     process.stdout.write(
       JSON.stringify({
-        injectSteps: [{ ephemeralMessage: msgText }],
+        injectSteps: [{ ephemeralMessage: buildPreInvocationNudge(coreText, callToAction, ordered) }],
       }) + "\n",
     );
     return;

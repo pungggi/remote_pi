@@ -1,6 +1,7 @@
 import type {
   Broker,
   PeerInfo,
+  PeerKind,
   RemoteInjectStatus,
   RemoteRouter,
 } from "./broker.js";
@@ -40,6 +41,10 @@ export interface WirePeerInfo {
   cwd: string;
   name: string;
   address: string;
+  kind?: PeerKind;
+  busy?: boolean;
+  model?: string;
+  interrupt?: boolean;
 }
 
 export interface RemotePeerEntry {
@@ -90,6 +95,12 @@ interface AckBody {
   target: string;
   /** Process of the answering broker, so a sender can name who said no. */
   pid: number;
+  /** Plan/182 — target's published presence when `status === "received"`. */
+  busy?: boolean;
+  busy_since?: number;
+  queue?: number;
+  /** Plan/183 — target's interrupt state when `status === "received"`. */
+  interrupt?: boolean;
 }
 
 interface PendingFill {
@@ -401,6 +412,10 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
         cwd: peer.cwd,
         name: peer.name,
         address: peer.address,
+        ...(peer.kind !== undefined ? { kind: peer.kind } : {}),
+        ...(peer.busy !== undefined ? { busy: peer.busy } : {}),
+        ...(peer.model !== undefined ? { model: peer.model } : {}),
+        ...(typeof peer.interrupt === "boolean" ? { interrupt: peer.interrupt } : {}),
       })),
     };
   }
@@ -452,6 +467,10 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
           cwd: info.cwd,
           name: info.name,
           address: `${pcLabel}:${info.address}`,
+          ...(info.kind !== undefined ? { kind: info.kind } : {}),
+          ...(info.busy !== undefined ? { busy: info.busy } : {}),
+          ...(info.model !== undefined ? { model: info.model } : {}),
+          ...(typeof info.interrupt === "boolean" ? { interrupt: info.interrupt } : {}),
         });
       }
     }
@@ -599,11 +618,16 @@ export class BrokerRemote implements RemoteRouter, BrokerRemoteLifecycle {
     const status = this.broker.injectFromRemote(normalized);
     if (bodyType === "ack") return;
 
+    const presence =
+      status === "received" && typeof this.broker.localPeerPresence === "function"
+        ? this.broker.localPeerPresence(normalized.to)
+        : {};
     const ackBody: AckBody = {
       type: "ack",
       status,
       target: normalized.to,
       pid: process.pid,
+      ...presence,
     };
     if (status === "received") {
       this._sendAck(canonicalFromPc, env.from, normalized.id, ackBody);
@@ -816,6 +840,10 @@ function _parsePeersUpdate(body: PeersUpdateBody): WirePeerInfo[] | null {
       cwd: entry.cwd,
       name: entry.name,
       address: entry.address,
+      ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
+      ...(entry.busy !== undefined ? { busy: entry.busy } : {}),
+      ...(entry.model !== undefined ? { model: entry.model } : {}),
+      ...(typeof entry.interrupt === "boolean" ? { interrupt: entry.interrupt } : {}),
     }));
   }
 

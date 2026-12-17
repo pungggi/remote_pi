@@ -1,21 +1,30 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import {
   buildWakeDedupKey,
   buildWakeNotificationMessage,
   conversationFilePath,
+  conversationsDir,
   findConversationForInbox,
   listLiveConversations,
   markConversationWoken,
   maybeWakeIdleConversationForInbox,
+  pruneDeadConversations,
   readConversationRecord,
+  registryLogPath,
+  removeConversationsForHost,
   resolveAgentApiInvocation,
   writeConversationRecord,
 } from "./conversation_registry.js";
-import { readUnreadInboxStates, writeInboxState } from "../mcp/inbox_state.js";
+import {
+  isProcessAlive,
+  normalizeWorkspacePath,
+  readUnreadInboxStates,
+  writeInboxState,
+} from "../mcp/inbox_state.js";
 
 describe("conversation_registry", () => {
   let tempHome = "";
@@ -82,6 +91,26 @@ describe("conversation_registry", () => {
     expect(readConversationRecord("dead-conv")).toBeNull();
     expect(existsSync(deadPath)).toBe(false);
     expect(listLiveConversations().map((c) => c.conversationId)).toEqual([convId]);
+
+    // pruneDeadConversations sweeps stale entries; removeConversationsForHost cleans up by hostPid + workspace
+    writeConversationRecord({
+      conversationId: "dead-ephemeral",
+      workspacePath: workspace,
+      hostPid: 999_999_998,
+      state: "idle",
+    });
+    expect(pruneDeadConversations()).toBe(1);
+
+    const otherWorkspace = join(tempHome, "repo-b");
+    writeConversationRecord({
+      conversationId: "other-ws-conv",
+      workspacePath: otherWorkspace,
+      hostPid: process.pid,
+      state: "idle",
+    });
+    expect(removeConversationsForHost(process.pid, workspace)).toBe(1);
+    expect(readConversationRecord(convId)).toBeNull();
+    expect(readConversationRecord("other-ws-conv")?.conversationId).toBe("other-ws-conv");
   });
 
   test("correlates inboxes to conversations by (workspacePath, hostPid) across coexisting agents", () => {
@@ -260,10 +289,192 @@ writeFileSync(${JSON.stringify(convPath)}, JSON.stringify(current, null, 2), "ut
     expect(msg).toContain("2 unread mesh message(s) arrived from /repo@pi");
     expect(msg).toContain('[from /repo@pi]: {"event":"pr-merged"}');
     expect(msg).toContain("get_messages");
+    expect(msg.startsWith("📨 ")).toBe(true);
+
+    const urgentMsg = buildWakeNotificationMessage({
+      unreadCount: 2,
+      preview: [
+        {
+          id: "m-urg",
+          from: "/repo@boss",
+          re: null,
+          at: "2026-10-31T18:00:01.000Z",
+          bodyPreview: '{"text":"stop","$rp_interrupt":true}',
+          urgent: true,
+        },
+        {
+          id: "m-1",
+          from: "/repo@pi",
+          re: null,
+          at: "2026-10-31T18:00:00.000Z",
+          bodyPreview: '{"event":"pr-merged"}',
+        },
+      ],
+    });
+    expect(urgentMsg.startsWith("URGENT")).toBe(true);
+    expect(urgentMsg).toContain("2 unread mesh message(s) arrived from /repo@boss, /repo@pi");
+    expect(urgentMsg).toContain("get_messages");
   });
 
   test("conversationFilePath sanitizes unsafe characters", () => {
     const p = conversationFilePath("../evil/id");
     expect(p).not.toContain("..");
+  });
+});
+
+describe("exit trace of AGY sessions (plan/187)", () => {
+  let tempHome = "";
+  const prevHome = process.env["REMOTE_PI_HOME"];
+
+  beforeEach(() => {
+    tempHome = mkdtempSync(join(tmpdir(), "remote-pi-conv-trace-test-"));
+    process.env["REMOTE_PI_HOME"] = tempHome;
+  });
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env["REMOTE_PI_HOME"];
+    else process.env["REMOTE_PI_HOME"] = prevHome;
+    try {
+      rmSync(tempHome, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  });
+
+  type TraceLine = Record<string, unknown>;
+  // A pid that is certainly not running on this machine right now: a fixed
+  // large number could come alive through pid reuse.
+  const deadPid = (): number => {
+    for (let pid = process.pid + 1; pid < process.pid + 1_000_000; pid += 1) {
+      if (!isProcessAlive(pid)) return pid;
+    }
+    throw new Error("no unused pid found");
+  };
+  const traceLines = (): TraceLine[] => {
+    const path = registryLogPath();
+    if (!existsSync(path)) return [];
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as TraceLine);
+  };
+
+  test("the log lives under the registry root and is created on first use", () => {
+    expect(registryLogPath()).toBe(join(tempHome, ".pi", "piper", "agy-registry.log"));
+    expect(existsSync(registryLogPath())).toBe(false);
+    writeConversationRecord({
+      conversationId: "gone",
+      workspacePath: tempHome,
+      hostPid: deadPid(),
+    });
+    expect(pruneDeadConversations()).toBe(1);
+    expect(existsSync(registryLogPath())).toBe(true);
+  });
+
+  test("pruning a dead host leaves exactly one line with the record's fields, never a second", () => {
+    const workspace = join(tempHome, "repo with spaces");
+    const updatedAt = Date.UTC(2026, 11, 15, 23, 5, 0);
+    const dead = deadPid();
+    writeConversationRecord({
+      conversationId: "gone",
+      workspacePath: workspace,
+      hostPid: dead,
+      state: "idle",
+      updatedAt,
+    });
+    // Alive, malformed and non-record files: none of them may leave a line.
+    writeConversationRecord({
+      conversationId: "alive",
+      workspacePath: workspace,
+      hostPid: process.pid,
+      state: "busy",
+    });
+    writeFileSync(join(conversationsDir(), "broken.json"), "{ not json");
+    writeFileSync(join(conversationsDir(), "notes.txt"), "not a record");
+
+    expect(pruneDeadConversations()).toBe(1);
+    const written = traceLines();
+    expect(written.length).toBe(1);
+    expect(written[0]).toMatchObject({
+      event: "pruned-dead",
+      hostPid: dead,
+      conversationId: "gone",
+      state: "idle",
+      updatedAt: "2026-12-15T23:05:00.000Z",
+    });
+    expect(typeof written[0]?.["ts"]).toBe("string");
+    const loggedWorkspace = written[0]?.["workspacePath"];
+    expect(typeof loggedWorkspace === "string" && normalizeWorkspacePath(loggedWorkspace)).toBe(
+      normalizeWorkspacePath(workspace),
+    );
+
+    // The record is gone: a second prune has nothing to remove and writes nothing.
+    expect(pruneDeadConversations()).toBe(0);
+    expect(traceLines().length).toBe(1);
+  });
+
+  test("the shutdown cleanup leaves one line per removed record, with its own event", () => {
+    const workspace = join(tempHome, "repo");
+    writeConversationRecord({
+      conversationId: "a",
+      workspacePath: workspace,
+      hostPid: process.pid,
+      state: "idle",
+    });
+    writeConversationRecord({
+      conversationId: "b",
+      workspacePath: join(tempHome, "other"),
+      hostPid: process.pid,
+      state: "busy",
+    });
+
+    expect(removeConversationsForHost(process.pid, workspace)).toBe(1);
+    expect(traceLines().map((line) => [line["event"], line["conversationId"]])).toEqual([
+      ["removed-on-shutdown", "a"],
+    ]);
+
+    expect(removeConversationsForHost(process.pid)).toBe(1);
+    expect(traceLines().map((line) => line["conversationId"]).sort()).toEqual(["a", "b"]);
+    expect(traceLines().every((line) => line["event"] === "removed-on-shutdown")).toBe(true);
+    // Nothing of that host is left: a later prune does not add a line.
+    expect(pruneDeadConversations()).toBe(0);
+    expect(traceLines().length).toBe(2);
+  });
+
+  test("above 1 MB the log is moved aside once; only the newest archive stays", () => {
+    const path = registryLogPath();
+    const dir = dirname(path);
+    mkdirSync(dir, { recursive: true });
+    const filler = `${Array.from(
+      { length: 16_000 },
+      (_, index) => JSON.stringify({ ts: new Date(0).toISOString(), event: "pruned-dead", hostPid: index }),
+    ).join("\n")}\n`;
+    expect(filler.length).toBeGreaterThan(1024 * 1024);
+    const archives = (): string[] =>
+      readdirSync(dir)
+        .filter((name) => name.startsWith("agy-registry.log.") && name.endsWith(".old"))
+        .sort();
+    const liveLines = (): string[] => readFileSync(path, "utf8").split("\n").filter((line) => line.trim().length > 0);
+
+    writeFileSync(path, filler, "utf8");
+    writeConversationRecord({ conversationId: "late", workspacePath: tempHome, hostPid: deadPid() });
+    expect(pruneDeadConversations()).toBe(1);
+
+    // The live log holds only the new line, byte for byte; the archive the old content.
+    expect(liveLines().length).toBe(1);
+    expect((JSON.parse(liveLines()[0] ?? "{}") as TraceLine)["conversationId"]).toBe("late");
+    const first = archives();
+    expect(first.length).toBe(1);
+    expect(readFileSync(join(dir, first[0] ?? ""), "utf8")).toBe(filler);
+
+    // A second rotation replaces the archive instead of piling a second one up.
+    writeFileSync(path, filler, "utf8");
+    writeConversationRecord({ conversationId: "late-2", workspacePath: tempHome, hostPid: deadPid() });
+    expect(pruneDeadConversations()).toBe(1);
+    const second = archives();
+    expect(second.length).toBe(1);
+    expect(second[0]).not.toBe(first[0]);
+    expect(readFileSync(join(dir, second[0] ?? ""), "utf8")).toBe(filler);
+    expect((JSON.parse(liveLines()[0] ?? "{}") as TraceLine)["conversationId"]).toBe("late-2");
   });
 });

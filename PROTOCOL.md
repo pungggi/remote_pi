@@ -92,11 +92,89 @@ Em unicast, cada chamada de `agent_send` aguarda um ACK rápido (default 5s) ger
 | `denied` | Nenhum broker confirmou o endereço. Cross-PC, só é final após uma espera curta em que um `received` vence; `answers` lista os brokers que negaram (pid). |
 | `timeout` | ACK não chegou em 5s; silêncio genuíno não tem reason. |
 
+**Target presence on `received` ACKs (plan/182 PR2):** when `status` is `received`, the broker (local `Broker` or cross-PC `BrokerRemote`) copies three optional observability fields from the target's peer record into the ACK body:
+
+| Optional field | Type | Meaning |
+|---|---|---|
+| `busy` | `boolean` | Whether the target is currently mid-turn, from its published `register` / `peer_meta` presence (plan/180). |
+| `busy_since` | `number` | Start of the target's current turn (positive safe integer, ms epoch). Present only while `busy: true`; cleared when the turn ends. |
+| `queue` | `number` | Messages waiting in the target's inbox at ACK time, ahead of this message (safe integer `>= 0`). |
+| `interrupt` | `boolean` | Whether the target accepts priority interrupts (`$rp_interrupt`, plan/183). Absent on older builds or MCP hosts; absence means unknown, never off. |
+
+- **Source of truth:** Pi peers publish `busy` and `busy_since` on turn start/end, `interrupt` at join (from `REMOTE_PI_INTERRUPT`, default `true`) and on `/remote-pi interrupt on|off`, and coalesce `queue` changes (at most one `peer_meta` frame per 100 ms window). MCP peers (`mesh_server`) publish `busy` from the host's conversation state (AGY hooks) and `queue` from their unread count.
+- **Compatibility:** every field is optional and observability-only. A target or broker on an older build omits the fields; absence means "unknown", never "idle" or "interrupts off", and never gates delivery or changes ACK timing (plan/25, plan/34).
+- **No roster flood:** `busy_since`, `queue`, and `interrupt` update the broker's peer record without broadcasting `peer_updated` events.
+
 Os motivos fechados do relay são `offline`, `not_authorized` e `bad_envelope`: `offline → timeout`; `not_authorized | bad_envelope → denied`. O resultado carrega reason/error explícito (`transport_error: <reason>`) quando o relay confiável o informou.
 
 No cross-PC o relay entrega o envelope às conexões do PC alvo que anunciam o endereço no roster `peers_update` (a todas, quando nenhuma anuncia; issue #140), e cada broker local responde pelos seus peers. Um `denied` por isso é segurado 500 ms no destino e mais 300 ms no sender, para um `received` chegar primeiro (issue #140). O host deve ter um só broker: a eleição de líder só remove o socket que o próprio probe recusou, e um líder cujo caminho foi tomado se retira. Os motivos do relay não esperam.
 
 **Reply de conteúdo** é assíncrona: peer responde com **outro send normal** carregando `re: <send-id-original>`. Sender vê a reply na inbox no próximo turn. `agent_request` continua disponível apenas como comportamento legado/deprecado; o fluxo preferido é `agent_send` + reply assíncrona.
+
+---
+
+## Inbox access while busy and `seen` receipts (plan/182)
+
+`received` means queued. A busy Pi peer keeps the message in a per-session
+FIFO and reads it when its turn ends (plan/150). Plan/182 adds an early-read
+path and changes nothing about that default.
+
+**Tools (Pi peers)**
+
+- `mesh_inbox_peek` lists the FIFO (id, sender, age, preview) without
+  changing it.
+- `mesh_inbox_take({ id? })` removes one envelope from the FIFO and hands it
+  to the agent mid-turn. Without `id`, the oldest. A taken envelope is never
+  delivered a second time.
+
+**Inbox notice**: while the FIFO is not empty, the peer's next model call gets
+one notice with up to three entries, each with its `id`. While a receipt is
+unread, the notice carries one line about it, also when the FIFO is empty.
+It exists only in the model context: it is not written to the transcript,
+and a session with an empty FIFO and no unread receipt gets nothing.
+
+**`seen` receipt**: `mesh_inbox_take` answers each taken envelope with a
+normal envelope to the exact `from` the message carried. The body names the
+taken message with a reserved key, like `$rp_control`, and `re` stays `null`:
+
+```json
+{ "$rp_seen": "<id of the taken message>" }
+```
+
+| Rule | Meaning |
+|---|---|
+| Informational only | Any peer can send one. Nothing gates on it. |
+| Means "read early", not "answered" | Only `mesh_inbox_take` sends it. A message read at the end of the recipient's turn sends none. |
+| Never starts a turn | A Pi peer records it and drops it before the inbox. |
+| Not a reply | It settles neither a delegation (plan/180) nor a pending `agent_request`. |
+| Not durable | Kept in memory per process, newest 50, one entry per message and reader. |
+| Shown until read | `mesh_inbox_peek` lists it. The inbox notice carries one line about it until the agent peeks or the turn in which it was shown ends. |
+
+- **Old Pi peers** (before plan/182) deliver the small JSON body as an
+  ordinary message at their next turn. Because `re` is `null`, they neither
+  resolve a pending `agent_request` with it nor settle a delegation through
+  it.
+- **MCP hosts** (AGY) drop receipts before the conversational inbox.
+- **Cross-PC** uses the same envelope. The receipt goes to the `from` the
+  message carried, as ACKs do.
+
+---
+
+## Priority interrupts (plan/183)
+
+An urgent message reaches a busy Pi peer before its next model request (**priority, not abort**: running tool calls and generations still finish normally).
+
+- **Wire marker (`$rp_interrupt`):** Pi and MCP `agent_send({ to, body, re?, interrupt: true })` set the reserved body key `"$rp_interrupt": true` (wrapping non-object bodies under `{ "message": body, "$rp_interrupt": true }`). When `interrupt !== true` (and always for broadcast and `agent_request`), both tools strip any caller-supplied `"$rp_interrupt"` key from object bodies via `withoutInterruptKey`. Additive: an older Pi peer delivers it as an ordinary message at turn end.
+- **Receiver steer path:** a busy Pi peer with interrupts enabled (`ext.interruptEnabled`) and per-run budget remaining (at most **3** steered messages per run, reset at `agent_start`) bypasses the FIFO via `pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })`, posts the app `tool_request`/`tool_result` pair plus a terminal `ctx.ui.notify`, and replies to `env.from` with a `steered` receipt:
+
+```json
+{ "$rp_steered": "<id of the steered message>" }
+```
+
+- **Fallbacks:** idle peers, sessions with interrupts switched off (`/remote-pi interrupt off` or `REMOTE_PI_INTERRUPT=off`), a 4th+ interrupt in the same run, or a thrown `sendMessage` fall back to the ordinary FIFO with no `steered` receipt.
+- **`steered` receipt rules:** `re` stays `null`; informational only (never starts a turn, never enters the inbox, and never settles a delegation or `agent_request`); surfaced in `mesh_inbox_peek` and the inbox notice line next to `seen` receipts.
+- **Presence (`interrupt`):** Pi peers publish `interrupt: true|false` in `register`, `peer_meta`, `list_peers` (`peers_detailed`), cross-PC `peers_update`, and `received` ACKs. The broker drops non-boolean values. If `agent_send(..., { interrupt: true })` (Pi or MCP) receives an ACK with `interrupt: false`, the tool text notes that the target has interrupts off and the message waits as an ordinary one.
+- **AGY / MCP limit (plan/183 PR2):** AGY runs through the MCP server and hooks, so urgent messages do **not** steer or preempt a running AGY turn and emit no `$rp_steered` receipt. Instead, they take effect at AGY's next hook or idle wakeup: `MeshInbox` (`get_messages` / `wait_for_message`) and inbox sidecar previews return `$rp_interrupt: true` messages before ordinary unread ones (arrival order preserved within each group), and the `PreInvocation` nudge, `Stop` continuation (`mesh_hook.mjs`), and idle `mesh-watcher` wake notification (`conversation_registry.ts` / `watcher.mjs`) name the urgent message first and start with `URGENT` when the lead listed item is urgent.
 
 ---
 
@@ -305,6 +383,50 @@ as before.
 `linux`, `other`. `host.terminal` says how a started terminal appears there:
 `wt`, `window`, `tmux` or `none`. On a failure the reply is `ok:false` with an
 empty `agents` list and a `message`.
+
+### Model profiles: tiers, windows, and curated AGY (plan/181)
+
+`~/.pi/piper/models.json` on the Pi host gives models a strength tier, an
+optional UTC availability window, tags, and a note. Every field below is
+optional. A peer or app that predates plan/181 ignores it, and a host without
+profiles sends exactly the old shape.
+
+| Field | On | Meaning |
+|---|---|---|
+| `tier` | a model in `models_list` / `rp_control_result` | `fast`, `mid`, `strong`, or `frontier` |
+| `window_utc`, `in_window` | the same | A `"HH-HH"` UTC window (end exclusive, may wrap overnight) and whether it was open when the list was built |
+| `tags`, `note` | the same | Hints from the profile, such as `["coding", "review"]` and a short note |
+| `include_all` | `list_models` and `$rp_control` `list_models` | Also list the models the profile hides |
+| `agent` | `list_models` | `"agy"` asks for AGY models only, `"pi"` for Pi models only |
+| `agy_models`, `agy_available`, `agy_hidden_count` | `models_list` / `rp_control_result` | An agent-tool call without `agent` adds the configured AGY models as a separate list |
+| `pi_hidden_count` | the same | How many Pi models the profile hid |
+
+- **Strongest first.** A list is sorted `frontier` > `strong` > `mid` > `fast` >
+  unranked. Models in the same tier keep their original order.
+- **AGY is an allowlist for agents.** On the agent `list_models` tool, AGY
+  models without a profile entry are left out of the default answer. The
+  hidden count says how many, and `include_all: true` lists them.
+- **The app picker is unchanged.** The mobile app keeps one list per agent and
+  ignores the profile fields. It will read them when it starts to show tiers.
+
+```json
+// Agent tool, no agent named: Pi models plus the configured AGY models
+{ "type": "list_models", "id": "<uuid>" }
+{
+  "type": "models_list", "in_reply_to": "<uuid>",
+  "models": [
+    { "id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash",
+      "provider": "cheapestinference", "tier": "mid", "window_utc": "17-01",
+      "in_window": true, "note": "Flat-rate evening slot" }
+  ],
+  "agy_available": true,
+  "agy_models": [
+    { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)",
+      "provider": "anthropic", "tier": "frontier" }
+  ],
+  "agy_hidden_count": 19
+}
+```
 
 ### Device daemon control (plan/168)
 
@@ -646,8 +768,9 @@ vs decisão #8 do plan/30 — risco #2 do plan/114).
 ## Documentos do agente (plan/126)
 
 Generalização do plan/114 além de imagens: o **agente mostra ao usuário** um
-**documento** do disco — Markdown, texto/código, PDF, HTML com JavaScript, ou
-diagrama **Mermaid** (plan/144).
+**documento** do disco — Markdown, texto/código, PDF, HTML com JavaScript,
+diagrama **Mermaid** (plan/144) ou uma folha de **bass TAB** (`bass-tab-v1`,
+plan/179).
 O agente chama a tool `show_file({ path, caption?, kind?, allowNetwork? })`;
 a pi-extension detecta o `kind` pela extensão (override via `kind=`), valida o
 teto por tipo (**1 MiB** texto/markdown/html/mermaid, **20 MiB** PDF desde o
@@ -687,6 +810,24 @@ renderiza **offline**, sem rede. O tema segue o brightness do app (`dark` /
 `default`); pan/pinch-zoom é feito em página (pointer events + transform CSS),
 erros de parse aparecem na própria página. `securityLevel: "strict"` (padrão)
 mantém labels sanitizados.
+
+### Bass TAB (plan/179)
+
+Um `.json` cujo `format` é `bass-tab-v1` (transcrição de baixo) é detectado
+e apresentado como folha de TAB interativa. A extension **preenche seu
+_template_ vendido** (`vendor/tab-viewer/tab-viewer.template.html`, copiado do
+repositório de música por `scripts/sync-tab-template.mjs`; nunca editado à mão)
+com o documento — o `<` do JSON é escapado para `\u003c` dentro do elemento
+`<script type="application/json">` — e registra o HTML preenchido no cache:
+**o fetch devolve a página renderizada, não o JSON**.
+
+O fio continua `kind: "html"` com um campo opcional novo, **`viewer: "tab"`**
+(nunca um `kind` novo — apps velhos ignoram campos desconhecidos no decode, mas
+um `kind` desconhecido degrada a tela): apps novos abrem o `TabViewer`
+(ponte de gestos no lado Flutter → `window.tabPanBy` / `window.tabZoomBy` /
+`window.tabFit`, toolbar de zoom, badge offline); apps velhos ignoram o campo
+e abrem os MESMOS bytes no HtmlViewer comum — os botões −/+ da própria página
+e o scroll nativo continuam funcionando. Sem negociação de versão.
 
 ### Wire
 ServerMessage `agent_file` (broadcast ao vivo, **não** replayed via
@@ -735,6 +876,8 @@ empurrados nunca são abertos — embalar bytes antecipadamente é custo puro.
   "file_id": "file_<uuid>",
   "ts": 1730000000000,
   "kind": "pdf",                    // markdown | text | pdf | html | mermaid
+  "viewer": "tab",                  // plan/179, opcional, só "tab": a página
+                                    // html é uma folha de TAB (bass-tab-v1)
   "mime": "application/pdf",
   "name": "relatorio.pdf",          // basename para display/save
   "bytes": 12582912,                // tamanho declarado (progress bar)
@@ -747,8 +890,10 @@ evento `{ type: "agent_file_ref", ts, ... }` (sem `id`), mergeado na página
 certa pelo `ts` (bounds `[slots[start].ts, slots[end].ts)`, página mais antiga
 com lower bound −∞). O ledger (sidecar `<session>.files.jsonl` ao lado do
 transcript, ou `<sessionsRoot>/<cwd>/.pending.files.jsonl`) guarda apenas
-`{fileId, kind, mime, name, bytes, caption?, allowNetwork?, path, mtimeMs,
-ts}` — **sem sha256, sem bytes**.
+`{fileId, kind, mime, name, bytes, caption?, allowNetwork?, viewer?, path,
+mtimeMs, ts}` — **sem sha256, sem bytes**. Um push TAB (plan/179) registra
+`kind: "html"`, `viewer: "tab"`, `mime: "text/html"` e `absPath` = o arquivo de
+cache preenchido (`tab-<uuid>.html`).
 
 ### Wire — fetch sob demanda (app → pi-extension → app)
 
@@ -799,6 +944,16 @@ descartados (o offset esperado é o juiz). Bytes **não são persistidos**
 | nova | velha | app velho não conhece `agent_file_ref` → o frame cai no catch-and-log do decode: o card não aparece; a extension ainda reporta `shown:true` se havia owner conectado (não distingue versão do app) — limitação declarada |
 | velha | nova | app novo parseia `agent_file` inline legado normalmente (bytes direto no viewer, sem fetch) |
 | history | velha | página de `session_history` contendo um evento `agent_file_ref` falha o decode INTEIRO (o throw do evento derruba o `SessionHistory.fromJson`) → app velho perde a página inteira no re-sync e registra o erro. Custa linhas de transcript no app velho; o app novo não é afetado |
+
+Matriz extra do hint TAB (plan/179) — o `viewer` é um campo NOVO e OPCIONAL num
+frame que ambos já conhecem, então nenhuma combinação quebra:
+
+| extension | app | resultado |
+|---|---|---|
+| nova (tab) | nova | balão "Bass TAB" → TabViewer (ponte de gestos + toolbar) |
+| nova (tab) | velha | campo `viewer` ignorado → balão HTML comum; o HtmlViewer abre a página preenchida (botões −/+ e scroll da própria página funcionam) |
+| velha | nova | sem campo `viewer` → HtmlViewer como hoje |
+| history | qualquer | refs replayam com `viewer` quando presente; ausente/valor desconhecido = html comum |
 
 Notas:
 
@@ -1388,6 +1543,61 @@ ignorados, nada quebra. App velha: ignora as chaves novas.
 
 ---
 
+## Histórico guarda o id da mensagem do app (`origin_id`) — 2026-12-05 (plan/178)
+
+O Pi ecoa uma `user_message` no aceite, com o id do app. A linha que o SDK
+persiste logo depois só carrega o próprio timestamp, e o histórico a nomeia
+por esse tempo (`sync_<ts>`). Nada ligava os dois. Um app que perdeu o eco
+não conseguia saber pelo histórico se a mensagem tinha chegado, e uma
+re-sincronização gravava a mesma mensagem duas vezes: uma linha sob o id do
+eco, outra sob `sync_<ts>`.
+
+### Wire
+
+`session_history` → evento `user_input` ganha um campo **opcional**:
+
+```jsonc
+{ "ts": 1712345678901, "type": "user_input",
+  "id": "sync_1712345678901", "origin_id": "msg-1", "text": "…" }
+```
+
+- `origin_id` é o id que o app mandou na `user_message`, o mesmo que o eco
+  carrega.
+- **Os ids não mudam.** `id` continua `sync_<ts>` e o `in_reply_to` do
+  assistente continua apontando para ele (planos 128 e 145 intocados).
+- Ausente para linha digitada no terminal ou vinda por RPC, e em todo Pi
+  anterior ao plan/178. Só é anexado quando conhecido, então o caminho só
+  texto segue byte-idêntico.
+
+### Semântica (emissor — pi-extension)
+
+- **Ligar por texto, nunca por fallback.** Cada mensagem do app aceita é
+  anotada com seu texto, no eco. Quando o SDK persiste uma linha de usuário
+  com esse texto, a ligação é feita, da mais antiga para a mais nova. Uma
+  linha digitada no terminal nunca leva o id de um follow-up que ainda
+  espera a vez: um id errado aqui confirmaria uma mensagem que não rodou.
+- **Sobrevive a restart.** O histórico é reconstruído do arquivo de sessão
+  depois de um restart, então a ligação vive em um arquivo próprio da
+  extensão: `~/.pi/piper/message-origins.jsonl`, uma linha por mensagem, só
+  id da sessão, tempo e id do app, sem texto. A chave é o **id da sessão**,
+  conhecido desde o `session_start`. Não o arquivo da sessão: o SDK avisa
+  as extensões sobre a linha ANTES de gravar o arquivo, então, para a
+  primeira linha de uma sessão nova, ainda não há arquivo (0.10.8 perdia
+  esse link). O nome do arquivo carrega esse id (`<ts>_<id>.jsonl`), por
+  isso as linhas que a 0.10.8 gravou com o caminho do arquivo continuam
+  valendo. O `session_started_at` não serve de chave: um restart o
+  re-carimba no mesmo transcript.
+- O arquivo de sessão do SDK é apenas lido. A extensão nunca o escreve.
+
+### Compatibilidade
+
+| pi-extension | app | Resultado |
+|---|---|---|
+| antiga | nova | Sem `origin_id`. Exatamente o comportamento de hoje. |
+| nova | antiga | Campo desconhecido, ignorado. Linhas do histórico inalteradas. |
+| nova | nova | Uma re-sincronização confirma a linha, com ou sem o eco. |
+
+---
 ## Implementações de referência
 
 - **Relay** (Rust, axum): [`relay/src/`](relay/src/)

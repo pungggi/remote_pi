@@ -242,8 +242,10 @@ function buildWakeNotification(inbox) {
   }
   const fromPart = senders.size > 0 ? ` from ${Array.from(senders).join(", ")}` : "";
   const previewBlock = previews.length > 0 ? `\nPreview:\n${previews.join("\n")}\n` : " ";
+  const leadUrgent = Array.isArray(inbox.preview) && inbox.preview[0]?.urgent === true;
+  const prefix = leadUrgent ? "URGENT — " : "📨 ";
   return (
-    `📨 [remote-pi mesh] ${inbox.unreadCount} unread mesh message(s) arrived${fromPart}.${previewBlock}` +
+    `${prefix}[remote-pi mesh] ${inbox.unreadCount} unread mesh message(s) arrived${fromPart}.${previewBlock}` +
     `Call \`get_messages\` on the \`remote-pi-mesh\` MCP server now to read and handle them.`
   );
 }

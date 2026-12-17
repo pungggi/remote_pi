@@ -10,7 +10,7 @@ You are a first-class participant in the **remote-pi agent mesh** via the `remot
 - `wait_for_message`: Block until a matching message arrives (`timeout_ms`, optional `from`, optional `re`).
 
 ## Automatic Idle & Mid-Turn Delivery
-1. **Before a turn (`PreInvocation` hook)**: When unread messages are waiting in your inbox, a `📨 [remote-pi mesh]` notification is automatically injected reminding you to call `get_messages`.
+1. **Before a turn (`PreInvocation` hook)**: When unread messages are waiting in your inbox, a `📨 [remote-pi mesh]` notification is automatically injected reminding you to call `get_messages`. It names the senders and previews up to three messages, so you can judge urgency before reading.
 2. **During a turn (`Stop` hook)**: If a peer sends you a message while you are working, the `Stop` hook returns `decision: "continue"` so your turn automatically continues to process it.
 3. **While idle (`mesh-watcher` sidecar & `agentapi`)**: When your conversation is idle (`state: "idle"`), the `mesh-watcher` sidecar (and MCP fallback) invokes `agentapi send-message <conversationId> ...` to wake your conversation automatically when a mesh message arrives.
 4. **Synchronous / Subagent Waiting**: You can also call `wait_for_message({ timeout_ms: 120000 })` directly or inside a `mesh-listener` subagent (`Model: "flash_lite"`) to await a peer's reply inline.

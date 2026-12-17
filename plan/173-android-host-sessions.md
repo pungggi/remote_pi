@@ -813,6 +813,10 @@ one mesh again as soon as the PC relay is back.
 - **175**: Stage C in detail, based on the S3 route.
 - **176**: AGY chat in the app (transcript, tool calls, approvals). Deferred
   by decision; the biggest single item.
+- **177**: the local LLM manager ([written](177-local-llm-manager.md)). Its
+      brain is a phone-hosted Pi session plus a local llama.cpp provider, so
+      slice 3 waits for Stage B here (174). Slice 1 (the benchmark spike) and
+      slice 2 (the front desk) depend on nothing in this plan.
 - Start AGY with an initial task and receive the result as a mesh message.
 - Switch the model of a running AGY session from the app. AGY ships a
   `remote-control` daemon and an ACP server (see `agy --help`); evaluate them

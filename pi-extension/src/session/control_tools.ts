@@ -29,6 +29,8 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {
+  AgentKind,
+  ModelTier,
   RpControlOp,
   RpControlRequest,
   RpControlResult,
@@ -91,28 +93,129 @@ interface LocalOutcome {
   ok: boolean;
 }
 
-/** Render a models list with the `← current` marker. When the session's
- *  current model sits OUTSIDE the listed (scoped/enabled) set — e.g. the
- *  default model, or a router-resolved one — surface it as its own line
- *  instead of showing no marker at all (gap seen live in the plan/161 e2e:
- *  the current model never appeared in any list). Shared with the MCP
- *  renderer in mcp/mesh_server.ts. */
+export interface FormattableModel {
+  provider: string;
+  id: string;
+  name?: string;
+  tier?: ModelTier;
+  tags?: readonly string[];
+  note?: string;
+  window_utc?: string;
+  in_window?: boolean;
+}
+
+export interface ModelsCatalogPayload {
+  models: ReadonlyArray<FormattableModel>;
+  current?: FormattableModel | null;
+  agent?: AgentKind;
+  agy_models?: ReadonlyArray<FormattableModel>;
+  agy_available?: boolean;
+  agy_hidden_count?: number;
+  pi_hidden_count?: number;
+}
+
+function formatModelAnnotations(m: FormattableModel): string {
+  let suffix = "";
+  if (m.tier) suffix += `  [${m.tier}]`;
+  if (m.window_utc) {
+    // `in_window` is a snapshot taken when the list is built. Agents pick
+    // models on it, so an OPEN window is labeled as such instead of being
+    // indistinguishable from "no status known".
+    suffix += m.in_window === false
+      ? `  [outside window ${m.window_utc} UTC]`
+      : m.in_window === true
+        ? `  [in window ${m.window_utc} UTC]`
+        : `  [window ${m.window_utc} UTC]`;
+  }
+  const tagText = m.tags && m.tags.length > 0 ? m.tags.join(", ") : "";
+  const noteText = m.note?.trim() ?? "";
+  if (tagText && noteText) suffix += `  (${tagText} — ${noteText})`;
+  else if (tagText) suffix += `  (${tagText})`;
+  else if (noteText) suffix += `  (${noteText})`;
+  return suffix;
+}
+
+/** Render a models list with optional strength tiers / window / notes (plan/181)
+ *  and the `← current` marker. When the session's current model sits OUTSIDE
+ *  the listed (scoped/enabled) set — e.g. the default model, or a
+ *  router-resolved one — surface it as its own line instead of showing no
+ *  marker at all (gap seen live in the plan/161 e2e: the current model never
+ *  appeared in any list). Shared with the MCP renderer in mcp/mesh_server.ts. */
 export function formatModelLines(
-  models: ReadonlyArray<{ provider: string; id: string; name: string }>,
-  current?: { provider: string; id: string; name?: string } | null,
+  models: ReadonlyArray<FormattableModel>,
+  current?: FormattableModel | null,
 ): string[] {
   const lines = models.map((m) => {
     const cur = current && current.provider === m.provider && current.id === m.id ? "  ← current" : "";
-    return `- ${m.provider}/${m.id} — ${m.name}${cur}`;
+    return `- ${m.provider}/${m.id} — ${m.name ?? m.id}${formatModelAnnotations(m)}${cur}`;
   });
   const inList =
     current !== undefined &&
     current !== null &&
     models.some((m) => m.provider === current.provider && m.id === current.id);
   if (current && !inList) {
-    lines.push(`- ${current.provider}/${current.id} — ${current.name ?? current.id}  ← current (outside the listed set)`);
+    lines.push(
+      `- ${current.provider}/${current.id} — ${current.name ?? current.id}${formatModelAnnotations(current)}  ← current (outside the listed set)`,
+    );
   }
   return lines;
+}
+
+/**
+ * Formats a `list_models` result (single-agent or combined Pi + curated AGY).
+ * When no AGY section and no hidden counts are present, output matches
+ * `formatModelLines()` directly.
+ */
+export function formatModelsCatalog(payload: ModelsCatalogPayload): string {
+  const hasCombinedAgy =
+    payload.agent !== "agy" &&
+    (payload.agy_available === true ||
+      (payload.agy_models !== undefined && payload.agy_models.length > 0) ||
+      (payload.agy_hidden_count ?? 0) > 0);
+
+  if (payload.agent === "agy") {
+    const lines = formatModelLines(payload.models, payload.current);
+    const hidden = payload.agy_hidden_count ?? 0;
+    if (hidden > 0) {
+      lines.push(
+        `(${hidden} unconfigured/hidden AGY model${hidden === 1 ? "" : "s"} omitted — configure ~/.pi/piper/models.json or pass include_all:true)`,
+      );
+    }
+    return lines.length > 0 ? lines.join("\n") : "(no models available)";
+  }
+
+  if (!hasCombinedAgy) {
+    const lines = formatModelLines(payload.models, payload.current);
+    const piHidden = payload.pi_hidden_count ?? 0;
+    if (piHidden > 0) {
+      lines.push(`(${piHidden} hidden Pi model${piHidden === 1 ? "" : "s"} omitted — pass include_all:true)`);
+    }
+    return lines.length > 0 ? lines.join("\n") : "(no models available)";
+  }
+
+  const out: string[] = [];
+  out.push("## Pi (headless:true supported)");
+  const piLines = formatModelLines(payload.models, payload.current);
+  if (piLines.length > 0) out.push(...piLines);
+  else out.push("(no Pi models available)");
+  const piHidden = payload.pi_hidden_count ?? 0;
+  if (piHidden > 0) {
+    out.push(`(${piHidden} hidden Pi model${piHidden === 1 ? "" : "s"} omitted — pass include_all:true)`);
+  }
+
+  out.push("");
+  out.push('## AGY (agent:"agy", visible terminal only)');
+  const agyLines = formatModelLines(payload.agy_models ?? []);
+  if (agyLines.length > 0) out.push(...agyLines);
+  const agyHidden = payload.agy_hidden_count ?? 0;
+  if (agyHidden > 0) {
+    out.push(
+      `(${agyHidden} unconfigured/hidden AGY model${agyHidden === 1 ? "" : "s"} omitted — configure ~/.pi/piper/models.json or pass include_all:true)`,
+    );
+  } else if (agyLines.length === 0) {
+    out.push('(no configured AGY models — configure ~/.pi/piper/models.json or pass agent:"agy", include_all:true)');
+  }
+  return out.join("\n");
 }
 
 const AGENT_PARAM = {
@@ -123,15 +226,29 @@ const AGENT_PARAM = {
     "where the target can start it (its `device_info` lists it).",
 };
 
-/** The `agent` tool parameter, checked. It travels only when it is AGY, so
- *  pre-173 peers see the old shape. An unknown value is an error on the calling
- *  side, with the rule and the words of the wire: never a silent fallback to
- *  Pi. Until the review of #132 it was dropped here and read as Pi, while the
- *  wire and the control envelope refused it. */
+const LIST_MODELS_AGENT_PARAM = {
+  type: "string",
+  enum: ["pi", "agy"],
+  description:
+    "Optional filter: omit to list Pi models plus configured AGY models on the host; " +
+    "'pi' for Pi only; 'agy' for AGY only.",
+};
+
+/** The `agent` tool parameter for spawn_worktree, checked. It travels only
+ *  when it is AGY, so pre-173 peers see the old shape. */
 function agentField(agent: unknown): { ok: true; field: { agent?: "agy" } } | { ok: false; message: string } {
   const picked = parseAgentKind(agent);
   if (!picked.ok) return picked;
   return { ok: true, field: picked.agent === "agy" ? { agent: "agy" as const } : {} };
+}
+
+/** The `agent` parameter for list_models: absent/null means "both Pi + curated AGY"
+ *  (omitted on the wire for pre-181 compat), explicit `"pi"` or `"agy"` filters. */
+function listModelsAgentField(agent: unknown): { ok: true; field: { agent?: AgentKind } } | { ok: false; message: string } {
+  if (agent === undefined || agent === null) return { ok: true, field: {} };
+  const picked = parseAgentKind(agent);
+  if (!picked.ok) return picked;
+  return { ok: true, field: { agent: picked.agent } };
 }
 
 /** Format the single plan/28 ServerMessage reply into tool text. */
@@ -149,9 +266,8 @@ function _formatLocalReply(sm: ServerMessage): LocalOutcome {
     return { text: `FAILED: "${sm.action}": ${sm.error}`, ok: false };
   }
   if (sm.type === "models_list") {
-    const lines = formatModelLines(sm.models, sm.current);
     return {
-      text: lines.length > 0 ? lines.join("\n") : "(no models available)",
+      text: formatModelsCatalog(sm),
       ok: true,
     };
   }
@@ -184,8 +300,19 @@ async function _remoteControl(
     return { text: `FAILED on "${target}": ${res.error ?? "unknown error"}`, ok: false, details: res };
   }
   if (res.action === "list_models") {
-    const lines = formatModelLines(res.models ?? [], res.current);
-    return { text: lines.length > 0 ? lines.join("\n") : "(no models available)", ok: true, details: res };
+    return {
+      text: formatModelsCatalog({
+        models: res.models ?? [],
+        current: res.current,
+        agent: res.agent,
+        agy_models: res.agy_models,
+        agy_available: res.agy_available,
+        agy_hidden_count: res.agy_hidden_count,
+        pi_hidden_count: res.pi_hidden_count,
+      }),
+      ok: true,
+      details: res,
+    };
   }
   if (res.action === "session_shutdown") {
     return {
@@ -378,29 +505,50 @@ export function registerSessionControlTools(pi: ExtensionAPI, deps: SessionContr
     name: "list_models",
     label: "List Models",
     description:
-      "List the models available to a session — your own registry when `target` is " +
-      "omitted, or a REMOTE peer's registry by address (peers on other machines may " +
-      "have different providers/auth configured). Shows the current model. Use before " +
-      "model_set or before spawning a worktree session with a specific model.",
-    promptSnippet: "list_models({target?, agent?}): models + current of self or a peer; agent:'agy' = the Antigravity CLI's models there. Cheap; call freely.",
+      "List the models available to a session — your own host when `target` is " +
+      "omitted, or a REMOTE peer's host by address (peers on other machines may " +
+      "have different providers/auth configured). Includes configured strength " +
+      "tiers (fast/mid/strong/frontier), UTC windows, and curated AGY models from " +
+      "`~/.pi/piper/models.json` when AGY is available (unconfigured AGY models " +
+      "are filtered out unless `include_all: true`). Use before model_set or spawn_worktree.",
+    promptSnippet:
+      "list_models({target?, agent?, include_all?}): Pi + configured AGY models with strength tiers (fast/mid/strong/frontier) and current model. Unconfigured AGY models are hidden unless include_all:true. Cheap; call freely.",
     parameters: jsonSchema({
       type: "object",
-      properties: { target: TargetParam, agent: AGENT_PARAM },
+      properties: {
+        target: TargetParam,
+        agent: LIST_MODELS_AGENT_PARAM,
+        include_all: {
+          type: "boolean",
+          description:
+            "When true, include explicitly hidden models and all unconfigured AGY models (default: false).",
+        },
+      },
     }),
     execute: async (_id, params) => {
-      const { target, agent } = params as { target?: string; agent?: string };
+      const { target, agent, include_all } = params as {
+        target?: string;
+        agent?: string;
+        include_all?: boolean;
+      };
       const peer = deps.getPeer();
       const t = _resolveTarget(peer, target);
       if (t && "error" in t) return { content: [{ type: "text", text: t.error }], details: { ok: false } };
       // Plan/173 — an unknown agent is refused here, before anything is
       // dispatched or sent, instead of being read as Pi further down.
-      const pickedAgent = agentField(agent);
+      const pickedAgent = listModelsAgentField(agent);
       if (!pickedAgent.ok) {
         return { content: [{ type: "text", text: pickedAgent.message }], details: { ok: false } };
       }
+      const includeField = include_all === true ? { include_all: true as const } : {};
       const out = t && "target" in t
-        ? await _remoteControl(peer!, t.target, { op: "list_models", ...pickedAgent.field })
-        : _formatLocalReply(await deps.dispatchLocal({ type: "list_models", id: newControlId(), ...pickedAgent.field }));
+        ? await _remoteControl(peer!, t.target, { op: "list_models", ...pickedAgent.field, ...includeField })
+        : _formatLocalReply(await deps.dispatchLocal({
+          type: "list_models",
+          id: newControlId(),
+          ...pickedAgent.field,
+          ...includeField,
+        }));
       return { content: [{ type: "text", text: out.text }], details: { ok: out.ok } };
     },
   });

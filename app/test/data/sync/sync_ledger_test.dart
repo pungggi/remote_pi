@@ -149,6 +149,27 @@ void main() {
       );
       expect((legacy as SessionHistory).currentSeq, isNull);
     });
+
+    test('SessionHistory user_input carries origin_id (plan/178; absent on '
+        'older Pis)', () {
+      SessionHistory history(String event) => decodeServer(
+            '{"type":"session_history","in_reply_to":"s1",'
+            '"session_started_at":1111,"events":[$event],"eos":true}',
+          ) as SessionHistory;
+
+      final named = history(
+        '{"ts":5,"type":"user_input","id":"sync_5",'
+        '"origin_id":"msg-1","text":"hi"}',
+      );
+      expect((named.events.single as UserInputEvt).originId, 'msg-1');
+      expect((named.events.single as UserInputEvt).id, 'sync_5',
+          reason: 'the row id is unchanged');
+
+      final old = history(
+        '{"ts":5,"type":"user_input","id":"sync_5","text":"hi"}',
+      );
+      expect((old.events.single as UserInputEvt).originId, isNull);
+    });
   });
 
   group('ordered apply', () {

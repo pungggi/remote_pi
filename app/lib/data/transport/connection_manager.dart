@@ -350,6 +350,14 @@ class ConnectionManager extends Service {
   IChannel? get channel =>
       _status is StatusOnline ? (_status as StatusOnline).channel : null;
 
+  /// Plan 177 — the active channel's way into a room other than the
+  /// active one, when its transport has one (production: WsTransport).
+  /// Null when offline. The active session is never moved by it.
+  IRoomChannel? get roomChannel {
+    final active = channel;
+    return active is IRoomChannel ? active as IRoomChannel : null;
+  }
+
   /// The peer this manager is currently driving (online, connecting, or
   /// retrying). Null when there is no active peer (NoPeer / Offline-noRetry
   /// / fresh after disconnect()).
