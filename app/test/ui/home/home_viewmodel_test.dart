@@ -209,6 +209,11 @@ class _RecordingActions implements IActionsRepository {
   int restarts = 0;
   Object? restartError;
   Future<void> Function()? onRestart;
+  DaemonControlResult nextRestartResult = const DaemonRestartResult(
+    daemon: 'device',
+    restarted: true,
+  );
+  void Function()? onStart;
 
   @override
   Future<DaemonControlResult> restartDeviceDaemon() async {
@@ -216,7 +221,7 @@ class _RecordingActions implements IActionsRepository {
     final err = restartError;
     if (err != null) throw err;
     await onRestart?.call();
-    return DaemonRestartResult(daemon: 'device', restarted: true);
+    return nextRestartResult;
   }
 
   // Plan/148 — worktree registry + remove bookkeeping.
@@ -276,6 +281,7 @@ class _RecordingActions implements IActionsRepository {
     String? name,
   }) async {
     startCalls.add(_StartCall(cwd: cwd, name: name));
+    onStart?.call();
     final err = startErrorOnce;
     if (err != null) {
       startErrorOnce = null;
@@ -1522,6 +1528,206 @@ void main() {
         expect(h.actions.restarts, 1);
         expect(h.actions.openCalls, hasLength(1));
         expect(h.actions.startCalls, isEmpty);
+        await teardown(h.vm, h.conn);
+      },
+    );
+
+    test(
+      'L1: two actions for two different peers run two independent repairs and name their own device',
+      () async {
+        final chA = _ControllableChannel();
+        final chB = _ControllableChannel();
+        final peerB = const PeerRecord(
+          remoteEpk: 'epk_B',
+          sessionName: 'laptop',
+          nickname: 'Laptop',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        );
+        final storage = _FakeStorage([_peerA, peerB]);
+        final conn = ConnectionManager(
+          factory: (peer, _) async {
+            if (peer.remoteEpk == 'epk_B') return chB;
+            return chA;
+          },
+          storage: storage,
+          emitDebounce: Duration.zero,
+        );
+        final prefs = Preferences(_FakeSecureStorage());
+        final actions = _RecordingActions();
+        final vm = HomeViewModel(
+          storage,
+          prefs,
+          conn,
+          actions,
+          _stubCompletion(),
+          daemonReturnWait: const Duration(milliseconds: 120),
+        );
+        await conn.connectTo(_peerA);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        chA.pushControl(
+          const RoomAnnounced(
+            peer: 'epk_A',
+            roomId: kDeviceRoom,
+            startedAt: 1,
+            keeper: true,
+          ),
+        );
+        chA.pushControl(
+          const RoomAnnounced(
+            peer: 'epk_B',
+            roomId: kDeviceRoom,
+            startedAt: 1,
+            keeper: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // Start A first so it is mid-repair when B starts its own repair.
+        final fA = expectLater(
+          vm.startSession(epk: 'epk_A', cwd: '/a'),
+          throwsA(
+            isA<ActionFailure>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('Pi A'), contains('did not come back')),
+            ),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        final fB = expectLater(
+          vm.startSession(epk: 'epk_B', cwd: '/b'),
+          throwsA(
+            isA<ActionFailure>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('Laptop'), contains('did not come back')),
+            ),
+          ),
+        );
+
+        await Future.wait([fA, fB]);
+        expect(actions.restarts, 2);
+        await teardown(vm, conn);
+      },
+    );
+
+    test(
+      'L2: room change during repair wait still sends restart and retry to kDeviceRoom',
+      () async {
+        final h = await harness();
+        h.ch.pushControl(
+          const RoomAnnounced(peer: 'epk_A', roomId: kDeviceRoom, startedAt: 1),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        final roomsAtStart = <String>[];
+        final roomsAtRestart = <String>[];
+        h.actions.onStart = () => roomsAtStart.add(h.conn.activeRoomId);
+        h.actions.startErrorOnce =
+            const ActionFailure('No answer from Alpha.', timedOut: true);
+        h.actions.onRestart = () async {
+          roomsAtRestart.add(h.conn.activeRoomId);
+          // Simulate another action switching activeRoomId mid-repair.
+          h.conn.switchRoom('other-room');
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          h.ch.pushControl(
+            const RoomAnnounced(peer: 'epk_A', roomId: kDeviceRoom, startedAt: 2),
+          );
+        };
+
+        final r = await h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj');
+        expect(r.ok, isTrue);
+        expect(roomsAtRestart, [kDeviceRoom]);
+        expect(roomsAtStart, [kDeviceRoom, kDeviceRoom]);
+        await teardown(h.vm, h.conn);
+      },
+    );
+
+    test(
+      'L3: dispose during _waitForOnline cancels timer and ends immediately with "cancelled"',
+      () async {
+        final storage = _FakeStorage([_peerA]);
+        final conn = ConnectionManager(
+          // Failing factory puts ConnectionManager into StatusReconnecting so
+          // startSession enters _waitForOnline instead of proceeding.
+          factory: (_, _) => Future<IChannel>.error(StateError('offline')),
+          storage: storage,
+          emitDebounce: Duration.zero,
+        );
+        final prefs = Preferences(_FakeSecureStorage());
+        final actions = _RecordingActions();
+        final vm = HomeViewModel(
+          storage,
+          prefs,
+          conn,
+          actions,
+          _stubCompletion(),
+          reconnectGrace: const Duration(seconds: 5),
+        );
+        final pending = vm.startSession(epk: 'epk_A', cwd: '/home/me/proj');
+        final expectation = expectLater(
+          pending,
+          throwsA(
+            isA<ActionFailure>().having((e) => e.message, 'message', 'cancelled'),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        vm.dispose();
+        await expectation.timeout(const Duration(seconds: 1));
+        await conn.disconnect();
+        conn.dispose();
+      },
+    );
+
+    test(
+      'L5: a peer refusal passes through unchanged and restarted:false fails fast without waiting',
+      () async {
+        final h = await harness(daemonReturnWait: const Duration(seconds: 5));
+        h.ch.pushControl(
+          const RoomAnnounced(
+            peer: 'epk_A',
+            roomId: kDeviceRoom,
+            startedAt: 1,
+            keeper: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // 1. Peer kill-switch refusal (fromPeer: true) passes through unchanged.
+        h.actions.restartError = const ActionFailure(
+          'remote session control disabled on this peer',
+          fromPeer: true,
+        );
+        await expectLater(
+          h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj'),
+          throwsA(
+            isA<ActionFailure>().having(
+              (e) => e.message,
+              'message',
+              'remote session control disabled on this peer',
+            ),
+          ),
+        );
+
+        // 2. DaemonRestartResult(restarted: false) fails fast without waiting 5 s.
+        h.actions.restartError = null;
+        h.actions.nextRestartResult = const DaemonRestartResult(
+          daemon: 'device',
+          restarted: false,
+          note: 'supervisor backoff active',
+        );
+        await expectLater(
+          h.vm.startSession(epk: 'epk_A', cwd: '/home/me/proj'),
+          throwsA(
+            isA<ActionFailure>().having(
+              (e) => e.message,
+              'message',
+              'supervisor backoff active',
+            ),
+          ),
+        ).timeout(const Duration(seconds: 1));
+
         await teardown(h.vm, h.conn);
       },
     );

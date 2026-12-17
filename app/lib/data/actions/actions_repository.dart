@@ -90,7 +90,16 @@ class ActionFailure implements Exception {
   /// off this flag, never off the wording of [message].
   final bool timedOut;
 
-  const ActionFailure(this.message, {this.timedOut = false});
+  /// `true` when the peer explicitly refused or failed the action (`ActionError`
+  /// on the wire, e.g. `allow_remote_session_control: false`), as opposed to a
+  /// transport/offline/timeout error.
+  final bool fromPeer;
+
+  const ActionFailure(
+    this.message, {
+    this.timedOut = false,
+    this.fromPeer = false,
+  });
 
   @override
   String toString() => 'ActionFailure: $message';
@@ -303,7 +312,10 @@ class ActionsRepository extends Repository implements IActionsRepository {
         p.timeout.cancel();
         if (!p.completer.isCompleted) {
           p.completer.completeError(
-            ActionFailure(error.isEmpty ? 'action failed' : error),
+            ActionFailure(
+              error.isEmpty ? 'action failed' : error,
+              fromPeer: true,
+            ),
           );
         }
       case ModelsList(:final inReplyTo, :final models, :final current):
@@ -701,11 +713,15 @@ class ActionsRepository extends Repository implements IActionsRepository {
     ClientMessage Function(String id) builder, {
     Duration? timeout,
   }) async {
+    if (_disposed) throw const ActionFailure('cancelled');
     // Issue #154 — this used to throw "offline" at once, before anything
     // was sent. It fired whenever a reconnect landed between a caller's own
     // check and this send: on 2026-11-30 and 12-01 "Start session" answered
     // "offline" on a paired phone whose link came back seconds later. A
     // reconnect is usually that short, so wait for it.
+    if (_channel == null && _conn.status is StatusOnline) {
+      _onStatus(_conn.status);
+    }
     final ch = _channel ?? await _waitForChannel();
     final id = 'act_${uuid7()}';
     final completer = Completer<dynamic>();
@@ -746,6 +762,12 @@ class ActionsRepository extends Repository implements IActionsRepository {
   /// made: a link that comes back on ANOTHER session must not receive it.
   /// Nothing is ever re-sent here; the caller decides what is safe to repeat.
   Future<IChannel> _waitForChannel() async {
+    if (_disposed) throw const ActionFailure('cancelled');
+    if (_channel == null && _conn.status is StatusOnline) {
+      _onStatus(_conn.status);
+    }
+    final early = _channel;
+    if (early != null) return early;
     final pinnedPeer = _conn.activePeer?.remoteEpk;
     final pinnedRoom = _conn.activeRoomId;
     final wait = _LinkWait();

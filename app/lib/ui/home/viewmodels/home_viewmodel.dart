@@ -110,15 +110,14 @@ class HomeViewModel extends ViewModel<HomeState> {
   final _notices = StreamController<String>.broadcast();
   Stream<String> get notices => _notices.stream;
 
-  /// One repair at a time: a second action that needs the daemon waits for
-  /// the restart already under way instead of sending its own.
-  Future<void>? _repairInFlight;
+  /// One repair at a time PER PEER (`epk`): concurrent actions for the same
+  /// device share its restart; actions for different devices repair
+  /// independently and keep their own labels.
+  final Map<String, Future<void>> _repairInFlightByPeer = {};
 
-  /// The repair wait that is pending right now (if any), so [dispose] can
-  /// end it instead of leaving a timer behind.
-  Timer? _repairTimer;
-  StreamSubscription<Map<String, List<RoomInfo>>>? _repairSub;
-  Completer<void>? _repairWait;
+  /// Pending waits (`_waitForDaemonState` and `_waitForOnline`) tracked so
+  /// [dispose] cancels their timers and subscriptions immediately.
+  final Set<_PendingWait> _pendingWaits = {};
 
   HomeViewModel(
     this._storage,
@@ -1289,26 +1288,32 @@ class HomeViewModel extends ViewModel<HomeState> {
     }
     if (_disposed) throw const ActionFailure('cancelled');
     try {
+      // Re-assert the device room in case another action switched rooms
+      // while the pre-send repair waited.
+      _conn.switchRoom(kDeviceRoom);
       return await send();
     } on ActionFailure catch (e) {
       if (!e.timedOut || _disposed) rethrow;
       await _repairDeviceDaemon(epk, label);
       if (_disposed) throw const ActionFailure('cancelled');
+      _conn.switchRoom(kDeviceRoom);
       return await send();
     }
   }
 
-  /// Restart the device daemon and wait until it is back. At most one repair
-  /// runs at a time. Throws [ActionFailure] with the cause when the restart
-  /// cannot be sent or the daemon does not come back.
+  /// Restart the device daemon of [epk] and wait until it is back. At most one
+  /// repair per peer runs at a time. Throws [ActionFailure] with the cause
+  /// when the restart cannot be sent, is refused, or the daemon does not return.
   Future<void> _repairDeviceDaemon(String epk, String label) {
-    final inFlight = _repairInFlight;
+    final inFlight = _repairInFlightByPeer[epk];
     if (inFlight != null) return inFlight;
     final repair = _runDeviceDaemonRepair(
       epk,
       label,
-    ).whenComplete(() => _repairInFlight = null);
-    _repairInFlight = repair;
+    ).whenComplete(() {
+      _repairInFlightByPeer.remove(epk);
+    });
+    _repairInFlightByPeer[epk] = repair;
     return repair;
   }
 
@@ -1317,13 +1322,23 @@ class HomeViewModel extends ViewModel<HomeState> {
     _notices.add(
       'The device daemon on $label is not answering. Restarting it…',
     );
+    final DaemonControlResult res;
     try {
-      await _actions.restartDeviceDaemon();
+      _conn.switchRoom(kDeviceRoom);
+      res = await _actions.restartDeviceDaemon();
     } on ActionFailure catch (e) {
-      if (e.message == 'cancelled') rethrow;
+      if (e.message == 'cancelled' || e.fromPeer) rethrow;
       throw ActionFailure(
         'The device daemon on $label is not answering, and the restart could '
         'not be sent. Open Projects and tap Retry, or restart the supervisor.',
+      );
+    }
+    if (res is DaemonRestartResult && !res.restarted) {
+      final note = res.note?.trim();
+      throw ActionFailure(
+        (note != null && note.isNotEmpty)
+            ? note
+            : 'The device daemon on $label could not be restarted.',
       );
     }
     if (_disposed) throw const ActionFailure('cancelled');
@@ -1364,7 +1379,7 @@ class HomeViewModel extends ViewModel<HomeState> {
   /// Waits until [ready] describes the peer's device room, at most [timeout].
   /// [failOnTimeout] decides whether the deadline is an error (the daemon
   /// never came back) or simply the end of the wait (the room never went
-  /// dark). Tracked in [_repairWait] so that [dispose] can end it.
+  /// dark). Tracked in [_pendingWaits] so that [dispose] can end it.
   Future<void> _waitForDaemonState(
     String epk, {
     required Duration timeout,
@@ -1372,76 +1387,61 @@ class HomeViewModel extends ViewModel<HomeState> {
     required bool Function() ready,
   }) async {
     if (ready()) return;
-    final completer = Completer<void>();
-    final sub = _conn.roomsStream.listen((_) {
-      if (ready() && !completer.isCompleted) completer.complete();
+    final wait = _PendingWait();
+    _pendingWaits.add(wait);
+    wait.sub = _conn.roomsStream.listen((_) {
+      if (ready()) wait.complete();
     });
-    final timer = Timer(timeout, () {
-      if (completer.isCompleted) return;
+    wait.timer = Timer(timeout, () {
       if (failOnTimeout) {
-        completer.completeError(
-          const ActionFailure('timeout', timedOut: true),
-        );
+        wait.fail(const ActionFailure('timeout', timedOut: true));
       } else {
-        completer.complete();
+        wait.complete();
       }
     });
-    _repairSub = sub;
-    _repairTimer = timer;
-    _repairWait = completer;
     try {
-      await completer.future;
+      await wait.completer.future;
     } finally {
-      sub.cancel();
-      timer.cancel();
-      if (identical(_repairWait, completer)) {
-        _repairSub = null;
-        _repairTimer = null;
-        _repairWait = null;
-      }
+      wait.close();
+      _pendingWaits.remove(wait);
     }
   }
 
-  void _endRepairWait(ActionFailure withError) {
-    _repairSub?.cancel();
-    _repairTimer?.cancel();
-    final wait = _repairWait;
-    _repairSub = null;
-    _repairTimer = null;
-    _repairWait = null;
-    if (wait != null && !wait.isCompleted) wait.completeError(withError);
+  void _endPendingWaits(ActionFailure withError) {
+    for (final w in List<_PendingWait>.of(_pendingWaits)) {
+      w.close();
+      w.fail(withError);
+    }
+    _pendingWaits.clear();
   }
 
   /// Waits up to [timeout] for the connection to reach [StatusOnline].
   /// Throws [ActionFailure] on timeout or if the VM is disposed mid-wait.
   Future<void> _waitForOnline(Duration timeout) async {
-    final completer = Completer<void>();
-    late final StreamSubscription<ConnectionStatus> sub;
-    sub = _conn.statusStream.listen((s) {
-      if (s is StatusOnline) {
-        sub.cancel();
-        if (!completer.isCompleted) completer.complete();
-      }
+    if (_disposed) throw const ActionFailure('cancelled');
+    if (_conn.status is StatusOnline) return;
+    final wait = _PendingWait();
+    _pendingWaits.add(wait);
+    wait.sub = _conn.statusStream.listen((s) {
+      if (s is StatusOnline) wait.complete();
     });
-    try {
-      await completer.future.timeout(timeout);
-    } on TimeoutException {
-      sub.cancel();
+    wait.timer = Timer(timeout, () {
       final label =
           _conn.activePeer?.nickname ??
           _conn.activePeer?.sessionName ??
           'the computer';
-      throw ActionFailure(
-        'Could not reach $label. Make sure the relay is reachable and '
-        'pi-supervisord is installed (`/remote-pi install`).',
+      wait.fail(
+        ActionFailure(
+          'Could not reach $label. Make sure the relay is reachable and '
+          'pi-supervisord is installed (`/remote-pi install`).',
+        ),
       );
+    });
+    try {
+      await wait.completer.future;
     } finally {
-      if (_disposed && !completer.isCompleted) {
-        sub.cancel();
-        if (!completer.isCompleted) {
-          completer.completeError(const ActionFailure('cancelled'));
-        }
-      }
+      wait.close();
+      _pendingWaits.remove(wait);
     }
   }
 
@@ -1452,12 +1452,33 @@ class HomeViewModel extends ViewModel<HomeState> {
     _roomsSub?.cancel();
     _statusSub?.cancel();
     _sustainedOfflineTimer?.cancel();
-    _endRepairWait(const ActionFailure('cancelled'));
+    _endPendingWaits(const ActionFailure('cancelled'));
     _notices.close();
     _storage.removeListener(_onStorageChanged);
     _completion.removeListener(_reemitHomeList);
     _pendingAskSub?.cancel();
     _pendingAskSub = null;
     super.dispose();
+  }
+}
+
+/// Tracked async wait (subscription + timer) so [HomeViewModel.dispose]
+/// cancels every pending wait immediately with no lingering timer.
+class _PendingWait {
+  final completer = Completer<void>();
+  StreamSubscription<dynamic>? sub;
+  Timer? timer;
+
+  void complete() {
+    if (!completer.isCompleted) completer.complete();
+  }
+
+  void fail(ActionFailure error) {
+    if (!completer.isCompleted) completer.completeError(error);
+  }
+
+  void close() {
+    sub?.cancel();
+    timer?.cancel();
   }
 }

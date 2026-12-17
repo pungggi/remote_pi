@@ -443,6 +443,68 @@ void main() {
       cm.dispose();
     });
 
+    test('L4: a dispatch after dispose fails immediately with "cancelled"', () async {
+      final ch = _FakeChannel();
+      final cm = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: _FakeStorage(),
+      );
+      final repo = ActionsRepository(
+        cm,
+        offlineGrace: const Duration(seconds: 5),
+      );
+      repo.dispose();
+
+      await expectLater(
+        repo.compact(),
+        throwsA(
+          isA<ActionFailure>().having((e) => e.message, 'message', 'cancelled'),
+        ),
+      ).timeout(const Duration(milliseconds: 200));
+      expect(ch.sent, isEmpty);
+      cm.dispose();
+    });
+
+    test('L4: synchronous StatusOnline before statusStream microtask sends without waiting for grace', () async {
+      final ch = _FakeChannel();
+      final cm = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: _FakeStorage(),
+        emitDebounce: Duration.zero,
+      );
+      final repo = ActionsRepository(
+        cm,
+        offlineGrace: const Duration(seconds: 5),
+      );
+
+      // adopt sets _conn.status = StatusOnline synchronously while statusStream
+      // delivers asynchronously on a later microtask.
+      cm.adopt(
+        ch,
+        const PeerRecord(
+          remoteEpk: 'epk_actions',
+          sessionName: 'pi',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
+      expect(cm.status, isA<StatusOnline>());
+      final pending = repo.compact();
+      await Future<void>.delayed(Duration.zero);
+      expect(ch.sent, hasLength(1));
+      final sent = ch.sent.single as SessionCompact;
+      ch.push(
+        ActionOk(
+          inReplyTo: sent.id,
+          action: ActionName.sessionCompact,
+          rawAction: 'session_compact',
+        ),
+      );
+      await pending.timeout(const Duration(milliseconds: 200));
+      repo.dispose();
+      cm.dispose();
+    });
+
     test('pending action fails with a readable message on channel drop', () async {
       final s = await _setup();
       final future = s.repo.compact();
