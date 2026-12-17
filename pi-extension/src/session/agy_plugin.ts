@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +15,7 @@ export const AGY_MESH_PLUGIN_NAME = "remote-pi-mesh";
 export const AGY_MESH_SIDECAR_ID = "mesh-watcher";
 export const AGY_MESH_SIDECAR_KEY = `${AGY_MESH_PLUGIN_NAME}/${AGY_MESH_SIDECAR_ID}`;
 
-const DEFAULT_PLUGIN_VERSION = "0.10.7";
+const DEFAULT_PLUGIN_VERSION = "0.10.17";
 const DEFAULT_AGY_AGENT_NAME = "agy";
 const HOOK_TIMEOUT_SECONDS = 5;
 
@@ -37,10 +38,90 @@ export interface InstalledAgyPluginPaths {
   readonly hooksConfigPath: string;
   readonly hookScriptPath: string;
   readonly hookCmdPath: string;
+  readonly consoleWakeScriptPath: string;
   readonly sidecarManifestPath: string;
   readonly sidecarScriptPath: string;
   readonly rulesPath: string;
   readonly skillPath: string;
+}
+
+/**
+ * Resolves the Antigravity CLI settings file (`~/.gemini/antigravity-cli/settings.json`).
+ */
+export function resolveAgyCliSettingsPath(override?: string): string {
+  if (override) return resolve(override);
+  const home = process.env["REMOTE_PI_HOME"] || homedir();
+  return join(home, ".gemini", "antigravity-cli", "settings.json");
+}
+
+function normalizeTrustEntry(p: string, platform: NodeJS.Platform = process.platform): string {
+  const norm = resolve(p).replace(/[\\/]+$/, "");
+  return platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+/**
+ * Adds `workspaceDir` to `trustedWorkspaces` in Antigravity CLI's
+ * `settings.json` when not already trusted, so `spawn_worktree(agent: "agy")`
+ * and `remote-pi agy` do not stall on the interactive folder-trust prompt in
+ * newly created worktrees.
+ *
+ * Preserves all other settings; returns `false` without overwriting if the
+ * existing file is malformed JSON.
+ */
+export function ensureAgyWorkspaceTrusted(
+  workspaceDir: string,
+  settingsPathOverride?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const settingsPath = resolveAgyCliSettingsPath(settingsPathOverride);
+  const absWorkspace = resolve(workspaceDir);
+  let existing: Record<string, unknown> = {};
+  if (existsSync(settingsPath)) {
+    const raw = readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "");
+    if (raw.trim() !== "") {
+      try {
+        const parsed = JSON.parse(stripJsonComments(raw)) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+        existing = parsed as Record<string, unknown>;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  if (
+    existing["trustedWorkspaces"] !== undefined &&
+    !Array.isArray(existing["trustedWorkspaces"])
+  ) {
+    return false;
+  }
+
+  const prevList = Array.isArray(existing["trustedWorkspaces"])
+    ? existing["trustedWorkspaces"].filter((entry): entry is string => typeof entry === "string")
+    : [];
+  const targetNorm = normalizeTrustEntry(absWorkspace, platform);
+  const alreadyTrusted = prevList.some((entry) => normalizeTrustEntry(entry, platform) === targetNorm);
+  if (alreadyTrusted) return true;
+
+  mkdirSync(dirname(settingsPath), { recursive: true });
+  const payload =
+    JSON.stringify(
+      {
+        ...existing,
+        trustedWorkspaces: [...prevList, absWorkspace],
+      },
+      null,
+      2,
+    ) + "\n";
+  const tmpPath = `${settingsPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmpPath, payload, "utf8");
+    renameSync(tmpPath, settingsPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
+  return true;
 }
 
 /**
@@ -172,6 +253,7 @@ function upsertGlobalMcpConfig(
     command: nodeExec,
     args: [meshServer, "--auto-join"],
     env: {
+      REMOTE_PI_MCP_HOST: "agy",
       REMOTE_PI_MCP_NAME: DEFAULT_AGY_AGENT_NAME,
       REMOTE_PI_MCP_AUTO_JOIN: "1",
     },
@@ -410,6 +492,7 @@ export function ensureAgyMeshPluginInstalled(
   mkdirSync(skillDir, { recursive: true });
 
   const hookCmdPath = join(scriptsDir, "mesh_hook.cmd");
+  const consoleWakeScriptPath = join(scriptsDir, "console_wake.ps1");
   const paths: InstalledAgyPluginPaths = {
     pluginDir,
     pluginManifestPath: join(pluginDir, "plugin.json"),
@@ -418,6 +501,7 @@ export function ensureAgyMeshPluginInstalled(
     hooksConfigPath: join(pluginDir, "hooks.json"),
     hookScriptPath: join(scriptsDir, "mesh_hook.mjs"),
     hookCmdPath,
+    consoleWakeScriptPath,
     sidecarManifestPath: join(sidecarDir, "sidecar.json"),
     sidecarScriptPath: join(sidecarDir, "watcher.mjs"),
     rulesPath: join(rulesDir, "AGENTS.md"),
@@ -428,6 +512,10 @@ export function ensureAgyMeshPluginInstalled(
   copyOrWritePluginManifest(pkgRoot, paths.pluginManifestPath);
   copyIfPresent(join(pkgRoot, "agy-plugin", "scripts", "mesh_hook.mjs"), paths.hookScriptPath);
   copyIfPresent(join(pkgRoot, "agy-plugin", "scripts", "mesh_hook.cmd"), paths.hookCmdPath);
+  copyIfPresent(
+    join(pkgRoot, "agy-plugin", "scripts", "console_wake.ps1"),
+    paths.consoleWakeScriptPath,
+  );
   copyOrWriteSidecarManifest(pkgRoot, paths.sidecarManifestPath);
   copyIfPresent(
     join(pkgRoot, "agy-plugin", "sidecars", AGY_MESH_SIDECAR_ID, "watcher.mjs"),

@@ -13,12 +13,13 @@ send you messages, and you can send messages to them.
 Read this to the end before acting. The protocol is **event-driven**, not
 request/reply. Getting the receive model wrong leaves coordination broken.
 
-**Your tools:** `list_peers` and `agent_send` always, plus the session-control
-set (`session_compact`, `session_reset`, `model_set`, `list_models`,
-`spawn_worktree`). On Antigravity (`agy`) and Claude (MCP), you also have
-`get_messages`, `wait_for_message`, and `mesh_status` (a Pi agent receives
-messages directly into its turn instead — see below). On MCP runtimes the
-session-control tools take a REQUIRED `target` address (you have no Pi
+**Your tools:** `list_peers`, `agent_send`, the project blackboard set
+(`blackboard_read`, `blackboard_put`, `blackboard_update`), and the
+session-control set (`session_compact`, `session_reset`, `model_set`,
+`list_models`, `spawn_worktree`). On Antigravity (`agy`) and Claude (MCP), you
+also have `get_messages`, `wait_for_message`, and `mesh_status` (a Pi agent
+receives messages directly into its turn instead — see below). On MCP runtimes
+the session-control tools take a REQUIRED `target` address (you have no Pi
 session of your own).
 
 ---
@@ -41,6 +42,8 @@ it.** How a message reaches you depends on your runtime:
   - **Start of turn (`PreInvocation` hook):** when unread messages are waiting
     before a prompt runs, the `PreInvocation` hook injects a
     `📨 [remote-pi mesh]` notification reminding you to call `get_messages()`.
+    It names the senders and previews up to three messages (plan/182), so
+    you can judge urgency before reading.
   - **End of turn (`Stop` hook):** if a message arrives while you are executing a
     turn, the `Stop` hook intercepts `NO_TOOL_CALL` and returns
     `decision: "continue"` so your turn continues automatically.
@@ -64,8 +67,9 @@ it.** How a message reaches you depends on your runtime:
   channel push (`📨 Message from …`) may nudge you mid-session; still call
   `get_messages` for the full structured payload.
 
-- **Pi:** the runtime delivers each incoming message directly as a new turn
-  input the moment it arrives — no polling, no `get_messages`. You'll see it
+- **Pi:** the runtime queues each incoming message and delivers it as a turn
+  input when the current turn ends (plan/150), or mid-turn with
+  `mesh_inbox_take` (plan/182). No polling, no `get_messages`. You'll see it
   prefixed `[agent-network] message from "<peer>" (id=…, re=…)`.
 
 Either way: no busy sleep/poll-loop. Replies to your own sends arrive on a
@@ -141,15 +145,24 @@ Each message carries: `from`, `to`, `id`, `re`, and `body`.
 
 ## Sending: `agent_send` returns an ACK status
 
-`agent_send({ to, body, re? })` is how you talk to peers. Every **unicast**
+`agent_send({ to, body, re?, interrupt? })` is how you talk to peers. Every **unicast**
 call returns a status telling you what happened at the recipient. **Always
 inspect the status — it dictates what to do next.**
 
 | Status | Means | What you do |
 |---|---|---|
-| `received` | Broker delivered the envelope. Delivery is reliable — even if the peer is mid-turn, its harness enqueues the message for the next turn. | Move on (or call `wait_for_message` on MCP if synchronous coordination is needed). |
+| `received` | The peer's broker accepted the envelope. Delivery is reliable: a peer that is mid-turn keeps it in its inbox. `received` means queued, not read. | Inspect the busy/queue hint in the result text (or `details.busy`, `details.busy_since`, `details.queue`) to know whether the peer will read it now or later. Put a deadline in the message when it is time-critical (see [While the recipient is busy](#while-the-recipient-is-busy)). |
 | `denied` | No broker confirmed the address. Cross-PC, this is final only after a short grace in which a `received` would have won. | Check `list_peers` for the exact address before sending again. Report to the user. |
 | `timeout` | No ACK (~5s). Transport error — broker down, or peer vanished. | Treat a reasonless timeout as transient. Retry once after ~10s, then escalate. |
+
+**Target busy state and queue depth in `received` ACKs (plan/182 PR2):** a `received` ACK still means queued, never "read". When the target publishes presence, the ACK tells you whether it is mid-turn and how many messages are already waiting ahead of yours:
+
+- **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours. [busy=true busy_since=1734000000000 queue=2]` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox_take` (Pi) or `get_messages` (AGY).
+- **Idle target:** `Delivered to "<to>" — peer idle, nothing queued ahead of yours. [busy=false queue=0]` (on MCP without the quotes). The peer can pick it up right away.
+- **Older target or broker (no presence fields):** the generic delivered text plus `(busy state unknown)`, with no bracket. This is never an error; treat it as unknown, not idle.
+- **Raw fields:** every ACK that carries presence ends with `[busy=… busy_since=… queue=… interrupt=…]`, listing only the fields present. `busy_since` is ms epoch; `interrupt` (`true` | `false`) says whether the target accepts priority interrupts (absent means unknown, never off).
+- **Structured `details` (Pi tool):** carries the same optional `busy` (boolean), `busy_since` (ms epoch, only while busy), `queue` (messages queued ahead of yours), and `interrupt` (boolean).
+- **Interrupts switched off:** if you passed `interrupt: true` and the ACK reports `interrupt: false`, the text warns that the target has interrupts off and your message waits in its FIFO as an ordinary one.
 
 For a trusted Relay failure on a cross-PC unicast, the public statuses remain
 unchanged and the closed transport reason is returned in `details`:
@@ -167,11 +180,119 @@ gain that authority and cannot settle pending operations.
 For `to: "broadcast"` (or a name array), there's no single ACK — it's
 fire-and-forget (`status: "sent"`).
 
-**Delivery is reliable — no retry-on-busy.** A message sent to a peer that's
-mid-turn is still delivered: the peer's harness queues it and processes it on
-its upcoming turn. You never need to retry because a peer was busy. `re=<id>`
-is purely **correlation** — set it so the recipient (and you) can thread an
-answer to a question; it carries no special delivery semantics.
+**Delivery is reliable: no retry-on-busy.** A message sent to a peer that's
+mid-turn is queued in the peer's inbox and read when that turn ends. You never
+need to retry because a peer was busy. `re=<id>` is purely **correlation**:
+set it so the recipient (and you) can thread an answer to a question. It
+carries no special delivery semantics.
+
+---
+
+## While the recipient is busy
+
+"Next turn" depends on the kind of peer, and `received` never means "read".
+
+- **Pi peer**: the message waits in the peer's inbox until its current turn
+  ends. From plan/182 on, a busy Pi peer sees an inbox notice on each further
+  model call and may read one message early with `mesh_inbox_take`. Taking a
+  message sends you a `seen` receipt.
+- **AGY peer**: nudged at its next hook with the count, the senders, and a
+  preview of up to three messages (plan/182), listing urgent (`interrupt: true`)
+  messages first and starting the nudge with `URGENT` when the lead message is
+  urgent (plan/183). It reads with `get_messages`.
+- **Other MCP peers**: notified by their runtime's channel. They read with
+  `get_messages` or `wait_for_message`.
+
+What to do when an answer is time-critical:
+
+- **State a deadline** in the message, for example "answer by 15:30,
+  otherwise I decide alone".
+- **Keep your own turns short**, so replies do not wait behind your work.
+- **Keep shared state on the project blackboard** (`blackboard_read`, `blackboard_put`, `blackboard_update`), not in messages — see [Project blackboard](#project-blackboard).
+- **Check receipts instead of re-sending**: `mesh_inbox_peek` lists `seen`
+  and `steered` receipts for your sends. A `seen` receipt means the peer read
+  your message early; a `steered` receipt means your `interrupt: true` message
+  was injected into a busy Pi peer's active run. No receipt does not mean it
+  was not read: a message read at the end of the recipient's turn sends none.
+
+### Urgent messages (`interrupt: true`, plan/183)
+
+When a correction cannot wait for a busy Pi peer's turn to end, pass
+`interrupt: true` on `agent_send({ to, body, re?, interrupt: true })`:
+
+- **Priority, not abort:** a steered message enters the busy Pi peer's context
+  after its current assistant turn executes its tool calls, before the next
+  model request. In-flight tool calls and model generations still finish first;
+  nothing half done is ever aborted.
+- **On by default, with three guards:**
+  1. **Explicit flag:** only `agent_send(..., { interrupt: true })` sets the
+     wire key (`$rp_interrupt: true`). Never infer urgency from message text.
+     Idle targets, broadcasts, and `agent_request` ignore it.
+  2. **Per-run rate limit:** at most **3** steered messages per agent run
+     (reset at `agent_start`). A 4th urgent message in the same run waits in
+     the FIFO like an ordinary one and sends no receipt.
+  3. **Per-session off switch:** `/remote-pi interrupt off|on|status` toggles
+     it for the running session (`REMOTE_PI_INTERRUPT=off` starts supervised
+     daemons with interrupts off).
+- **`steered` receipt (`{ "$rp_steered": "<id>" }`):** sent back when the
+  steer call succeeded. Shown in `mesh_inbox_peek` and the inbox notice line
+  next to `seen` receipts. Informational only: never starts a turn or settles
+  a delegation.
+- **MCP / AGY limits (plan/183 PR2):** MCP `agent_send` accepts the same
+  `interrupt: true` boolean on unicast sends (ignored on broadcast). When the
+  target is AGY, an urgent message **cannot preempt or steer a running turn**
+  and sends no `$rp_steered` receipt: it takes effect at AGY's next hook by
+  ordering urgent messages before ordinary unread ones in `get_messages`,
+  `wait_for_message`, and sidecar previews, and by starting the `PreInvocation`
+  nudge with `URGENT` naming the urgent message first.
+
+### Reading your own inbox mid-turn (Pi peers)
+
+| Tool | Does | Costs |
+|---|---|---|
+| `mesh_inbox_peek()` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` and `steered` receipts for your sends. | Nothing: the messages stay queued. |
+| `mesh_inbox_take({ id? })` | Reads ONE waiting message now and removes it from the queue. Without `id`, the oldest. | The sender gets a `seen` receipt. The message is not delivered again. |
+
+A `seen` or `steered` receipt means "read early" or "steered into active run",
+not "answered". It never starts a turn: `mesh_inbox_peek` lists it, and the
+inbox notice carries one line about it until you peek or the turn in which it
+was shown ends.
+
+---
+
+## Project blackboard
+
+Pi sessions and MCP peers (`agy` and Claude via `remote-pi-mesh`) working in
+the same repository (including across linked worktrees on this machine) share
+one plain-JSON blackboard under `~/.pi/piper/blackboard/` (outside git, one board
+per working directory). Both runtimes expose the same three tools with
+identical parameters and output, using the peer's `<cwd>@<name>` address as
+caller. Before joining the mesh, an unjoined session falls back to
+`<cwd>@<name>` from local config, so two unjoined sessions in one directory
+share that identity and a `#N` collision suffix assigned later on join can make
+earlier entries belong to another author. Nothing expires silently, and the
+file is touched only when a tool is called.
+
+| Tool | Does |
+|---|---|
+| `blackboard_read({ key?, sinceRevision?, state?, topic? })` | With `key`, reads one full entry. Otherwise lists up to 30 matching entries with 160-character previews. Pass `sinceRevision` to poll cheaply for changes after a known revision. |
+| `blackboard_put({ key, text, topic?, expectedVersion? })` | Creates an `open` entry (`version: 1`) or replaces its text (`version + 1`). Pass `expectedVersion` for optimistic concurrency; omit it for last-write-wins. |
+| `blackboard_update({ key, action })` | `claim` (sets you as `assignee`, `state: "claimed"`; refused if another address holds it), `release` (`open`), `done` (`done`), `reopen` (`open`), or `remove`. |
+
+Rules of use:
+
+- **One fact per entry**: keep entries focused and within limits (200 entries per
+  board, 4000 characters of text, 64 characters of `topic`).
+- **Readable keys**: choose descriptive keys up to 64 characters using `a-z`,
+  `0-9`, `.`, `_`, and `-` (for example `auth.jwt-shape` or `pr1-review`).
+- **Claim before working on a task**: call `blackboard_update({ key, action: "claim" })`
+  before starting so peers see who owns it and duplicate work is refused.
+- **Mark done**: set `action: "done"` when finished (or `release` if you step
+  back).
+- **Never remove another agent's open entry**: `remove` is allowed only to the
+  entry's author while `open` or `claimed`, and to any agent once `done`.
+- **No credentials in the board**: the board is plain JSON on disk — never
+  store secrets, tokens, or passwords.
 
 ---
 
@@ -319,7 +440,7 @@ agent's (pass a `list_peers` address verbatim):
 | `session_compact {target?}` | Compacts the target's context (summarize + truncate). |
 | `session_reset {target?}` | Fresh context in the SAME process — wipes the conversation. Destructive; deliberate use only. |
 | `model_set {provider, model_id, target?}` | Switches the target's model (live + persisted default). `list_models` first — each peer has its OWN registry. |
-| `list_models {target?}` | Lists a peer's available models + its current one. |
+| `list_models {target?, agent?, include_all?}` | Lists available Pi models plus configured AGY models on the target host, annotated with strength tiers (`fast`/`mid`/`strong`/`frontier`), tags/notes, and UTC windows from `~/.pi/piper/models.json`. Unconfigured AGY models are filtered out unless `include_all:true`. |
 | `spawn_worktree {branch?, base?, provider?, model_id?, headless?, target?}` | Creates a git worktree and starts a fresh `pi` session there (visible terminal, optional `--model provider/model_id`). `headless:true` (plan/167) spawns an INVISIBLE transient worker under the Piper supervisor instead — same mesh behavior, no window. |
 | `session_shutdown {target?}` (plan/166) | Gracefully ENDS a session's process. The reply goes out first; the exit lands when the target's current turn settles (busy sessions accept it deferred). Uncommitted work stays in the worktree. For workers that finished their task; prefer `session_reset` to keep the process alive. |
 
@@ -370,7 +491,7 @@ and optionally `wait_for_message`.)
 2. **Discover**: `list_peers()` returns opaque, receiver-local addresses.
    Echo them verbatim; never parse, decode, normalize, or compose them.
    Presence is pull-based.
-3. **Send**: `agent_send({to, body, re?})` → inspect the status.
+3. **Send**: `agent_send({to, body, re?, interrupt?})` → inspect the status.
 4. **Unicast status**: `received | denied | timeout`. `received` queues work
    even for a mid-turn peer. A cross-PC `denied` arrives after a short grace
    and names who denied: check `list_peers`, then decide. Investigate
@@ -410,3 +531,19 @@ senders finish. Don't assume reply order matches send order.
 **Q: Can `body` be binary?**
 A: Not directly. Base64 inside a string if you must. JSON is the intended
 payload.
+
+**Q: An AGY session is gone and nobody closed it. Where can I see when?**
+A: In the registry trace, `agy-registry.log` under `.pi/piper` of the home
+directory (`REMOTE_PI_HOME` if it is set). Every removed conversation record
+leaves one JSON line there:
+
+- **`event`**: `pruned-dead` (the process was no longer alive; noticed when
+  another AGY's mesh server next pruned) or `removed-on-shutdown` (the host
+  exited and its mesh server cleaned up).
+- **`hostPid`, `conversationId`, `workspacePath`, `state`**: the record as it
+  was last written.
+- **`updatedAt`**: the last sign of life. **`ts`**: when the record went.
+
+Nothing in the extension ends an AGY process: there is no idle timeout and no
+keepalive. A `pruned-dead` line therefore means the process died or was ended
+from outside.

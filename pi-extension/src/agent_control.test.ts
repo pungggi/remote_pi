@@ -16,7 +16,7 @@ vi.mock("./actions/agent_models.js", () => ({
   probeAgy: vi.fn(),
 }));
 
-import { listAgyModels } from "./actions/agent_models.js";
+import { listAgyModels, probeAgy } from "./actions/agent_models.js";
 
 type MainModule = typeof import("./main.js");
 
@@ -141,6 +141,79 @@ describe("plan/173 agent selector on $rp_control", () => {
     const r = lastReply(peer);
     expect(r.body.rp_control_result).toMatchObject({ ok: false, action: "list_models" });
     expect(String(r.body.rp_control_result.error)).toBe("boom");
+  });
+
+  test("plan/181: list_models {agent:'agy'} filters unconfigured AGY models when models.json exists unless include_all:true", async () => {
+    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const cfgPath = join(process.env["REMOTE_PI_HOME"]!, ".pi", "piper", "models.json");
+    mkdirSync(join(process.env["REMOTE_PI_HOME"]!, ".pi", "piper"), { recursive: true });
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        models: {
+          "agy:claude-opus-5-5-high": { tier: "frontier", tags: ["review"] },
+        },
+      }),
+      "utf8",
+    );
+    try {
+      const twoModels = [
+        ...AGY_MODELS,
+        { id: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)", provider: "anthropic", reasoning: false, context_window: 0, vision: false },
+      ];
+      main._setPiForTest({ stub: true });
+      vi.mocked(listAgyModels).mockResolvedValue({ ok: true, models: twoModels });
+
+      const peer = await run({ op: "list_models", agent: "agy" }, true);
+      const res = lastReply(peer).body.rp_control_result;
+      expect(res.ok).toBe(true);
+      expect((res.models as Array<{ id: string; tier?: string }>).map((m) => [m.id, m.tier])).toEqual([
+        ["claude-opus-5-5-high", "frontier"],
+      ]);
+      expect(res.agy_hidden_count).toBe(1);
+
+      const peerAll = await run({ op: "list_models", agent: "agy", include_all: true }, true);
+      const resAll = lastReply(peerAll).body.rp_control_result;
+      expect(resAll.ok).toBe(true);
+      expect(resAll.models).toHaveLength(2);
+      expect(resAll.agy_hidden_count).toBeUndefined();
+    } finally {
+      rmSync(cfgPath, { force: true });
+    }
+  });
+
+  test("plan/181: a failing AGY never costs the Pi list its answer and is logged, not swallowed", async () => {
+    main._setPiForTest({ stub: true });
+    vi.mocked(probeAgy).mockResolvedValue(true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const settled = async () => {
+      // The combined path chains probe -> list -> enrich next to the registry
+      // resolution, so one macrotask is not enough to guarantee the reply.
+      const peer = await run({ op: "list_models" });
+      for (let i = 0; i < 500 && peer.sent.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      return lastReply(peer).body.rp_control_result;
+    };
+    try {
+      // `agy models` fails softly: AGY counts as available, the reason is logged.
+      vi.mocked(listAgyModels).mockResolvedValue({ ok: false, message: "Please sign in" });
+      const res = await settled();
+      expect(res.ok).toBe(true);
+      expect(res.agy_available).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/event=agy_models_unavailable reason=Please sign in/));
+
+      // `agy models` throws: same guarantee for the Pi list, other event name.
+      vi.mocked(listAgyModels).mockRejectedValue(new Error("boom"));
+      const resThrow = await settled();
+      expect(resThrow.ok).toBe(true);
+      expect(resThrow.agy_available).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/event=agy_models_failed error=boom/));
+    } finally {
+      warn.mockRestore();
+      vi.mocked(probeAgy).mockReset();
+    }
   });
 
   test("spawn_worktree refuses AGY headless before it touches git", async () => {

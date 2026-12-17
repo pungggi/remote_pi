@@ -35,6 +35,14 @@ export interface DaemonInfo {
    *  filter on this flag so a registry daemon merely NAMED "transient"
    *  cannot false-positive (review f9, PR #103). */
   transient?: boolean;
+  /** Plan/180 — passive busy flag from the child's RPC stream / get_state
+   *  when `state === "running"` (observability only). */
+  busy?: boolean;
+  /** Plan/180 — actual agent name for transient slots (whose `name` field
+   *  remains `"transient"` for backward compatibility). */
+  agent_name?: string;
+  /** Plan/180 — explicit `--model` (`provider/id`) passed at spawn, if any. */
+  model?: string;
 }
 
 /** Requests sent CLI → supervisor. */

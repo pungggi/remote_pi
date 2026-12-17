@@ -4,6 +4,7 @@ import {
   envelope,
   EnvelopeError,
   hasTransportErrorType,
+  seenReceiptId,
   isUuid,
   parse,
   serialize,
@@ -147,5 +148,33 @@ describe("parse rejects malformed envelopes", () => {
   });
   test("missing body", () => {
     expect(() => parse(JSON.stringify({ from: "a", to: "b", id: uuidv7(), re: null }))).toThrow(/body/);
+  });
+});
+
+describe("seenReceiptId (plan/182)", () => {
+  const id = uuidv7();
+
+  test("answers the taken message id of a receipt", () => {
+    expect(seenReceiptId({ $rp_seen: id })).toBe(id);
+    expect(seenReceiptId({ $rp_seen: id, note: "extra keys are allowed" })).toBe(id);
+    expect(
+      seenReceiptId(Object.create(null, { $rp_seen: { value: id } }) as object),
+    ).toBe(id);
+  });
+
+  test("an ordinary reply is never a receipt, whatever its `type` says", () => {
+    expect(seenReceiptId({ type: "seen" })).toBeNull();
+    expect(seenReceiptId({ type: "seen", id })).toBeNull();
+    expect(seenReceiptId({ $rp_control: { op: "list_models" } })).toBeNull();
+  });
+
+  test("rejects a missing or malformed id and non-objects", () => {
+    expect(seenReceiptId({ $rp_seen: "not-a-uuid" })).toBeNull();
+    expect(seenReceiptId({ $rp_seen: 42 })).toBeNull();
+    expect(seenReceiptId({})).toBeNull();
+    expect(seenReceiptId([{ $rp_seen: id }])).toBeNull();
+    expect(seenReceiptId("$rp_seen")).toBeNull();
+    expect(seenReceiptId(null)).toBeNull();
+    expect(seenReceiptId(undefined)).toBeNull();
   });
 });

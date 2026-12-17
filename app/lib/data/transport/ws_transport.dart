@@ -39,7 +39,8 @@ class WsTransportError implements Exception {
   String toString() => 'WsTransportError: $message';
 }
 
-class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo {
+class WsTransport
+    implements PeerTransport, IControlLink, ITransportSecurityInfo, RoomWire {
   final WebSocketChannel _ws;
   final _queue = _MsgQueue();
   final _controlController =
@@ -62,6 +63,12 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
   /// the in-memory flag, matching the relay's strip-frame power exactly).
   bool _ratchetPersisted = false;
   void Function()? _onPeerRatcheted;
+
+  /// Plan 177 — frames waited for in rooms other than the active one.
+  /// Keyed by marker (a UUID, so keys never collide). A frame is kept only
+  /// while it is awaited here, and only if it mentions the marker.
+  final Map<String, String> _awaitedRooms = {};
+  final Map<String, Completer<Uint8List?>> _awaitedFrames = {};
 
   WsTransport._(this._ws);
 
@@ -137,8 +144,16 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
             // the chat they're now viewing. When senderRoom doesn't
             // match the currently-addressed Pi cwd, drop the payload.
             // Legacy Pis without `room` route unconditionally.
+            //
+            // Plan 177 — one exception: while a caller waits for one
+            // particular frame in that room, the frames that mention its
+            // marker are kept and verified below like any other. The test
+            // is a substring search BEFORE the signature round trip, so a
+            // busy background room costs nothing extra.
             if (senderRoom != null && senderRoom != transport._activeRoom) {
-              return; // room-mismatch — drop silently (perf)
+              if (!frameIsAwaited(senderRoom, bytes, transport._awaitedRooms)) {
+                return; // room-mismatch — drop silently (perf)
+              }
             }
             // Security fix 2026-08 + PR #25 follow-up — dual-sig verification.
             //   sig2 present → strict v2 (dest + ts window); invalid → drop,
@@ -179,6 +194,13 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
               }
             } else if (transport._requireSignature) {
               debugPrint('[ws-in] sig=ABSENT-after-ratchet DROPPED');
+              return;
+            }
+            if (senderRoom != null && senderRoom != transport._activeRoom) {
+              // Plan 177 — to whoever waits for it, never to the main
+              // queue: the active session must not see another room's
+              // traffic.
+              transport._handToAwaiter(senderRoom, bytes);
               return;
             }
             transport._queue.add(bytes);
@@ -233,12 +255,14 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
       onError: (e) {
         if (!challengeCompleter.isCompleted) challengeCompleter.completeError(e);
         transport._queue.error(e);
+        transport._resolveAwaiting();
       },
       onDone: () {
         if (!challengeCompleter.isCompleted) {
           challengeCompleter.completeError(const WsTransportError('WS closed during auth'));
         }
         transport._queue.close();
+        transport._resolveAwaiting();
         if (!transport._controlController.isClosed) {
           transport._controlController.close();
         }
@@ -345,8 +369,10 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
     _activeRoom = room;
   }
 
+  /// [room] overrides the destination room for this one frame (plan 177).
+  /// Unset, the frame goes to the active room as before.
   @override
-  Future<void> send(Uint8List data) async {
+  Future<void> send(Uint8List data, {String? room}) async {
     final ct = base64.encode(data);
     // Security fix 2026-08 (dual-sign, PR #25 review #1) + perf 2026-08-20:
     // both signatures are produced by the BACKGROUND Ed25519 worker — the
@@ -360,12 +386,68 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
     final sigV2 = await _sign(v2Bytes);
     _ws.sink.add(jsonEncode({
       'peer': _peerPubkey,
-      'room': _activeRoom,
+      'room': room ?? _activeRoom,
       'ct': ct,
       'sig': base64.encode(sigV1),
       'sig2': base64.encode(sigV2),
       'ts': ts,
     }));
+  }
+
+  @override
+  Future<void> sendToRoom(String roomId, Uint8List data) =>
+      send(data, room: roomId);
+
+  @override
+  Future<Uint8List?> awaitRoomFrame(
+    String roomId,
+    String marker,
+    Duration timeout,
+  ) async {
+    // Registered before the first await: a caller that sends right after
+    // this returns cannot miss the reply.
+    final completer = Completer<Uint8List?>();
+    _awaitedRooms[marker] = roomId;
+    _awaitedFrames[marker] = completer;
+    try {
+      return await completer.future.timeout(timeout, onTimeout: () => null);
+    } finally {
+      _awaitedRooms.remove(marker);
+      _awaitedFrames.remove(marker);
+    }
+  }
+
+  @override
+  void cancelRoomFrame(String marker) {
+    _awaitedRooms.remove(marker);
+    final completer = _awaitedFrames.remove(marker);
+    if (completer != null && !completer.isCompleted) completer.complete(null);
+  }
+
+  /// Gives a verified frame to the awaiter in [room] whose marker it
+  /// carries. Markers are UUIDs, so at most one matches.
+  void _handToAwaiter(String room, Uint8List bytes) {
+    for (final marker in _awaitedRooms.keys.toList()) {
+      if (_awaitedRooms[marker] != room) continue;
+      if (!frameIsAwaited(room, bytes, {marker: room})) continue;
+      _awaitedRooms.remove(marker);
+      final completer = _awaitedFrames.remove(marker);
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(bytes);
+      }
+      return;
+    }
+  }
+
+  /// A closing transport answers nobody: waiters get null instead of
+  /// hanging until their timeout.
+  void _resolveAwaiting() {
+    final waiters = _awaitedFrames.values.toList();
+    _awaitedRooms.clear();
+    _awaitedFrames.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete(null);
+    }
   }
 
   /// Signs on the worker when the seed is available; inline otherwise.
@@ -463,11 +545,34 @@ class WsTransport implements PeerTransport, IControlLink, ITransportSecurityInfo
     }
     await _sub?.cancel();
     _queue.close();
+    _resolveAwaiting();
     if (!_controlController.isClosed) await _controlController.close();
   }
 }
 
 // ---------------------------------------------------------------------------
+
+/// Plan 177 — whether an inbound frame for a room other than the active
+/// one is wanted: only while a caller waits in that room for a marker the
+/// payload contains.
+///
+/// Pure, so the rule is tested without a socket. [awaitedRooms] maps each
+/// marker to the room it is waited in.
+bool frameIsAwaited(
+  String room,
+  Uint8List payload,
+  Map<String, String> awaitedRooms,
+) {
+  if (awaitedRooms.isEmpty) return false;
+  String? text;
+  for (final entry in awaitedRooms.entries) {
+    if (entry.value != room) continue;
+    // Decoded once per frame at most, and only for a room somebody waits in.
+    text ??= utf8.decode(payload, allowMalformed: true);
+    if (text.contains(entry.key)) return true;
+  }
+  return false;
+}
 
 class _MsgQueue {
   final _buf = <Uint8List>[];

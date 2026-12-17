@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { roomIdFor } from "../rooms.js";
+import { isInterruptBody } from "../session/interrupt_policy.js";
 
 const MAX_PREVIEW_ITEMS = 5;
 const MAX_BODY_PREVIEW_CHARS = 120;
@@ -33,6 +34,7 @@ export interface InboxPreviewItem {
   readonly re: string | null;
   readonly at: string;
   readonly bodyPreview: string;
+  readonly urgent?: boolean;
 }
 
 export interface InboxStateRecord {
@@ -124,6 +126,23 @@ export function normalizeWorkspacePath(p: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
+/**
+ * Plan/183 PR2 — stable partition: urgent messages (`$rp_interrupt: true`)
+ * come before ordinary unread messages, preserving arrival order inside each
+ * group so nothing is dropped, duplicated, or starved.
+ */
+export function prioritizeUrgentMessages(
+  messages: readonly InboxMessageLike[],
+): InboxMessageLike[] {
+  const urgent: InboxMessageLike[] = [];
+  const normal: InboxMessageLike[] = [];
+  for (const msg of messages) {
+    if (isInterruptBody(msg.body)) urgent.push(msg);
+    else normal.push(msg);
+  }
+  return urgent.length === 0 ? [...normal] : [...urgent, ...normal];
+}
+
 function buildInboxRecord(params: WriteInboxStateParams): InboxStateRecord {
   const lastMsg = params.messages[params.messages.length - 1];
   return {
@@ -135,13 +154,16 @@ function buildInboxRecord(params: WriteInboxStateParams): InboxStateRecord {
     unreadCount: params.messages.length,
     lastMessageId: lastMsg?.id ?? null,
     updatedAt: Date.now(),
-    preview: params.messages.slice(0, MAX_PREVIEW_ITEMS).map((m) => ({
-      id: m.id,
-      from: m.from,
-      re: m.re,
-      at: m.at,
-      bodyPreview: formatBodyPreview(m.body),
-    })),
+    preview: prioritizeUrgentMessages(params.messages)
+      .slice(0, MAX_PREVIEW_ITEMS)
+      .map((m) => ({
+        id: m.id,
+        from: m.from,
+        re: m.re,
+        at: m.at,
+        bodyPreview: formatBodyPreview(m.body),
+        ...(isInterruptBody(m.body) ? { urgent: true } : {}),
+      })),
   };
 }
 
@@ -332,7 +354,7 @@ export class MeshInbox {
   }
 
   peekAll(): readonly InboxMessageLike[] {
-    return this.messages;
+    return prioritizeUrgentMessages(this.messages);
   }
 
   push(msg: InboxMessageLike): void {
@@ -353,7 +375,8 @@ export class MeshInbox {
 
   drainAll(): InboxMessageLike[] {
     if (this.messages.length === 0) return [];
-    const drained = this.messages.splice(0);
+    const drained = prioritizeUrgentMessages(this.messages);
+    this.messages.length = 0;
     this.notifyStateChange();
     return drained;
   }
@@ -369,7 +392,7 @@ export class MeshInbox {
         i++;
       }
     }
-    return matched;
+    return prioritizeUrgentMessages(matched);
   }
 
   waitForMessage(options: WaitForMessageOptions = {}): Promise<WaitForMessageResult> {

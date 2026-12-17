@@ -240,6 +240,7 @@ const {
 const {
   default: extension,
   _getState,
+  _messageOriginsForTest,
   _getRoomMetaForTest,
   _setMessageBufferForTest,
   _setSessionStartedAtForTest,
@@ -399,6 +400,7 @@ describe("extension default export", () => {
     expect(registeredCommands).toContain("remote-pi uninstall");
     // Cross-PC peer inventory (plan/25 W D)
     expect(registeredCommands).toContain("remote-pi peers");
+    expect(registeredCommands).toContain("remote-pi mesh");
   });
 
   test("restart-supervisor maps to the right OS command sequence per platform", () => {
@@ -423,8 +425,8 @@ describe("extension default export", () => {
     // 9 plan-25 (base, incl. setup) + 2 daemon registry (W1) + 6 fleet ops (W2)
     // + 2 install (W3) + 1 cross-PC inventory (plan-25 W D) + 1 cron (plan-39)
     // + 1 rename (plan/41) + set-advertise (plan/102) + relay + config (#119)
-    // + doctor (plan/159).
-    expect(registeredCommands).toHaveLength(25);
+    // + doctor (plan/159) + mesh inspector (plan/180) + interrupt (plan/183).
+    expect(registeredCommands).toHaveLength(27);
     // `relay` is back as ONE command with verbs (start/stop/status/url), not the
     // five separate registrations plan/19 trimmed — the README documents it and
     // without it every `/remote-pi relay …` silently reprinted the status panel.
@@ -1387,6 +1389,150 @@ describe("agent-network mesh delivery", () => {
     expect(meshContents(bSend)).toEqual([expect.stringContaining("replacement-session")]);
     expect(meshContents(bSend)[0]).not.toContain("old-session");
   });
+
+  // Plan/182 — inbox notice (context only) and `seen` receipts
+  describe("early read (plan/182)", () => {
+    const N1 = "0195b000-0000-7000-8000-0000000000a1";
+    const N2 = "0195b000-0000-7000-8000-0000000000a2";
+    const N3 = "0195b000-0000-7000-8000-0000000000a3";
+    const N4 = "0195b000-0000-7000-8000-0000000000a4";
+    const history = [{ role: "user", content: "hello" }];
+    const notices = (h: ReturnType<typeof captureEventHarness>) =>
+      (h.handler("context")({ type: "context", messages: history }) as { messages: unknown[] }).messages;
+    const lastNotice = (h: ReturnType<typeof captureEventHarness>) =>
+      (notices(h)[notices(h).length - 1] as { content?: string } | undefined)?.content ?? "";
+    const busySession = () => {
+      const a = session();
+      let idle = false;
+      const aCtx = { isIdle: () => idle };
+      a.handler("session_start")({ type: "session_start" }, aCtx);
+      a.handler("agent_start")({ type: "agent_start" }, aCtx);
+      _activateMeshDeliveryOwnerForTest(a.pi, aCtx);
+      ext.seenReceipts.clear();
+      return { a, aCtx, setIdle: (value: boolean) => { idle = value; } };
+    };
+
+    test("a busy owner gets one context-only inbox notice per model call; an idle one gets none", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(50_000);
+      const { a, aCtx, setIdle } = busySession();
+
+      // Nothing waits: the hook returns exactly what it returned before.
+      expect(notices(a)).toEqual(history);
+
+      _deliverMeshMessageToAgentForTest({ id: N1, from: "/work/repo@worker", re: null, body: "Can you check the build?" });
+      vi.setSystemTime(274_000);
+      _deliverMeshMessageToAgentForTest({ id: N2, from: "/work/repo@reviewer", re: N1, body: "done" });
+      await Promise.resolve();
+
+      const messages = notices(a);
+      expect(messages).toHaveLength(2);
+      expect(messages[0]).toBe(history[0]);
+      const notice = messages[1] as { role: string; customType: string; content: string; display: boolean };
+      expect(notice).toMatchObject({ role: "custom", customType: "remote-pi:inbox-notice", display: true });
+      expect(notice.content.split("\n")).toEqual([
+        "[remote-pi inbox] 2 mesh messages are waiting behind this turn (oldest for 3 min), not delivered yet.",
+        `- /work/repo@worker (id=${N1}): "Can you check the build?"`,
+        `- /work/repo@reviewer (id=${N2}): "done" (reply)`,
+        "Read one now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), or list them with " +
+          "mesh_inbox_peek(). Leave them and they are delivered when this turn ends.",
+      ]);
+
+      // Context only: nothing was appended to the transcript while busy.
+      expect(sent(a)).not.toHaveBeenCalled();
+      // The messages still wait, so the next call repeats the notice.
+      expect(notices(a)).toHaveLength(2);
+
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      setIdle(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(meshContents(sent(a))).toHaveLength(2);
+      expect(notices(a)).toEqual(history);
+    });
+
+    test("an unread receipt is a one-line notice of its own and repeats until peek or turn end", async () => {
+      vi.useFakeTimers();
+      const { a, aCtx } = busySession();
+
+      // Empty inbox, no receipt: nothing.
+      expect(notices(a)).toEqual(history);
+
+      // Empty inbox, unread receipts from two readers of one message: one
+      // line about one message, on every call of the turn.
+      ext.seenReceipts.record(N1, "/work/repo/worker", Date.now());
+      ext.seenReceipts.record(N1, "/work/repo/reviewer", Date.now());
+      expect(notices(a)).toHaveLength(2);
+      expect(lastNotice(a)).toBe(
+        "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
+      );
+      expect(ext.seenReceipts.unreadCount()).toBe(2);
+      expect(notices(a)).toHaveLength(2);
+
+      // With a waiting message the receipt rides along.
+      _deliverMeshMessageToAgentForTest({ id: N2, from: "/work/repo/worker", re: null, body: "next?" });
+      await Promise.resolve();
+      expect(lastNotice(a)).toContain(`- /work/repo/worker (id=${N2}): "next?"`);
+      expect(lastNotice(a)).toContain("Seen by its recipient: 1 of your messages");
+
+      // peek reads the receipts: the line is gone.
+      ext.seenReceipts.markAllRead();
+      expect(lastNotice(a)).not.toContain("Seen by");
+
+      // The end of the turn retires only what a model call showed. A receipt
+      // that arrived after the last call stays unread and is shown next turn.
+      ext.seenReceipts.record(N3, "/work/repo/worker", Date.now());
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      expect(ext.seenReceipts.unreadCount()).toBe(1);
+      expect(lastNotice(a)).toContain("Seen by its recipient: 1 of your messages");
+      a.handler("agent_end")({ type: "agent_end" }, aCtx);
+      expect(ext.seenReceipts.unreadCount()).toBe(0);
+    });
+
+    test("a seen receipt is recorded, never delivered, and does not settle a delegation", async () => {
+      vi.useFakeTimers();
+      const a = session();
+      const aCtx = { isIdle: () => true };
+      a.handler("session_start")({ type: "session_start" }, aCtx);
+      _activateMeshDeliveryOwnerForTest(a.pi, aCtx);
+      const aSend = sent(a);
+      ext.seenReceipts.clear();
+      ext.delegations.reset();
+
+      const token = ext.delegations.beginSend({
+        to: "/work/repo/worker", body: "check the build", source: "agent_send",
+      });
+      ext.delegations.settleSend(token, { ok: true, id: N1, status: "received" });
+      expect(ext.delegations.list()[0]).toMatchObject({ id: N1, status: "delivered", replyCount: 0 });
+
+      vi.setSystemTime(900_000);
+      // The receipt names the taken message in its body and leaves `re` unused.
+      _deliverMeshMessageToAgentForTest({ id: N2, from: "/work/repo/worker", re: null, body: { $rp_seen: N1 } });
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(ext.seenReceipts.list(900_000)).toEqual([
+        { id: N1, seenBy: "/work/repo/worker", seenAt: 900_000, ageMs: 0 },
+      ]);
+      // No turn and no transcript entry for a receipt.
+      expect(aSend).not.toHaveBeenCalled();
+      expect(ext.delegations.list()[0]).toMatchObject({ status: "delivered", replyCount: 0 });
+
+      // A receipt that carries a `re` anyway is still only a receipt.
+      _deliverMeshMessageToAgentForTest({ id: N3, from: "/work/repo/reviewer", re: N1, body: { $rp_seen: N1 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(aSend).not.toHaveBeenCalled();
+      expect(ext.delegations.list()[0]).toMatchObject({ status: "delivered", replyCount: 0 });
+      expect(ext.seenReceipts.list()).toHaveLength(2);
+
+      // An ordinary reply is what reaches the agent and settles the delegation,
+      // even when its body happens to carry `type: "seen"`.
+      _deliverMeshMessageToAgentForTest({ id: N4, from: "/work/repo/worker", re: N1, body: { type: "seen", answer: 42 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(meshContents(aSend)).toHaveLength(1);
+      expect(ext.delegations.list()[0]).toMatchObject({ status: "completed", replyCount: 1 });
+      expect(ext.seenReceipts.list()).toHaveLength(2);
+    });
+  });
 });
 
 // ── user_input mirroring (local terminal / RPC) ───────────────────────────────
@@ -2144,6 +2290,68 @@ describe("multi-channel broadcast (W2D)", () => {
     expect(docs[0]!.allow_network).toBeUndefined();
   });
 
+  test("tab push broadcasts kind html + viewer tab, bytes stay off the wire (plan/179)", async () => {
+    await _pairForTest("ownerA__1234567890");
+
+    type CapturedTool = {
+      name: string;
+      execute: (id: string, p: Record<string, unknown>) => Promise<{
+        content?: { text?: string }[];
+        details?: Record<string, unknown>;
+      }>;
+    };
+    const tools: CapturedTool[] = [];
+    const capturePi = {
+      on: () => undefined,
+      registerCommand: () => undefined,
+      registerTool(t: CapturedTool) { tools.push(t); },
+      registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: () => undefined, sendUserMessage: () => undefined,
+    } as unknown as ExtensionAPI;
+    (extension as ExtensionFactory)(capturePi);
+    const showFile = tools.find((t) => t.name === "show_file");
+    expect(showFile).toBeDefined();
+
+    const tabDoc = {
+      format: "bass-tab-v1",
+      title: "Stay With Me",
+      tuning: ["E", "A", "D", "G"],
+      measures: [{ n: 1, events: [{ type: "note", t: 0, dur: 16, string: "E", fret: 0 }] }],
+    };
+    const tabPath = join(tmpdir(), `pi-show-file-${Date.now()}.json`);
+    writeFileSync(tabPath, JSON.stringify(tabDoc));
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    const result = await showFile!.execute("tab-1", { path: tabPath });
+    rmSync(tabPath, { force: true });
+
+    // Tool result to the model: metadata only, kind "tab".
+    expect(result.details).toMatchObject({
+      shown: true, kind: "tab", mime: "text/html",
+    });
+
+    const docs = relayRef.current!.send.mock.calls.slice(sendsBefore)
+      .map((c) => c[0] as string)
+      .map(decodeSentCt)
+      .filter((d) => d.inner.type === "agent_file_ref")
+      .map((d) => d.inner as Record<string, unknown>);
+    expect(docs).toHaveLength(1);
+    const ref = docs[0]!;
+    // The wire kind stays "html" (every app decodes it); the NEW viewer hint
+    // upgrades new apps while old apps ignore the unknown field.
+    expect(ref.kind).toBe("html");
+    expect(ref.viewer).toBe("tab");
+    expect(ref.mime).toBe("text/html");
+    expect(ref.name).toBe(basename(tabPath));
+    expect(typeof ref.bytes).toBe("number");
+    expect((ref.bytes as number)).toBeGreaterThan(JSON.stringify(tabDoc).length);
+    // No bytes on the wire — neither the JSON nor the filled HTML.
+    expect(ref.data).toBeUndefined();
+    expect(JSON.stringify(docs)).not.toContain("bass-tab-v1");
+    expect(JSON.stringify(docs)).not.toContain("__TAB_DATA__");
+  });
+
   test("session_sync from owner A → session_history reply only to A", async () => {
     await _pairForTest("ownerA__1234567890");
     await _pairAdditionalForTest("ownerB__abcdefghij", "Android");
@@ -2310,6 +2518,10 @@ describe("multi-channel broadcast (W2D)", () => {
     _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
 
     harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
+    // The SDK starts the run before its first turn: agent_start is what bumps
+    // the run generation, and with it protects this run's turn id from the
+    // previous run's end-of-run timer (which clears dead ids).
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
     harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
     await new Promise<void>((r) => setImmediate(r));
     const sendsBeforeA = relayRef.current!.send.mock.calls.length;
@@ -2331,6 +2543,7 @@ describe("multi-channel broadcast (W2D)", () => {
 
     sendUserMessage.mockClear();
     harness.handler("input")({ type: "input", text: "primary 2", source: "interactive" });
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
     harness.handler("turn_start")({ type: "turn_start", turnIndex: 1, timestamp: 1 });
     await new Promise<void>((r) => setImmediate(r));
     const sendsBeforeB = relayRef.current!.send.mock.calls.length;
@@ -2912,6 +3125,113 @@ describe("multi-channel broadcast (W2D)", () => {
     });
   });
 
+  test("a turn typed in the terminal that ends while no app is attached does not leave the room busy", async () => {
+    // Found on a phone on 2026-12-08: a follow-up sent to an idle session never
+    // ran. The turn before it was typed in the terminal and ended while the app
+    // was closed, so its `local_` id was never cleared: only `resume_` ids were
+    // dropped at the end of a run, and app ids only with an app attached. The
+    // room then looked busy for good.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    const sendUserMessage = vi.fn();
+    _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+
+    harness.handler("input")({ type: "input", text: "typed in the terminal", source: "interactive" });
+    harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
+    harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(_getCurrentTurnIdForTest()).toMatch(/^local_/);
+
+    // The app goes away before the run ends (screen off, app closed).
+    const attached = [...ext.activePeers];
+    ext.activePeers.clear();
+    harness.handler("agent_end")({ type: "agent_end" });
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    // The run is over: nothing is busy any more.
+    expect(_getCurrentTurnIdForTest()).toBeNull();
+
+    // So a follow-up sent afterwards starts a turn now, instead of being
+    // parked for a turn end that already happened.
+    // The app is back when the follow-up arrives.
+    for (const [k, v] of attached) ext.activePeers.set(k, v);
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "ownerA__1234567890",
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message",
+        id: "msg-followup-after",
+        text: "nice",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+
+    expect(sendUserMessage).toHaveBeenCalledWith("nice", { deliverAs: "steer" });
+    expect(_getCurrentTurnIdForTest()).toBe("msg-followup-after");
+  });
+
+  test("a follow-up drained at the end of a run keeps its id until its own run starts", async () => {
+    // The drain happens inside agent_end, so the next run's id is seeded
+    // BEFORE its agent_start (which is what bumps the run generation). The
+    // end-of-run timer must clear only the id the ended run had, or it wipes
+    // the new run's id whenever it runs inside that gap.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    const sendUserMessage = vi.fn();
+    _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+
+    harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
+    harness.handler("agent_start")({ type: "agent_start" }, {} as never);
+    harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
+    await new Promise<void>((r) => setImmediate(r));
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "ownerA__1234567890",
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message",
+        id: "msg-continuation",
+        text: "and then this",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(sendUserMessage).not.toHaveBeenCalled();
+
+    // The turn ends first, so the room is idle; then the run ends: the
+    // follow-up is drained inside agent_end, and no agent_start for the new
+    // run is fired before the end-of-run timer.
+    harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+    harness.handler("agent_end")({ type: "agent_end" });
+    expect(sendUserMessage).toHaveBeenCalledWith("and then this", undefined);
+    expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
+  });
+
+  test("a run that ends without a turn end does not leave the room working", async () => {
+    // `working` is set at turn start and cleared at turn end. A run that ends
+    // with no turn in between (aborted while compacting, which announces
+    // working=true first) would otherwise stay "working" until its next turn,
+    // and the app offers follow-ups only for a room it believes is working.
+    await _pairForTest("ownerA__1234567890");
+    const harness = captureEventHarness();
+    _setPiForTest({ sendUserMessage: vi.fn(), sendMessage: () => undefined });
+
+    harness.handler("session_before_compact")({ type: "session_before_compact" });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(ext.myRoomMeta?.working).toBe(true);
+
+    const before = relayRef.current!.sendControl.mock.calls.length;
+    harness.handler("agent_end")({ type: "agent_end" });
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    expect(ext.myRoomMeta?.working).toBe(false);
+    const updates = relayRef.current!.sendControl.mock.calls.slice(before)
+      .map((c) => c[0] as { type: string; meta?: { working?: boolean } })
+      .filter((f) => f.type === "room_meta_update" && f.meta?.working === false);
+    expect(updates).toHaveLength(1);
+  });
+
   test("plan/127: followUp with an image is rejected, not injected as steer", async () => {
     await _pairForTest("ownerA__1234567890");
     const harness = captureEventHarness();
@@ -3431,6 +3751,89 @@ describe("multi-channel broadcast (W2D)", () => {
     expect(events).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "user_input", text: "oi" }),
     ]));
+  });
+
+  test("plan/178: history names the app message behind a row (origin_id)", async () => {
+    await _pairForTest("ownerA__1234567890");
+    _setSessionStartedAtForTest(1699999999000);
+    const peer = "ownerA__1234567890";
+    const say = (inner: Record<string, unknown>) =>
+      relayRef.current!.emit("message", JSON.stringify({
+        peer,
+        ct: Buffer.from(JSON.stringify(inner)).toString("base64"),
+      }));
+    const onMsgEnd = captureEventHandler("message_end");
+
+    // The app's message is accepted, and echoed with its id.
+    say({
+      type: "user_message", id: "msg-origin-1", text: "write the tests",
+      streaming_behavior: "followUp",
+    });
+    await new Promise<void>((r) => setImmediate(r));
+
+    // A row typed in the terminal is persisted first, then the app's own.
+    onMsgEnd({
+      type: "message_end",
+      message: { role: "user", content: "list the files", timestamp: 1700000000000 },
+    });
+    onMsgEnd({
+      type: "message_end",
+      message: { role: "user", content: "write the tests", timestamp: 1700000001000 },
+    });
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    say({ type: "session_sync", id: "sync-origin-1", limit: 50 });
+    await new Promise<void>((r) => setImmediate(r));
+
+    const sent = relayRef.current!.send.mock.calls.slice(sendsBefore)
+      .map((c) => c[0] as string).map(decodeSentCt);
+    const history = sent.find((d) => d.inner.type === "session_history");
+    expect(history).toBeDefined();
+    const events = (history!.inner as unknown as { events: Array<Record<string, unknown>> }).events;
+    const typed = events.find((e) => e["text"] === "list the files");
+    const ours = events.find((e) => e["text"] === "write the tests");
+
+    // The terminal row took no id, so the app's row still got its own.
+    expect(typed).toBeDefined();
+    expect(typed).not.toHaveProperty("origin_id");
+    expect(ours).toMatchObject({
+      type: "user_input",
+      id: "sync_1700000001000",
+      origin_id: "msg-origin-1",
+    });
+  });
+
+  test("plan/178: a dropped relay keeps the links waiting for their row", async () => {
+    await _pairForTest("ownerA__1234567890");
+    const peer = "ownerA__1234567890";
+    relayRef.current!.emit("message", JSON.stringify({
+      peer,
+      ct: Buffer.from(JSON.stringify({
+        type: "user_message", id: "msg-origin-2", text: "still waiting",
+        streaming_behavior: "followUp",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(_messageOriginsForTest().pending).toBe(1);
+
+    try {
+      // The socket drops before the SDK persists the row: the very case
+      // the echo is lost in. The link has nothing to do with the socket.
+      relayRef.current!.emit("close");
+      await new Promise<void>((r) => setImmediate(r));
+      expect(_messageOriginsForTest().pending).toBe(1);
+
+      captureEventHandler("message_end")({
+        type: "message_end",
+        message: { role: "user", content: "still waiting", timestamp: 1700000002000 },
+      });
+      expect(_messageOriginsForTest().pending).toBe(0);
+      expect(_messageOriginsForTest().byTs.get(1700000002000)).toBe("msg-origin-2");
+    } finally {
+      // A closed relay schedules a reconnect; do not leave it to the next test.
+      const stop = captureHandler("remote-pi stop");
+      await stop("", makeMockCtx());
+    }
   });
 });
 
@@ -5777,6 +6180,115 @@ describe("remote-pi:name-assigned event", () => {
     // No collision in this isolated broker → assigned === requested.
     expect(ev!.details!["assigned"]).toBe(ev!.details!["requested"]);
   });
+
+  // Plan/182 PR2 — the presence a sender's ACK reports comes from these two
+  // publish sites: the run boundaries (busy + busy_since) and the delivery
+  // FIFO (queue, coalesced).
+  test("busy_since rides with busy, and the inbox depth is published as a coalesced queue", async () => {
+    const meshNodeModule = await import("./session/mesh_node.js");
+    const updateMeta = vi.spyOn(meshNodeModule.MeshNode.prototype, "updateMeta")
+      .mockImplementation(() => undefined);
+    const main = await import("./main.js");
+    const spyPi = {
+      on: () => undefined, registerCommand: () => undefined,
+      registerTool: () => undefined, registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: vi.fn(), sendUserMessage: () => undefined,
+    } as unknown as ExtensionAPI;
+    captureHandler("remote-pi");
+    _setPiForTest(spyPi);
+    const ctx = makeMockCtx(`/tmp/remote-pi-presence-${process.pid}-${Date.now()}`);
+    const queued = (id: string) => ({ id, from: "/work/repo@worker", re: null, body: { id } });
+    const queueFrames = () => updateMeta.mock.calls.filter(([patch]) => patch.queue !== undefined);
+
+    try {
+      await _connectForTest(ctx);
+      expect(_hasMeshNodeForTest()).toBe(true);
+      updateMeta.mockClear(); // isolate post-join transitions from the initial connect re-sync
+
+      const before = Date.now();
+      main.onAgentStart(spyPi, ctx as never);
+      const busyFrame = updateMeta.mock.calls.find(([patch]) => patch.busy === true)?.[0];
+      expect(busyFrame).toBeDefined();
+      expect(busyFrame!.busy_since).toBeGreaterThanOrEqual(before);
+      expect(busyFrame!.busy_since).toBeLessThanOrEqual(Date.now());
+
+      // The context-less owner never drains, so three arrivals stay queued.
+      _deliverMeshMessageToAgentForTest(queued("q1"));
+      _deliverMeshMessageToAgentForTest(queued("q2"));
+      _deliverMeshMessageToAgentForTest(queued("q3"));
+      // The first change goes out at once; the other two fold into one frame.
+      expect(queueFrames()).toEqual([[{ queue: 1 }]]);
+      await vi.waitFor(() => expect(queueFrames()).toEqual([[{ queue: 1 }], [{ queue: 3 }]]), { timeout: 2_000 });
+
+      main.onAgentEnd(spyPi, ctx as never);
+      await vi.waitFor(
+        () => expect(updateMeta.mock.calls.some(([patch]) => patch.busy === false)).toBe(true),
+        { timeout: 2_000 },
+      );
+      // Ending the turn publishes busy: false alone; busy_since is dropped, not sent.
+      expect(updateMeta.mock.calls.find(([patch]) => patch.busy === false)?.[0]).toEqual({ busy: false });
+    } finally {
+      updateMeta.mockRestore();
+      const stop = captureHandler("remote-pi stop");
+      await stop("", ctx);
+    }
+  });
+
+  // Plan/182 PR2 (L1) — turn-state and inbox-depth transitions during a pending
+  // `peer.connect()` must be re-synced as soon as the join resolves.
+  test("re-syncs busy, busy_since and queue changes that happen while peer.connect() is pending", async () => {
+    const meshNodeModule = await import("./session/mesh_node.js");
+    const joinGate = deferred<string>();
+    const connectSpy = vi.spyOn(meshNodeModule.MeshNode.prototype, "connect")
+      .mockReturnValueOnce(joinGate.promise);
+    const updateMeta = vi.spyOn(meshNodeModule.MeshNode.prototype, "updateMeta")
+      .mockImplementation(() => undefined);
+    const main = await import("./main.js");
+    const spyPi = {
+      on: () => undefined, registerCommand: () => undefined,
+      registerTool: () => undefined, registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: vi.fn(), sendUserMessage: () => undefined,
+    } as unknown as ExtensionAPI;
+    captureHandler("remote-pi");
+    _setPiForTest(spyPi);
+    const ctx = makeMockCtx(`/tmp/remote-pi-connect-race-${process.pid}-${Date.now()}`);
+    const queued = (id: string) => ({ id, from: "/work/repo@worker", re: null, body: { id } });
+
+    let joined = false;
+    try {
+      const joinPromise = _connectForTest(ctx);
+      await vi.waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+
+      // State changes while `peer.connect()` is still in flight.
+      const before = Date.now();
+      main.onAgentStart(spyPi, ctx as never);
+      _deliverMeshMessageToAgentForTest(queued("c1"));
+      _deliverMeshMessageToAgentForTest(queued("c2"));
+      expect(updateMeta).not.toHaveBeenCalled();
+
+      joined = true;
+      joinGate.resolve("connect-race");
+      await joinPromise;
+      expect(_hasMeshNodeForTest()).toBe(true);
+
+      const resync = updateMeta.mock.calls.find(([patch]) => patch.busy === true && patch.queue === 2)?.[0];
+      expect(resync).toBeDefined();
+      expect(resync!.busy_since).toBeGreaterThanOrEqual(before);
+      expect(resync!.busy_since).toBeLessThanOrEqual(Date.now());
+    } finally {
+      if (!joined) joinGate.resolve("connect-race");
+      main.onAgentEnd(spyPi, ctx as never);
+      await new Promise((r) => setTimeout(r, 15));
+      connectSpy.mockRestore();
+      updateMeta.mockRestore();
+      const stop = captureHandler("remote-pi stop");
+      await stop("", ctx);
+    }
+  });
 });
 
 // ── Local config owns mesh name ───────────────────────────────────────────────
@@ -7599,8 +8111,10 @@ describe("model meta", () => {
 
   test("hello carries `model` from configured default settings (idle daemon path)", async () => {
     // A headless daemon has no ctx.model/getModel at connect (the SDK resolves
-    // the session model lazily at the first turn). The fix reads the configured
-    // default from <cwd>/.pi/settings.json — the model the daemon WILL use.
+    // the session model lazily at the first turn). The connect-time fallback
+    // reads the configured default from <cwd>/.pi/settings.json: usually the
+    // model the daemon will use, and only a guess (the next two tests cover
+    // when it is not).
     const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-cfg-"));
     mkdirSync(join(cwd, ".pi"), { recursive: true });
     writeFileSync(
@@ -7627,6 +8141,135 @@ describe("model meta", () => {
       // Best-effort: on Windows a transient handle (AV scan, watcher) can briefly
       // hold the temp dir → EPERM. The assertion already passed; don't fail the
       // test on teardown of a scratch dir under the system temp.
+      try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  });
+
+  test("hello carries the model the supervisor started the session with, not the configured default", async () => {
+    // A session the app starts with a model (plans 124 and 173) is spawned by
+    // the supervisor with `--model provider/id`. The SDK resolves it lazily,
+    // so at connect the extension knew only the configured default and
+    // announced that until the first turn (0.10.10 corrects it there). The
+    // exact model now rides the child's environment too, and is believed.
+    const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-start-model-"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ defaultProvider: "ollama", defaultModel: "ornith-coder:latest" }),
+    );
+    const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    const prevStartModel = process.env["REMOTE_PI_START_MODEL"];
+    process.env["PI_CODING_AGENT_DIR"] = "/tmp/pi-no-such-agent-dir-start-model";
+    process.env["REMOTE_PI_START_MODEL"] = "strata/qwen4-35b-a3b-ud-q4_k_xl";
+    try {
+      const capturedOpts: Array<{ roomMeta?: { model?: string; provider?: string } }> = [];
+      _defaultConnectImpl = async (opts?: unknown) => {
+        capturedOpts.push(opts as { roomMeta?: { model?: string; provider?: string } });
+      };
+
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx(cwd)); // no live model at connect
+
+      expect(capturedOpts).toHaveLength(1);
+      // The test registry does not know this model, so its id is announced as is.
+      expect(capturedOpts[0]!.roomMeta?.model).toBe("qwen4-35b-a3b-ud-q4_k_xl");
+      expect(capturedOpts[0]!.roomMeta?.provider).toBe("strata");
+      expect(ext.currentProvider).toBe("strata");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
+      if (prevStartModel === undefined) delete process.env["REMOTE_PI_START_MODEL"];
+      else process.env["REMOTE_PI_START_MODEL"] = prevStartModel;
+      try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  });
+
+  test("a daemon running another model than its configured default corrects the room at its first turn", async () => {
+    // The default read at connect (previous test) is a GUESS. A session that
+    // was resumed, or started with --model / PI_MODEL, runs another model, and
+    // the SDK only exposes it once a turn starts. Reported from a phone: the
+    // room said "ornith-coder:latest" (the global default) while pi answered
+    // strata/qwen4-35b to every command it ran, for the whole life of the room.
+    const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-other-model-"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ defaultProvider: "ollama", defaultModel: "ornith-coder:latest" }),
+    );
+    const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    process.env["PI_CODING_AGENT_DIR"] = "/tmp/pi-no-such-agent-dir-other";
+    try {
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx(cwd)); // no live model at connect
+      expect(ext.currentModel).toBe("ornith-coder:latest");
+      relayRef.current!.sendControl.mockClear();
+
+      const onTurnStart = captureEventHandler("turn_start");
+      onTurnStart({ type: "turn_start", turnIndex: 0, timestamp: 0 }, {
+        ...makeMockCtx(cwd),
+        getModel: () => ({ id: "qwen4-35b-a3b-uq-q4_k_xl", name: "Qwen4 35B A3B", provider: "strata" }),
+      } as never);
+
+      expect(ext.currentModel).toBe("Qwen4 35B A3B");
+      expect(ext.currentProvider).toBe("strata");
+      // The cache too: a reconnect hello must not bring the guess back.
+      expect(ext.myRoomMeta?.model).toBe("Qwen4 35B A3B");
+      expect(ext.myRoomMeta?.provider).toBe("strata");
+      const updates = relayRef.current!.sendControl.mock.calls
+        .map((c) => c[0] as { type: string; meta?: { model?: string; provider?: string } })
+        .filter((f) => f.type === "room_meta_update" && f.meta?.model);
+      expect(updates).toHaveLength(1);
+      expect(updates[0]!.meta?.model).toBe("Qwen4 35B A3B");
+      expect(updates[0]!.meta?.provider).toBe("strata");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
+      try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  });
+
+  test("a daemon on its configured default, or on a model that was picked, does not republish the model at turn start", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-daemon-same-model-"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ defaultProvider: "acme", defaultModel: "acme-model-zzz" }),
+    );
+    const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    process.env["PI_CODING_AGENT_DIR"] = "/tmp/pi-no-such-agent-dir-same";
+    try {
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx(cwd));
+      // The registry does not know this model, so the guess is its raw id.
+      expect(ext.currentModel).toBe("acme-model-zzz");
+      const onTurnStart = captureEventHandler("turn_start");
+      const modelUpdates = () => relayRef.current!.sendControl.mock.calls
+        .map((c) => c[0] as { type: string; meta?: { model?: string } })
+        .filter((f) => f.type === "room_meta_update" && f.meta?.model);
+
+      // Same model, spelled by id: nothing to correct.
+      relayRef.current!.sendControl.mockClear();
+      onTurnStart({ type: "turn_start", turnIndex: 0, timestamp: 0 }, {
+        ...makeMockCtx(cwd),
+        getModel: () => ({ id: "acme-model-zzz", name: "Acme Z", provider: "acme" }),
+      } as never);
+      expect(modelUpdates()).toHaveLength(0);
+      expect(ext.currentModel).toBe("acme-model-zzz");
+
+      // A model picked in the app is announced by its name; the live one is
+      // the same model. No flapping at the next turn.
+      captureEventHandler("model_select")({ type: "model_select", model: { id: "kimi-k3.1", name: "Kimi K3.1", provider: "kimi-coding" } });
+      expect(ext.currentModel).toBe("Kimi K3.1");
+      relayRef.current!.sendControl.mockClear();
+      onTurnStart({ type: "turn_start", turnIndex: 1, timestamp: 0 }, {
+        ...makeMockCtx(cwd),
+        getModel: () => ({ id: "kimi-k3.1", name: "Kimi K3.1", provider: "kimi-coding" }),
+      } as never);
+      expect(modelUpdates()).toHaveLength(0);
+      expect(ext.currentModel).toBe("Kimi K3.1");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
       try { rmSync(cwd, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
   });

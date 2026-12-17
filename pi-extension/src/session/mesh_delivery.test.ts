@@ -291,4 +291,103 @@ describe("MeshDeliveryController", () => {
     ]);
     expect(wakes(replacement.sendMessage)).toHaveLength(1);
   });
+
+  // Plan/182 — early read for a busy owner
+  describe("early read (plan/182)", () => {
+    test("waiting() is null while the FIFO is empty and reports ages while busy", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1_000);
+      const h = harness(false);
+      h.owner.agentStart(h.ctx);
+      expect(h.owner.waiting()).toBeNull();
+
+      h.owner.deliver({ ...envelope("w-1"), body: "first" });
+      vi.setSystemTime(61_000);
+      h.owner.deliver({ ...envelope("w-2"), re: "w-1", body: { answer: 42 } });
+      await Promise.resolve();
+
+      expect(h.owner.waiting()).toEqual({
+        count: 2,
+        oldestAgeMs: 60_000,
+        items: [
+          { id: "w-1", from: "/work/repo@worker", re: null, ageMs: 60_000, preview: "first" },
+          { id: "w-2", from: "/work/repo@worker", re: "w-1", ageMs: 0, preview: '{"answer":42}' },
+        ],
+      });
+      // A read does not consume: both still wait and nothing was delivered.
+      expect(h.owner.waiting()?.count).toBe(2);
+      expect(appends(h.sendMessage)).toHaveLength(0);
+    });
+
+    test("take() removes one entry; the idle drain later delivers only the rest, in order", async () => {
+      vi.useFakeTimers();
+      const h = harness(false);
+      h.owner.agentStart(h.ctx);
+      h.owner.deliver(envelope("t-1"));
+      h.owner.deliver(envelope("t-2"));
+      h.owner.deliver(envelope("t-3"));
+      await Promise.resolve();
+
+      expect(h.owner.take("t-2")?.id).toBe("t-2");
+      expect(h.owner.take("t-2")).toBeNull(); // gone: never twice
+      expect(h.owner.waiting()?.items.map((item) => item.id)).toEqual(["t-1", "t-3"]);
+
+      h.owner.agentEnd(h.ctx);
+      h.setIdle(true);
+      await vi.advanceTimersByTimeAsync(10);
+
+      const delivered = appendContents(h.sendMessage);
+      expect(delivered).toEqual([
+        expect.stringContaining("(id=t-1)"),
+        expect.stringContaining("(id=t-3)"),
+      ]);
+      expect(delivered.join("\n")).not.toContain("t-2");
+    });
+
+    test("take() without an id takes the oldest; taking everything leaves the drain nothing", async () => {
+      vi.useFakeTimers();
+      const h = harness(false);
+      h.owner.agentStart(h.ctx);
+      h.owner.deliver(envelope("o-1"));
+      h.owner.deliver(envelope("o-2"));
+      expect(h.owner.take(null)?.id).toBe("o-1");
+      expect(h.owner.take(null)?.id).toBe("o-2");
+      expect(h.owner.take(null)).toBeNull();
+      expect(h.owner.waiting()).toBeNull();
+
+      h.owner.agentEnd(h.ctx);
+      h.setIdle(true);
+      await vi.advanceTimersByTimeAsync(2_000);
+      // No append and no wake: nothing is left to deliver.
+      expect(h.sendMessage).not.toHaveBeenCalled();
+    });
+
+    test("take() is a no-op after dispose", () => {
+      const h = harness(false);
+      h.owner.agentStart(h.ctx);
+      h.owner.deliver(envelope("d-1"));
+      h.registry.dispose(h.pi);
+      expect(h.owner.take(null)).toBeNull();
+      expect(h.owner.waiting()).toBeNull();
+    });
+
+    test("find() answers for a bound pi and never creates a controller", () => {
+      const h = harness();
+      const stranger = { sendMessage: vi.fn() } as unknown as ExtensionAPI;
+      expect(h.registry.find(stranger)).toBeNull();
+      expect(h.registry.find(h.pi)).toBe(h.owner);
+    });
+
+    test("waiting() computes previews only for the first `limit` entries", () => {
+      const h = harness(false);
+      h.owner.agentStart(h.ctx);
+      for (const id of ["l-1", "l-2", "l-3", "l-4"]) {
+        h.owner.deliver({ ...envelope(id), body: `body ${id}` });
+      }
+      const snapshot = h.owner.waiting(Date.now(), 100, 2)!;
+      expect(snapshot.count).toBe(4);
+      expect(snapshot.items.map((item) => item.id)).toEqual(["l-1", "l-2", "l-3", "l-4"]);
+      expect(snapshot.items.map((item) => item.preview)).toEqual(["body l-1", "body l-2", "", ""]);
+    });
+  });
 });

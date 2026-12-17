@@ -90,7 +90,7 @@ class _AgentFileBubbleState extends State<AgentFileBubble> {
         'markdown' => 'Markdown',
         'text' => 'Text file',
         'pdf' => 'PDF document',
-        'html' => 'HTML page',
+        'html' => widget.message.viewer == 'tab' ? 'Bass TAB' : 'HTML page',
         'mermaid' => 'Mermaid diagram',
         'file' => 'File',
         _ => 'Document',
@@ -108,7 +108,9 @@ class _AgentFileBubbleState extends State<AgentFileBubble> {
         'markdown' => Icons.description_outlined,
         'text' => Icons.article_outlined,
         'pdf' => Icons.picture_as_pdf_outlined,
-        'html' => Icons.code_outlined,
+        'html' => widget.message.viewer == 'tab'
+            ? Icons.music_note_outlined
+            : Icons.code_outlined,
         'mermaid' => Icons.account_tree_outlined,
         'file' => Icons.folder_zip_outlined,
         _ => Icons.drafts_outlined,
@@ -154,6 +156,7 @@ class _AgentFileBubbleState extends State<AgentFileBubble> {
         pageBuilder: (_, _, _) => DocViewerPage(
           bytes: bytes,
           kind: widget.message.kind,
+          viewer: widget.message.viewer,
           mime: widget.message.mime,
           title: _displayName() ?? _title,
           caption: widget.message.caption,
@@ -431,7 +434,7 @@ class _AgentFileBubbleState extends State<AgentFileBubble> {
       'markdown' => 'Markdown',
       'text' => 'Text',
       'pdf' => 'PDF',
-      'html' => 'HTML',
+      'html' => widget.message.viewer == 'tab' ? 'Bass TAB' : 'HTML',
       'mermaid' => 'Mermaid',
       'file' => 'File',
       _ => widget.message.kind,

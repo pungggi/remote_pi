@@ -44,6 +44,8 @@ import { SettingsManager, convertToPng } from "@earendil-works/pi-coding-agent";
 import { type Ed25519Keypair } from "./pairing/crypto.js";
 import { buildQRUri, qrSession, renderQRAscii, clampPairTtlMs, TOKEN_TTL_MS } from "./pairing/qr.js";
 import { piperHomeDir, readRoomsRegistry, upsertRoom, upsertRoomMeta, type RoomsRegistryEntry } from "./session/rooms_registry.js";
+import { createOriginState, lookupOrigin, rememberOrigin, takeOrigin, trackOrigin } from "./session/message_origins.js";
+import { readStartModel } from "./session/start_model.js";
 import {
   applyRefWithPrecedence,
   ghPrViewRef,
@@ -115,6 +117,7 @@ import {
 } from "./session/file_registry.js";
 import { formatPeerInventory } from "./session/peer_inventory.js";
 import { MeshNode } from "./session/mesh_node.js";
+import { throttleLatest } from "./session/presence_throttle.js";
 import type { MeshDrainContext, MeshDeliveryController } from "./session/mesh_delivery.js";
 import {
   handleSessionCompact,
@@ -133,7 +136,8 @@ import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWor
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
 import { handleDeviceInfo } from "./actions/device_info.js";
-import { listAgyModels } from "./actions/agent_models.js";
+import { listAgyModels, probeAgy } from "./actions/agent_models.js";
+import { enrichAndFilterModels, loadModelProfiles } from "./actions/model_profiles.js";
 import { buildAgentCommand } from "./actions/launch.js";
 import { parseAgentKind } from "./protocol/agent_selection.js";
 import { handleListProjects } from "./projects/handlers.js";
@@ -164,7 +168,17 @@ import { runSetupWizard, type WizardUI } from "./session/setup_wizard.js";
 import { isPiSubagentChildProcess } from "./session/pi_subagent.js";
 import { quoteWindowsShellArgs } from "./session/shell_quote.js";
 import type { InstalledAgyPluginPaths } from "./session/agy_plugin.js";
-import { updateFooter, type FooterState } from "./ui/footer.js";
+import type { PeerInfo, PeerKind } from "./session/broker.js";
+import { isValidPeerKind, isValidPeerModel, MAX_MODEL_LENGTH } from "./session/peer_limits.js";
+import { updateFooter, type FooterState, type FooterTheme } from "./ui/footer.js";
+import {
+  buildMeshSnapshot,
+  formatHeadlessStatus,
+  normalizeMatchPath,
+  type MeshNodeView,
+  type MeshSnapshot,
+} from "./ui/mesh_snapshot.js";
+import type { MeshDialogActionResult } from "./ui/mesh_dialog.js";
 import { join, dirname, resolve, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendFileSync, chmodSync, mkdtempSync, mkdirSync, copyFileSync, existsSync, unlinkSync, readFileSync, statSync, writeFileSync, realpathSync } from "node:fs";
@@ -183,6 +197,13 @@ import {
   toWebSocketUrl,
 } from "./config.js";
 import { toPhoneReachableUrl } from "./lan.js";
+import { seenReceiptId } from "./session/envelope.js";
+import {
+  interruptDefaultEnabled,
+  isInterruptBody,
+  steeredReceiptBody,
+  steeredReceiptId,
+} from "./session/interrupt_policy.js";
 import { Box, Container, Image, Text } from "@earendil-works/pi-tui";
 import {
   ext,
@@ -324,21 +345,262 @@ export function _refreshPairingsCache(): void {
     .catch(() => { /* keep prior cached value */ });
 }
 
-/** Re-queries the broker for the authoritative peer list. The broker's map is
- *  the source of truth — incremental +1/-1 counters drift after failover, lost
- *  `peer_left` broadcasts (e.g., leader leaves), or any dropped event. Called
- *  on every `peer_joined`/`peer_left` and once on join. Fire-and-forget. */
+const HEADLESS_SUPERVISOR_SYNC_MS = 10_000;
+const SUPERVISOR_DEBOUNCE_MS = 300;
+const REMOTE_SHUTDOWN_TIMEOUT_MS = 15_000;
+
+function _isInteractiveHost(): boolean {
+  return process.env["REMOTE_PI_DAEMON"] !== "1";
+}
+
+function _resolveSelfPeerKind(local: { room_id?: string }): PeerKind {
+  if (process.env["REMOTE_PI_DAEMON"] !== "1") return "interactive";
+  const envKind = process.env["REMOTE_PI_DAEMON_KIND"];
+  if (envKind === "device" || local.room_id === DEVICE_ROOM) return "device";
+  if (envKind === "transient") return "headless";
+  return "daemon";
+}
+
+function _currentPeerModelLabel(): string | undefined {
+  const model = ext.currentModel?.trim();
+  if (!model) return undefined;
+  const label = ext.currentProvider ? `${ext.currentProvider}/${model}` : model;
+  return label.length <= MAX_MODEL_LENGTH ? label : model.slice(0, MAX_MODEL_LENGTH);
+}
+
+function _notifyMeshUiListeners(): void {
+  for (const listener of [...ext.uiStateListeners]) {
+    try { listener(); } catch { /* observer error never breaks runtime */ }
+  }
+}
+
+function _stopHeadlessSyncTimers(): void {
+  if (ext.headlessRefreshTimer !== null) {
+    clearInterval(ext.headlessRefreshTimer);
+    ext.headlessRefreshTimer = null;
+  }
+  if (ext.supervisorDebounceTimer !== null) {
+    clearTimeout(ext.supervisorDebounceTimer);
+    ext.supervisorDebounceTimer = null;
+  }
+}
+
+function _prunePendingHeadlessSpawns(): void {
+  if (ext.pendingHeadlessSpawns.size === 0) return;
+  const now = Date.now();
+  const knownAddresses = new Set(ext.peersDetailed.map((p) => p.address));
+  const knownCwds = new Set<string>();
+  for (const p of ext.peersDetailed) {
+    if (!p.pc && p.cwd) knownCwds.add(normalizeMatchPath(p.cwd));
+  }
+  for (const d of ext.supervisorDaemons) {
+    if (d.cwd) knownCwds.add(normalizeMatchPath(d.cwd));
+  }
+  for (const [key, spawn] of ext.pendingHeadlessSpawns) {
+    if (
+      now - spawn.startedAt > 30_000 ||
+      knownAddresses.has(spawn.address) ||
+      knownCwds.has(normalizeMatchPath(spawn.cwd))
+    ) {
+      ext.pendingHeadlessSpawns.delete(key);
+    }
+  }
+}
+
+function _buildLiveMeshSnapshot(cwdOverride?: string): MeshSnapshot {
+  const cwd = cwdOverride ?? ext.myRoomMeta?.cwd ?? process.cwd();
+  const relayState: MeshSnapshot["session"]["relayState"] =
+    ext.state === "idle" ? "off" : _anyPeerActive() ? "paired" : "waiting";
+  return buildMeshSnapshot({
+    session: {
+      address: ext.meshNode?.address() ?? null,
+      name: ext.meshNode?.name() ?? null,
+      cwd,
+      role: ext.meshNode ? ext.meshNode.currentRole() : "offline",
+      model: ext.currentModel ?? null,
+      provider: ext.currentProvider ?? null,
+      busy: ext.agentRunActive,
+      relayState,
+      relayUrl: ext.relayUrl ?? null,
+      attachedOwners: ext.activePeers.size,
+      sessionName: ext.sessionName,
+      isDaemon: process.env["REMOTE_PI_DAEMON"] === "1",
+    },
+    peers: ext.peersDetailed,
+    daemons: ext.supervisorDaemons,
+    supervisorOnline: ext.supervisorOnline,
+    pendingSpawns: ext.pendingHeadlessSpawns,
+    delegations: ext.delegations.list(),
+  });
+}
+
+function _syncHeadlessRefreshTimer(): void {
+  if (!_isInteractiveHost() || ext.disposed) {
+    _stopHeadlessSyncTimers();
+    return;
+  }
+  const hasLiveMeshOrSpawns = ext.meshNode !== null || ext.pendingHeadlessSpawns.size > 0;
+  if (!hasLiveMeshOrSpawns) {
+    _stopHeadlessSyncTimers();
+    return;
+  }
+  const summary = _buildLiveMeshSnapshot().summary;
+  const needsSync =
+    summary.headlessTotal > 0 ||
+    summary.deviceError > 0 ||
+    ext.pendingHeadlessSpawns.size > 0;
+  if (needsSync && ext.headlessRefreshTimer === null) {
+    const timer = setInterval(() => {
+      void _refreshSupervisorSnapshot();
+    }, HEADLESS_SUPERVISOR_SYNC_MS);
+    timer.unref?.();
+    ext.headlessRefreshTimer = timer;
+  } else if (!needsSync && ext.headlessRefreshTimer !== null) {
+    clearInterval(ext.headlessRefreshTimer);
+    ext.headlessRefreshTimer = null;
+  }
+}
+
+function _onMeshUiDataChanged(ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown } } | null): void {
+  _prunePendingHeadlessSpawns();
+  _syncHeadlessRefreshTimer();
+  _refreshFooter(ctx);
+  _notifyMeshUiListeners();
+}
+
+function _ensureDelegationFooterWiring(): void {
+  if (ext.delegationFooterUnsub) return;
+  ext.delegationFooterUnsub = ext.delegations.onChange(() => {
+    _onMeshUiDataChanged();
+  });
+}
+
+async function _refreshSupervisorSnapshot(
+  ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown } } | null,
+): Promise<void> {
+  if (!_isInteractiveHost() || ext.disposed) return;
+  try {
+    const data = await callSupervisor({ op: "list" });
+    if (ext.disposed) return;
+    ext.supervisorOnline = true;
+    ext.supervisorDaemons = Array.isArray(data?.daemons) ? data.daemons : [];
+    _onMeshUiDataChanged(ctx);
+  } catch (err) {
+    if (ext.disposed) return;
+    if (err instanceof SupervisorOfflineError) {
+      ext.supervisorOnline = false;
+      ext.supervisorDaemons = [];
+    } else {
+      // Unexpected failure (e.g. reply timeout on a wedged supervisor): mark
+      // unreachable so the inspector does not present stale data as fresh.
+      ext.supervisorOnline = false;
+    }
+    _onMeshUiDataChanged(ctx);
+  }
+}
+
+function _scheduleSupervisorRefresh(
+  ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown } } | null,
+): void {
+  if (!_isInteractiveHost() || ext.disposed) return;
+  if (ext.supervisorDebounceTimer !== null) clearTimeout(ext.supervisorDebounceTimer);
+  const timer = setTimeout(() => {
+    ext.supervisorDebounceTimer = null;
+    void _refreshSupervisorSnapshot(ctx);
+  }, SUPERVISOR_DEBOUNCE_MS);
+  timer.unref?.();
+  ext.supervisorDebounceTimer = timer;
+}
+
+function _parseDetailedPeersFromReply(body: {
+  peers?: unknown;
+  peers_detailed?: unknown;
+} | null): { peers: string[]; detailed: PeerInfo[] } | null {
+  if (!body || !Array.isArray(body.peers)) return null;
+  const peers = body.peers.filter((p): p is string => typeof p === "string");
+  if (Array.isArray(body.peers_detailed)) {
+    const detailed: PeerInfo[] = [];
+    for (const raw of body.peers_detailed) {
+      if (!raw || typeof raw !== "object") continue;
+      const p = raw as Record<string, unknown>;
+      if (typeof p["address"] !== "string" || typeof p["name"] !== "string") continue;
+      const cwd = typeof p["cwd"] === "string" ? p["cwd"] : "";
+      const info: PeerInfo = {
+        cwd,
+        name: p["name"],
+        address: p["address"],
+        ...(typeof p["pc"] === "string" && p["pc"] ? { pc: p["pc"] } : {}),
+        ...(isValidPeerKind(p["kind"]) ? { kind: p["kind"] } : {}),
+        ...(typeof p["busy"] === "boolean" ? { busy: p["busy"] } : {}),
+        ...(isValidPeerModel(p["model"]) ? { model: p["model"] } : {}),
+        ...(typeof p["interrupt"] === "boolean" ? { interrupt: p["interrupt"] } : {}),
+      };
+      detailed.push(info);
+    }
+    return { peers, detailed };
+  }
+  // Fallback for an older broker without `peers_detailed`.
+  const detailed: PeerInfo[] = peers.map((address) => {
+    const at = address.lastIndexOf("@");
+    const name = at >= 0 && at < address.length - 1 ? address.slice(at + 1) : address;
+    const cwd = at > 0 ? address.slice(0, at) : "";
+    return { cwd, name, address };
+  });
+  return { peers, detailed };
+}
+
+function _applyPeerUpdatedEvent(
+  body: Record<string, unknown>,
+  ctx?: Pick<ExtensionContext, "ui"> | null,
+): void {
+  const address = typeof body["address"] === "string"
+    ? body["address"]
+    : (typeof body["name"] === "string" ? body["name"] : null);
+  if (!address) return;
+  const idx = ext.peersDetailed.findIndex((p) => p.address === address);
+  if (idx < 0) return;
+  const prev = ext.peersDetailed[idx]!;
+  const next: PeerInfo = {
+    ...prev,
+    ...(isValidPeerKind(body["kind"]) ? { kind: body["kind"] } : {}),
+    ...(typeof body["busy"] === "boolean" ? { busy: body["busy"] } : {}),
+    ...(isValidPeerModel(body["model"]) ? { model: body["model"] } : {}),
+  };
+  if (body["model"] === undefined) delete next.model;
+  ext.peersDetailed = [
+    ...ext.peersDetailed.slice(0, idx),
+    next,
+    ...ext.peersDetailed.slice(idx + 1),
+  ];
+  _onMeshUiDataChanged(ctx);
+}
+
+/** Re-queries the broker for the authoritative peer list + detailed metadata.
+ *  The broker's map is the source of truth — incremental +1/-1 counters drift
+ *  after failover, lost `peer_left` broadcasts (e.g., leader leaves), or any
+ *  dropped event. Called on every `peer_joined`/`peer_left` and once on join.
+ *  Returns a promise for callers that await a manual refresh. */
 function _refreshSessionPeerCount(
   peer: MeshNode,
   ctx?: Pick<ExtensionContext, "ui"> | null,
-): void {
-  void peer.request("broker", { type: "list_peers" }, 2000)
+  notifySiblings = false,
+): Promise<void> {
+  return peer.request("broker", { type: "list_peers" }, 2000)
     .then((reply) => {
-      const peers = (reply.body as { peers?: string[] } | null)?.peers;
-      if (Array.isArray(peers)) {
-        ext.sessionPeerCount = peers.length;
-        _refreshFooter(ctx);
+      if (ext.meshNode !== peer) return;
+      const parsed = _parseDetailedPeersFromReply(
+        reply.body as { peers?: unknown; peers_detailed?: unknown } | null,
+      );
+      if (!parsed) return;
+      ext.sessionPeerCount = parsed.peers.length;
+      ext.peersDetailed = parsed.detailed;
+      if (notifySiblings) {
+        const local = parsed.detailed
+          .filter((p) => !p.pc)
+          .map((p) => p.address);
+        peer.onLocalPeersChanged(local);
       }
+      _onMeshUiDataChanged(ctx);
     })
     .catch(() => { /* older broker without list_peers — keep prior count */ });
 }
@@ -414,6 +676,9 @@ function _setCurrentModel(name: string, provider?: string | null): void {
   if (providerChanged || (typeof provider === "string" && !ext.planUsageLastPayload)) {
     _voidMaybePublishPlanUsage({ force: providerChanged });
   }
+  // Plan/180 — keep the broker's peer metadata in sync when the model changes.
+  ext.meshNode?.updateMeta({ model: _currentPeerModelLabel() ?? null });
+  _notifyMeshUiListeners();
 }
 
 /**
@@ -939,6 +1204,10 @@ function _republishRoomMeta(): void {
 
 
 function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
+  // Plan/178 — this is the one place every accepted app message passes
+  // through, with its id. Note it, so that the row the SDK persists for it
+  // can be given that id when history is served.
+  trackOrigin(ext.messageOrigins, msg.id, msg.text);
   // Plan/127 — echo the inbound streaming_behavior (steer | followUp) so
   // every owner renders the matching bubble. `forceSteer` (queued-message
   // drain) coerces to steer for back-compat.
@@ -1057,6 +1326,7 @@ function _ctxUi(preferred?: { ui?: unknown } | null): {
   setStatus?: (k: string, v: string | undefined) => void;
   setTitle?: (t: string) => void;
   notify?: (message: string, level?: string) => void;
+  theme?: FooterTheme;
 } | null {
   const target = _liveCtx(preferred);
   if (!target) return null;
@@ -1065,6 +1335,7 @@ function _ctxUi(preferred?: { ui?: unknown } | null): {
       setStatus?: (k: string, v: string | undefined) => void;
       setTitle?: (t: string) => void;
       notify?: (message: string, level?: string) => void;
+      theme?: FooterTheme;
     } | null | undefined) ?? null;
   } catch {
     // Stale after newSession/fork/switchSession/reload — caller no-ops.
@@ -1088,6 +1359,7 @@ function _refreshFooter(ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown }
   let ui: {
     setStatus?: (k: string, v: string | undefined) => void;
     setTitle?: (t: string) => void;
+    theme?: FooterTheme;
   } | null;
   try {
     ui = _ctxUi(ctx);
@@ -1096,6 +1368,8 @@ function _refreshFooter(ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown }
   }
   if (!ui || typeof ui.setStatus !== "function" || typeof ui.setTitle !== "function") return;
   try {
+    const headlessBadge = formatHeadlessStatus(_buildLiveMeshSnapshot().summary);
+    const theme = ui.theme && typeof ui.theme.fg === "function" ? ui.theme : undefined;
     const state: FooterState = {
       session: ext.sessionName ?? undefined,
       peerCount: ext.sessionPeerCount,
@@ -1106,9 +1380,16 @@ function _refreshFooter(ctx?: { ui?: { setStatus?: unknown; setTitle?: unknown }
       devicePaired: _anyPeerActive() ? ext.peerShort : undefined,
       hasPairings: ext.hasGlobalPairings,
       agentName: ext.meshNode?.name(),
+      headlessBadge,
     };
     updateFooter(
-      { ui: { setStatus: ui.setStatus.bind(ui), setTitle: ui.setTitle.bind(ui) } },
+      {
+        ui: {
+          setStatus: ui.setStatus.bind(ui),
+          setTitle: ui.setTitle.bind(ui),
+          ...(theme ? { theme } : {}),
+        },
+      },
       state,
     );
   } catch {
@@ -1167,6 +1448,16 @@ function _clearQueuedItems(targetId?: string): void {
 
 function _isBusyForQueueDrain(): boolean {
   return ext.currentTurnId !== null || ext.myRoomMeta?.working === true;
+}
+
+/** Plan/178 — the SDK persisted a user row. When it is one the app sent,
+ *  link its timestamp to the app's id, in memory and in the file. Keyed by
+ *  the session id: the SDK writes the session file only after this event,
+ *  so for the first row of a session there is no file to look up yet. */
+function _linkOriginToRow(m: { timestamp?: unknown; content?: unknown }): void {
+  const id = takeOrigin(ext.messageOrigins, stringifyContent(m.content));
+  if (id === null) return;
+  rememberOrigin(ext.messageOrigins, ext.piSessionId, _tsOf(m as BufferMsg), id, piperHomeDir());
 }
 
 function _normalizeSteerText(text: string): string {
@@ -1321,6 +1612,20 @@ export function _getCachedPublicKeyForTest(): string | null {
 
 export function _setMessageBufferForTest(msgs: unknown[]): void {
   ext.messageBuffer = msgs as BufferMsg[];
+}
+
+/** Plan/178 — test-only: a view of the links this process holds. */
+export function _messageOriginsForTest(): {
+  pending: number;
+  byTs: ReadonlyMap<number, string>;
+} {
+  return { pending: ext.messageOrigins.pending.length, byTs: ext.messageOrigins.byTs };
+}
+
+/** Plan/178 — test-only: forget every link between app messages and rows
+ *  that this process holds, as a restart would. The durable file is kept. */
+export function _forgetOriginsForTest(): void {
+  ext.messageOrigins = createOriginState();
 }
 
 /** Test-only accessor: returns a defensive copy of the buffer. */
@@ -3359,11 +3664,17 @@ function _meshIdleContext(ctx: unknown): MeshDrainContext | undefined {
 
 export function onAgentStart(pi: ExtensionAPI, ctx: ExtensionContext): void {
   ext.meshDelivery.for(pi).agentStart(_meshIdleContext(ctx));
+  const runStartedAt = Date.now();
   ext.agentRunActive = true;
+  ext.agentRunStartedAt = runStartedAt;
   ext.agentRunGeneration += 1;
   ext.turnText = ""; // a fresh run's replayable text starts empty
   ext.turnTextTurn = null; // (and belongs to no turn until the first delta)
   ext.assistantMsgTs = null; // plan/172 — no LLM reply is streaming yet
+  // Plan/180 — publish busy transition to local broker (observability only).
+  // Plan/182 — with the start of this run, so a sender's ACK can say for how long.
+  ext.meshNode?.updateMeta({ busy: true, busy_since: runStartedAt });
+  _notifyMeshUiListeners();
 }
 
 export function onMessageStart(event: MessageStartEvent): void {
@@ -3474,6 +3785,9 @@ export function onMessageEnd(event: MessageEndEvent): void {
     // turn boundary.
     _bumpStatsUserMsgs();
     _maybeSuggestRefFromText(_contentText(m.content));
+    // Plan/178 — before the row reaches the buffer, so history can name
+    // the app message behind it.
+    _linkOriginToRow(m);
   }
   if (m.role === "assistant") {
     // Plan/149 — scan assistant rows too: the agent pastes PR links far more
@@ -3555,6 +3869,10 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   }
   flushPendingReceivedImagePreviews();
   ext.lastConsumedSteerText = null;
+  // What the ended run leaves behind. The drains below may start the NEXT
+  // run and seed its id before its agent_start fires (that is what bumps the
+  // generation), so the timer must not touch anything but this.
+  const endedTurnId = ext.currentTurnId;
   _maybeDrainQueuedItem();
   _maybeDrainFollowUp();
 
@@ -3567,11 +3885,31 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   setTimeout(() => {
     if (ext.agentRunGeneration !== endedGeneration) return;
     ext.agentRunActive = false;
-    // A peer attaching inside this 0ms window hydrated a synthetic
-    // resume_ turn id for a run that just ended — drop it before it goes
-    // stale (a stale turn id blocks queued-message drains forever).
-    if (ext.currentTurnId !== null && ext.currentTurnId.startsWith("resume_")) {
-      ext.currentTurnId = null;
+    ext.agentRunStartedAt = null;
+    // Plan/180 — publish idle transition to local broker (observability only).
+    ext.meshNode?.updateMeta({ busy: false });
+    _notifyMeshUiListeners();
+    // The run is over, so whatever id it had is dead, whatever it was called:
+    // `resume_` (hydrated for a peer attaching mid-run), `local_` (typed in
+    // the terminal), or an app message id. Until 2026-12-08 only `resume_`
+    // ids were dropped here and the others only when an app was attached at
+    // agent_end. A turn typed in the terminal and ended with the app closed
+    // kept its id for good: the room looked busy forever, and a follow-up
+    // sent later was parked for a turn end that had already happened.
+    // Only what the ended run left behind: a follow-up or queued message
+    // drained above may already have seeded the next run's id, and that
+    // run's agent_start need not have fired when this timer runs.
+    if (ext.currentTurnId !== endedTurnId) return;
+    ext.currentTurnId = null;
+    // Same truth for the working flag. turn_end normally clears it first; a
+    // run that ends with no turn in between (aborted while compacting, which
+    // announces working=true) would otherwise stay "working" until its next
+    // turn, and the app offers follow-ups only for a room it believes works.
+    if (ext.myRoomMeta?.working === true) {
+      ext.myRoomMeta = { ...ext.myRoomMeta, working: false };
+      if (ext.relay && ext.myRoomId) {
+        ext.relay.sendControl({ type: "room_meta_update", room_id: ext.myRoomId, meta: { working: false } });
+      }
     }
   }, 0);
 }
@@ -3581,16 +3919,29 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
 // room_meta over the relay (plan/32) below — that's independent of the
 // broker and drives the app's working indicator.
 export function onTurnStart(ctx: ExtensionContext): void {
-  // Late model hydration: if the model was still unknown at connect (resolved
-  // lazily by the SDK), grab it on the first turn and fan it out — so a daemon
-  // whose model only materialises at turn 1 still reports it to the app.
-  if (!ext.currentModel) {
-    try {
-      const m = (ctx as Partial<ExtensionContext> & { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
-      const name = m?.name ?? m?.id;
-      if (name) _setCurrentModel(name, typeof m?.provider === "string" ? m.provider : undefined);
-    } catch { /* defensive — never block a turn on a model lookup */ }
-  }
+  // Late model hydration, and correction. The model can be unknown at
+  // connect (the SDK resolves it lazily), and what connect falls back to is
+  // a GUESS: the configured default. A session that was resumed, or started
+  // on another model (`--model`, PI_MODEL), runs that one instead, and the
+  // SDK exposes it only once a turn starts. The live model is the truth at
+  // that moment, so take it whenever it differs from what was announced, not
+  // only when nothing was. Before, the gate was "nothing announced yet",
+  // which the guess made false for the life of the room: the app showed the
+  // configured default whatever the Pi ran.
+  // Quiet by design in two cases: a one-shot override (plan/109) already
+  // announced its model before the turn, and a picked model is the live one.
+  try {
+    const m = (ctx as Partial<ExtensionContext> & { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
+    const name = m?.name ?? m?.id;
+    // The announced string may be the live model's display name or its id
+    // (the registry is not always available at connect): either is "same".
+    const sameModel =
+      name === ext.currentModel ||
+      (m?.id !== undefined && m?.id === ext.currentModel);
+    if (name && !sameModel) {
+      _setCurrentModel(name, typeof m?.provider === "string" ? m.provider : undefined);
+    }
+  } catch { /* defensive — never block a turn on a model lookup */ }
   // Plan/32 Part B: publish working=true as room_meta (raw, no debounce —
   // the debounce lives in the app). Same shape as the model/thinking updates.
   if (ext.myRoomMeta) ext.myRoomMeta = { ...ext.myRoomMeta, working: true };
@@ -3744,6 +4095,10 @@ export function onSessionStart(
  *  Awaited by the SDK (`teardownCurrent`) BEFORE the replacement runtime is
  *  created, guaranteeing the next instance starts from a clean slate. */
 export async function onSessionShutdown(pi?: ExtensionAPI): Promise<void> {
+  // Plan/182 — detach the queue presence publisher before disposing the FIFO
+  // so shutdown does not emit a trailing `queue: 0` frame on a closing socket.
+  ext.stopQueuePresence?.();
+  ext.stopQueuePresence = null;
   // Invalidate this session's queued delivery before any teardown await. An
   // unrelated second session has a distinct controller and remains untouched.
   if (pi) ext.meshDelivery.dispose(pi);
@@ -3756,6 +4111,14 @@ export async function onSessionShutdown(pi?: ExtensionAPI): Promise<void> {
   // Plan/156 — the plan-usage refresh timer must not outlive the session
   // (same orphaned-timer rule as resetExtensionState).
   _stopPlanUsageTimer();
+  // Plan/180 — stop headless/supervisor sync timers and observers cleanly.
+  _stopHeadlessSyncTimers();
+  ext.delegationFooterUnsub?.();
+  ext.delegationFooterUnsub = null;
+  ext.peersDetailed = [];
+  ext.supervisorDaemons = [];
+  ext.supervisorOnline = null;
+  ext.pendingHeadlessSpawns.clear();
   ext.rootLifecycleGeneration += 1;
   ext.relayLifecycleGeneration += 1;
   ext.meshJoinGeneration += 1;
@@ -3818,6 +4181,8 @@ export async function dispatchRootCommand(args: string, ctx: ExtensionCommandCon
   else if (sub === "config")                 { _cmdConfig(ctx); }
   else if (sub === "rename" || sub.startsWith("rename ")) { await _renameAgent(sub.slice("rename".length).trim()); }
   else if (sub === "peers")                  { await _cmdPeers(ctx); }
+  else if (sub === "mesh")                   { await _cmdMesh(ctx); }
+  else if (sub === "interrupt" || sub.startsWith("interrupt ")) { _cmdInterrupt(sub.slice("interrupt".length).trim(), ctx); }
   else if (sub.startsWith("create"))         { await cmdCreate(sub.slice("create".length).trim(), ctx); }
   else if (sub.startsWith("remove"))         { await cmdRemove(sub.slice("remove".length).trim(), ctx); }
   else if (sub === "daemons")                { await cmdDaemonsList(ctx); }
@@ -3878,7 +4243,10 @@ function _cmdStatus(ctx: Pick<ExtensionContext, "ui">): void {
       ? `\n  📱 Pairing QR advertises: ${advertised}`
       : "";
 
-  ctx.ui.notify(`[remote-pi]\n  ${meshLine}\n  ${relayLine}${advertiseLine}`, "info");
+  const headlessBadge = formatHeadlessStatus(_buildLiveMeshSnapshot().summary);
+  const headlessLine = headlessBadge ? `\n  ${headlessBadge.text} (Alt+M / /remote-pi mesh)` : "";
+
+  ctx.ui.notify(`[remote-pi]\n  ${meshLine}\n  ${relayLine}${advertiseLine}${headlessLine}`, "info");
 }
 
 /**
@@ -3906,6 +4274,113 @@ async function _cmdPeers(ctx: Pick<ExtensionContext, "ui">): Promise<void> {
   // registered with the broker including the caller, which is noise here.
   const selfName = ext.meshNode.name();
   ctx.ui.notify(`[remote-pi] peers:\n${formatPeerInventory(peers, selfName)}`, "info");
+}
+
+/**
+ * Plan/183 — `/remote-pi interrupt [on | off | status]`.
+ * Toggles priority steering for incoming `$rp_interrupt` messages in the
+ * running session and publishes the new `interrupt` presence immediately.
+ */
+function _cmdInterrupt(arg: string, ctx: Pick<ExtensionContext, "ui">): void {
+  const verb = arg.trim().toLowerCase();
+  if (verb === "" || verb === "status") {
+    ctx.ui.notify(
+      `[remote-pi] Priority interrupts: ${ext.interruptEnabled ? "on" : "off"}`,
+      "info",
+    );
+    return;
+  }
+  if (verb === "on" || verb === "off") {
+    const next = verb === "on";
+    ext.interruptOverride = next;
+    ext.interruptEnabled = next;
+    ext.meshNode?.updateMeta({ interrupt: next });
+    ctx.ui.notify(
+      `[remote-pi] Priority interrupts: ${next ? "on" : "off"}${ext.meshNode ? " (published to mesh)" : ""}`,
+      "info",
+    );
+    return;
+  }
+  ctx.ui.notify("[remote-pi] Usage: /remote-pi interrupt [on | off | status]", "warning");
+}
+
+async function _shutdownMeshNode(node: MeshNodeView): Promise<MeshDialogActionResult> {
+  if (!node.canShutdown || node.isSelf || node.kind === "device" || node.kind === "mcp") {
+    return { ok: false, message: `Cannot shut down "${node.name}" from this dialog.` };
+  }
+  if (node.shutdownAction === "supervisor_stop" && node.daemonId) {
+    try {
+      const data = await callSupervisor({ op: "stop", id: node.daemonId });
+      return {
+        ok: true,
+        message: data.stopped
+          ? `Stopped headless worker "${node.name}" (${node.daemonId}).`
+          : `Worker "${node.name}" already ${data.state}.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: `Supervisor stop failed for "${node.name}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  if (!node.address || !ext.meshNode) {
+    return { ok: false, message: `Peer "${node.name}" is not reachable on the local mesh.` };
+  }
+  try {
+    const replyEnv = await ext.meshNode.request(
+      node.address,
+      { $rp_control: { op: "session_shutdown" } },
+      REMOTE_SHUTDOWN_TIMEOUT_MS,
+    );
+    const res = (replyEnv.body as RpControlResult | null)?.rp_control_result;
+    if (!res) {
+      return { ok: false, message: `"${node.name}" replied without a control result (out-of-date remote-pi).` };
+    }
+    if (!res.ok) {
+      return { ok: false, message: `Shutdown refused by "${node.name}": ${res.error ?? "unknown error"}` };
+    }
+    return {
+      ok: true,
+      message: `Shutdown accepted by "${node.name}" (exits when current turn settles).`,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const hint = /timed out/i.test(detail)
+      ? " (the peer may still be shutting down — press r to refresh)"
+      : "";
+    return {
+      ok: false,
+      message: `Shutdown request to "${node.name}" failed: ${detail}${hint}`,
+    };
+  }
+}
+
+/**
+ * Plan/180 — `/remote-pi mesh` (and `Alt+M` shortcut). Opens the interactive
+ * Mesh & Headless Inspector overlay in TUI mode, or prints a formatted text
+ * snapshot via `ctx.ui.notify` outside TUI mode.
+ */
+async function _cmdMesh(ctx: ExtensionCommandContext): Promise<void> {
+  _ensureDelegationFooterWiring();
+  const cwd = "cwd" in ctx && typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
+  const { openMeshInspectorDialog } = await import("./ui/mesh_dialog.js");
+  await openMeshInspectorDialog(ctx, {
+    getSnapshot: () => _buildLiveMeshSnapshot(cwd),
+    refresh: async () => {
+      const tasks: Promise<void>[] = [];
+      if (ext.meshNode) tasks.push(_refreshSessionPeerCount(ext.meshNode, ctx, false));
+      tasks.push(_refreshSupervisorSnapshot(ctx));
+      await Promise.allSettled(tasks);
+      return _buildLiveMeshSnapshot(cwd);
+    },
+    shutdownNode: (node) => _shutdownMeshNode(node),
+    clearFinishedDelegations: () => ext.delegations.clearFinished(),
+    subscribe: (listener) => {
+      ext.uiStateListeners.add(listener);
+      return () => { ext.uiStateListeners.delete(listener); };
+    },
+  });
 }
 
 /**
@@ -4182,19 +4657,24 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
       // Pi. For a HEADLESS DAEMON both are undefined at connect: the SDK only
       // resolves `this.model` lazily at the first turn, and `model_select`
       // never fires for a default-model session. So fall back to the CONFIGURED
-      // default (defaultProvider/defaultModel in <cwd>/.pi/settings.json) — the
-      // model the daemon will actually use. Without this an idle daemon (never
-      // prompted → no turn) would never report its model and the app shows
-      // "unknown". turn_start still hydrates a later override.
+      // default (defaultProvider/defaultModel in <cwd>/.pi/settings.json) —
+      // the model the daemon will use UNLESS the session was resumed or started
+      // on another one. It is a guess: onTurnStart corrects it from the live
+      // model at the first turn. Without this an idle daemon (never prompted →
+      // no turn) would never report its model and the app shows "unknown".
       const live = c.getModel?.() ?? c.model;
       if (live) {
         ext.currentModel = live.name ?? live.id ?? undefined;
         // Plan/156 — remember the provider id (drives the plan-usage probe).
         if (typeof live.provider === "string" && live.provider) ext.currentProvider = live.provider;
       } else {
+        // The model the supervisor started this Pi with is exact and known
+        // before the first turn (`REMOTE_PI_START_MODEL`). Prefer it to the
+        // configured default, which is only a guess; see session/start_model.ts.
+        const startModel = readStartModel();
         const sm = SettingsManager.create(cwd);
-        const provider = sm.getDefaultProvider();
-        const modelId = sm.getDefaultModel();
+        const provider = startModel?.provider ?? sm.getDefaultProvider();
+        const modelId = startModel?.id ?? sm.getDefaultModel();
         // Plan/156 — even without a live model, the configured default
         // provider tells the probe what account to read.
         ext.currentProvider = provider ?? null;
@@ -4564,6 +5044,8 @@ async function _cmdStop(ctx: Pick<ExtensionContext, "ui">): Promise<void> {
   // published yet.
   ext.rootLifecycleGeneration += 1;
   ext.meshJoinGeneration += 1;
+  ext.stopQueuePresence?.();
+  ext.stopQueuePresence = null;
   ext.meshDelivery.disposeActive();
   const meshUp = ext.meshNode !== null;
   const relayUp = ext.state !== "idle";
@@ -4586,6 +5068,9 @@ async function _cmdStop(ctx: Pick<ExtensionContext, "ui">): Promise<void> {
   ext.meshNode = null;
   ext.sessionName = null;
   ext.sessionPeerCount = 0;
+  _stopHeadlessSyncTimers();
+  ext.peersDetailed = [];
+  ext.pendingHeadlessSpawns.clear();
   let meshClose: Promise<void> | null = null;
   try { meshClose = meshNode?.close() ?? null; } catch { /* best-effort */ }
   try { await meshClose; } catch { /* best-effort */ }
@@ -5092,6 +5577,25 @@ function _deliverMeshMessageToAgent(
   env: MeshEnvelope,
   joinedOwner?: MeshDeliveryController | null,
 ): void {
+  // Plan/182 — a `seen` receipt answers one of our sends: the recipient's
+  // agent read it early with `mesh_inbox_take`. It is not a content reply.
+  // Record it and stop, before delegation tracking (plan/180) and delivery:
+  // a receipt never starts a turn and never settles a delegation.
+  const seenId = seenReceiptId(env.body);
+  if (seenId !== null) {
+    ext.seenReceipts.record(seenId, env.from, Date.now());
+    return;
+  }
+  // Plan/183 — a `steered` receipt answers one of our urgent sends: a busy
+  // recipient injected it into its running turn. Same rules as `seen`: record
+  // and stop before delegation tracking and delivery.
+  const steeredId = steeredReceiptId(env.body);
+  if (steeredId !== null) {
+    ext.seenReceipts.recordSteered(steeredId, env.from, Date.now());
+    return;
+  }
+  // Plan/180 — correlate replies (`env.re`) with tracked outgoing delegations.
+  ext.delegations.recordReply(env);
   const bodyText = typeof env.body === "string" ? env.body : JSON.stringify(env.body);
   const toolCallId = `mesh_${env.id}`;
   // Plan/172 — both halves are stamped on the Pi clock like a real tool pair
@@ -5108,9 +5612,28 @@ function _deliverMeshMessageToAgent(
   _broadcastToActive({ type: "tool_result", tool_call_id: toolCallId, result: { from: env.from, message: bodyText }, ts: Date.now() });
 
   const owner = joinedOwner ?? ext.meshDelivery.active() ?? (ext.pi ? ext.meshDelivery.for(ext.pi) : null);
-  if (!owner || !owner.deliver(env)) {
-    const reason = owner ? "agent session is shutting down" : "agent session not bound yet";
-    console.error(`[remote-pi] agent-network message from "${env.from}": ${reason} — message dropped`);
+  if (!owner) {
+    console.error(`[remote-pi] agent-network message from "${env.from}": agent session not bound yet — message dropped`);
+    return;
+  }
+  // Plan/183 — priority interrupt: steer into a busy run when enabled and
+  // within the per-run limit; idle sessions, interrupts-off, and excess
+  // interrupts fall through to the ordinary FIFO.
+  if (ext.interruptEnabled && isInterruptBody(env.body) && owner.canSteer()) {
+    if (owner.steer(env)) {
+      _safeNotify(`[remote-pi] Priority message from "${env.from}"`, "info");
+      const senderPeer = ext.meshNode;
+      if (senderPeer) {
+        void senderPeer.send(env.from, steeredReceiptBody(env.id), null).catch((err) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          console.error(`[remote-pi] steered receipt for "${env.id}" could not be sent: ${detail}`);
+        });
+      }
+    }
+    return;
+  }
+  if (!owner.deliver(env)) {
+    console.error(`[remote-pi] agent-network message from "${env.from}": agent session is shutting down — message dropped`);
   }
 }
 
@@ -5192,48 +5715,43 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
   // realpath so symlinked cwds map to one identity (matches roomIdForCwd).
   let canonCwd = cwd;
   try { canonCwd = realpathSync(cwd); } catch { /* cwd missing — use raw path */ }
+  if (ext.interruptOverride === null) {
+    ext.interruptEnabled = interruptDefaultEnabled();
+  }
   const peer = new MeshNode({
     sockPath: sock,
     name: agentName,
     cwd: canonCwd,
     auditPath: audit,
     takeoverExisting: process.env["REMOTE_PI_DAEMON"] === "1",
+    kind: _resolveSelfPeerKind(local),
+    busy: ext.agentRunActive,
+    // Plan/182 — presence the first ACK after joining already reports.
+    ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
+    queue: joinedOwner?.depth() ?? 0,
+    interrupt: ext.interruptEnabled,
+    ...(typeof _currentPeerModelLabel() === "string" ? { model: _currentPeerModelLabel() } : {}),
   });
+  _ensureDelegationFooterWiring();
 
   peer.onMessage((env) => {
-    const body = env.body as { type?: string } | null;
-    // Broker system events: re-query broker for authoritative count.
-    // Incremental ±1 drifts when peer_left is missed (leader leaves cleanly,
-    // failover, etc.) — querying list_peers makes the count self-healing.
-    if (body && (body.type === "peer_joined" || body.type === "peer_left")) {
-      _refreshSessionPeerCount(peer, ctx);
-      // Plan/25 Wave B: push fresh peer list to all siblings so their
-      // remotePeers cache stays current without polling.
-      void peer.request("broker", { type: "list_peers" }, 2000)
-        .then((reply) => {
-          const body = reply.body as {
-            peers?: string[];
-            peers_detailed?: Array<{ pc?: string; address?: string }>;
-          } | null;
-          // onLocalPeersChanged wants LOCAL-only addresses (list_peers returns
-          // the aggregated local + cross-PC roster). Prefer the structured
-          // roster (plan/38): a local peer has no `pc`. This is drive-letter
-          // safe — a Windows local address `C:\…@app` contains ':' but is NOT
-          // remote, so the old naive `!p.includes(":")` misclassified it.
-          let local: string[] | null = null;
-          const detailed = body?.peers_detailed;
-          if (Array.isArray(detailed)) {
-            local = detailed
-              .filter((p) => !p.pc && typeof p.address === "string")
-              .map((p) => p.address as string);
-          } else if (Array.isArray(body?.peers)) {
-            // Fallback for a legacy broker without `peers_detailed`.
-            local = body!.peers!.filter((p) => !p.includes(":"));
-          }
-          // No-op when the bridge isn't up (follower / relay down).
-          if (local) peer.onLocalPeersChanged(local);
-        })
-        .catch(() => { /* bridge not bound yet, or list_peers failed */ });
+    const body = env.body as Record<string, unknown> | null;
+    // Broker system events: re-query broker for authoritative count + detailed
+    // roster. Incremental ±1 drifts when peer_left is missed (leader leaves
+    // cleanly, failover, etc.) — querying list_peers makes it self-healing.
+    if (body && (body["type"] === "peer_joined" || body["type"] === "peer_left")) {
+      if (body["type"] === "peer_left") {
+        const leftAddress = typeof body["address"] === "string"
+          ? body["address"]
+          : (typeof body["name"] === "string" ? body["name"] : null);
+        if (leftAddress) ext.delegations.markPeerLeft(leftAddress);
+      }
+      void _refreshSessionPeerCount(peer, ctx, true);
+      _scheduleSupervisorRefresh(ctx);
+      return;
+    }
+    if (body && body["type"] === "peer_updated") {
+      _applyPeerUpdatedEvent(body, ctx);
       return;
     }
     if (env.from === "broker") return;  // other broker control messages — ignore
@@ -5282,6 +5800,7 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     ext.meshNode === null
   );
 
+  let stopQueuePresence: (() => void) | null = null;
   try {
     const assigned = await peer.connect();
     // The candidate stays local until connect resolves. Shutdown, stop, or a
@@ -5292,12 +5811,31 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
       return;
     }
     ext.meshNode = peer;
+    // Plan/182 — subscribe depth updates only once connected (so nothing mutates
+    // peerMeta behind `_preAckListener` without writing on the wire) and re-sync
+    // any turn-state or queue change that landed while `peer.connect()` was pending.
+    const queuePublisher = throttleLatest((depth: number) => peer.updateMeta({ queue: depth }));
+    const unsubscribeQueue = joinedOwner?.onDepthChange(queuePublisher.push);
+    const stopOwnQueuePresence = (): void => {
+      unsubscribeQueue?.();
+      queuePublisher.dispose();
+    };
+    stopQueuePresence = stopOwnQueuePresence;
+    ext.stopQueuePresence?.();
+    ext.stopQueuePresence = stopOwnQueuePresence;
+    peer.updateMeta({
+      busy: ext.agentRunActive,
+      ...(ext.agentRunActive && ext.agentRunStartedAt !== null ? { busy_since: ext.agentRunStartedAt } : {}),
+      queue: joinedOwner?.depth() ?? 0,
+      interrupt: ext.interruptEnabled,
+    });
     ext.sessionName = sessionName;
     ext.sessionPeerCount = 1;  // optimistic — overwritten by list_peers below
     // Broker broadcasts `peer_joined` only to existing peers when a new one
     // arrives — the newcomer doesn't get retroactive joined events. Ask the
     // broker for the live peer list to seed the count correctly on join.
-    _refreshSessionPeerCount(peer, ctx);
+    void _refreshSessionPeerCount(peer, ctx);
+    void _refreshSupervisorSnapshot(ctx);
     // Tell RPC clients (e.g. Cockpit) the EFFECTIVE mesh name. The broker
     // appends a `#N` suffix only on a same-(cwd,name) collision, so the name we
     // requested and the one actually assigned can differ. Emit a pure-data event
@@ -5329,6 +5867,14 @@ async function _cmdJoin(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<void
     // again from `_cmdStart`).
     _attachBridgeIfReady();
   } catch (err) {
+    // Detach only this candidate's own queue subscription (if the try threw
+    // after subscribing); a late pre-connect failure must not clear a newer
+    // candidate's live `ext.stopQueuePresence`.
+    if (stopQueuePresence) {
+      stopQueuePresence();
+      if (ext.stopQueuePresence === stopQueuePresence) ext.stopQueuePresence = null;
+      stopQueuePresence = null;
+    }
     // Close on every failure path, not just the superseded one. A failed leader
     // election leaves this MeshNode owning the broker socket, so skipping close
     // would keep an idle session brokering the machine's mesh while it reports
@@ -5426,6 +5972,7 @@ type SessionActionMsg =
 export function _dispatchSessionAction(
   sender: ActionReplySender,
   msg: SessionActionMsg,
+  opts?: { forAgentTool?: boolean },
 ): void {
   // Same guard the router enforced ahead of the switch for these actions —
   // kept here so the mesh control path gets identical no-Pi semantics.
@@ -5565,17 +6112,37 @@ export function _dispatchSessionAction(
       handleThinkingSet(ext.pi, sender, msg);
       break;
     case "list_models": {
-      // Plan/173 — AGY's catalogue comes from the CLI on this device, not
-      // from Pi's registry. It is answered here, through the same sender, so
-      // the app path and the mesh control path stay one dispatch.
+      // Plan/173 + Plan/181 — AGY's catalogue comes from the CLI on this
+      // device, enriched with ~/.pi/piper/models.json profiles. On the agent
+      // tool surface (`forAgentTool: true`):
+      //   - `agent: "agy"` returns configured AGY models only (unless `include_all: true`).
+      //   - `agent: undefined` returns Pi models PLUS configured AGY models when AGY is installed.
+      //   - `agent: "pi"` returns Pi models only.
+      // On the mobile app surface (`!forAgentTool`), each request stays
+      // strictly single-agent (Pi or AGY) so the app picker never mixes lists.
+      // The allowlist is agent-tool only: the app picker keeps the full AGY
+      // list minus explicit `hidden: true` entries (plan/181).
+      // Neither AGY reply carries `current`: AGY runs as a separate CLI
+      // process, so the Pi session's current model is never an AGY model.
+      const forAgentTool = opts?.forAgentTool === true;
+      const includeAll = msg.include_all === true;
+      const profiles = loadModelProfiles();
+      const now = new Date();
+
       if (msg.agent === "agy") {
         void listAgyModels().then((r) => {
           if (r.ok) {
+            const filtered = enrichAndFilterModels("agy", r.models, profiles, {
+              includeAll,
+              filterUnconfigured: forAgentTool && profiles.exists === true,
+              now,
+            });
             sender.send({
               type: "models_list",
               in_reply_to: msg.id,
-              models: r.models,
+              models: filtered.models,
               agent: "agy",
+              ...(filtered.hiddenCount > 0 ? { agy_hidden_count: filtered.hiddenCount } : {}),
             });
           } else {
             sender.send({
@@ -5597,9 +6164,49 @@ export function _dispatchSessionAction(
         });
         break;
       }
+
       const lmCtx = (ext.lastEventCtx ?? ext.lastCtx) as ActionCtx | null;
-      void _resolveRegistry(lmCtx)
-        .then((reg) => handleListModels(lmCtx, reg, sender, msg))
+      const includeAgy = forAgentTool && msg.agent === undefined;
+      const agyExtraPromise: Promise<{
+        agy_models?: WireModel[];
+        agy_available?: boolean;
+        agy_hidden_count?: number;
+      }> = includeAgy
+        ? probeAgy()
+          .then(async (hasAgy) => {
+            if (!hasAgy) return {};
+            const r = await listAgyModels();
+            if (!r.ok) {
+              // AGY is optional context here: the Pi list still answers, but a
+              // signed-out or timing-out AGY must stay diagnosable in the log.
+              console.warn(`[remote-pi] event=agy_models_unavailable reason=${r.message}`);
+              return { agy_available: true };
+            }
+            const filtered = enrichAndFilterModels("agy", r.models, profiles, {
+              includeAll,
+              filterUnconfigured: true,
+              now,
+            });
+            return {
+              agy_available: true,
+              agy_models: filtered.models,
+              ...(filtered.hiddenCount > 0 ? { agy_hidden_count: filtered.hiddenCount } : {}),
+            };
+          })
+          .catch((err: unknown) => {
+            // A throw must not fail the Pi list, but it must not be invisible
+            // either: a broken AGY install is otherwise undiagnosable.
+            console.warn(
+              `[remote-pi] event=agy_models_failed error=${err instanceof Error ? err.message : String(err)}`,
+            );
+            return {};
+          })
+        : Promise.resolve({});
+
+      void Promise.all([_resolveRegistry(lmCtx), agyExtraPromise])
+        .then(([reg, extraFields]) =>
+          handleListModels(lmCtx, reg, sender, msg, { profiles, now, extraFields }),
+        )
         .catch((err) => {
           // Mirror handleListModels' error envelope on registry-resolution
           // failure so the client gets a reply (no unhandled rejection).
@@ -5664,7 +6271,7 @@ export function _runSessionAction(msg: SessionActionMessage): Promise<ServerMess
         resolve(reply);
       },
     };
-    _dispatchSessionAction(sink, msg);
+    _dispatchSessionAction(sink, msg, { forAgentTool: true });
   });
 }
 
@@ -5743,6 +6350,18 @@ export async function _spawnWorktreeSession(opts: {
         name: agentName,
         ...(model ? { model } : {}),
       });
+      // Plan/180 — reflect the freshly spawned headless worker immediately in
+      // the footer statusline + Mesh Inspector even before it finishes booting.
+      ext.pendingHeadlessSpawns.set(address, {
+        address,
+        cwd: wt.entry.path,
+        name: agentName,
+        ...(model ? { model } : {}),
+        startedAt: Date.now(),
+      });
+      _ensureDelegationFooterWiring();
+      _onMeshUiDataChanged();
+      void _refreshSupervisorSnapshot();
       return {
         ok: true,
         path: wt.entry.path,
@@ -5776,7 +6395,15 @@ export async function _spawnWorktreeSession(opts: {
   });
   // Plan/173 — AGY draws into the detached tmux session before the first
   // attach, so it gets a canvas up front. Pi keeps the two-argument call of
-  // the pre-173 path.
+  // the pre-173 path. Also pre-trust the newly created worktree in AGY CLI's
+  // settings.json so unattended `spawn_worktree(agent: "agy")` sessions do
+  // not stall on the interactive folder-trust prompt.
+  if (agent === "agy") {
+    try {
+      const { ensureAgyWorkspaceTrusted } = await import("./session/agy_plugin.js");
+      ensureAgyWorkspaceTrusted(wt.entry.path);
+    } catch { /* best-effort — AGY still starts normally */ }
+  }
   const outcome =
     agent === "agy"
       ? await openTerminalTab(wt.entry.path, command, { size: { ...AGY_TMUX_SIZE } })
@@ -5816,8 +6443,14 @@ export function _synthesizeSessionAction(
     case "session_new":
       return { type: "session_new", id };
     case "list_models":
-      // Plan/173 — the envelope's `agent` selects the catalogue.
-      return { type: "list_models", id, ...(ctrl.agent === "agy" ? { agent: "agy" as const } : {}) };
+      // Plan/173 + Plan/181 — preserve explicit `agent` ("pi" or "agy") and
+      // `include_all`; omitted `agent` yields combined Pi + configured AGY.
+      return {
+        type: "list_models",
+        id,
+        ...(ctrl.agent === "agy" || ctrl.agent === "pi" ? { agent: ctrl.agent } : {}),
+        ...(ctrl.include_all === true ? { include_all: true } : {}),
+      };
     case "session_shutdown":
       return { type: "session_shutdown", id, defer_if_busy: true };
     case "model_set":
@@ -5958,6 +6591,11 @@ async function _handleControlEnvelopeInner(
               action: ctrl.op,
               models: sm.models as WireModel[],
               ...(sm.current ? { current: sm.current as WireModel } : {}),
+              ...(sm.agent ? { agent: sm.agent } : {}),
+              ...(sm.agy_models ? { agy_models: sm.agy_models as WireModel[] } : {}),
+              ...(sm.agy_available !== undefined ? { agy_available: sm.agy_available } : {}),
+              ...(sm.agy_hidden_count !== undefined ? { agy_hidden_count: sm.agy_hidden_count } : {}),
+              ...(sm.pi_hidden_count !== undefined ? { pi_hidden_count: sm.pi_hidden_count } : {}),
             });
           } else if (sm.type === "error") {
             reply({ ok: false, action: ctrl.op, error: sm.message });
@@ -5969,7 +6607,7 @@ async function _handleControlEnvelopeInner(
           }
         },
       };
-      _dispatchSessionAction(sink, msg);
+      _dispatchSessionAction(sink, msg, { forAgentTool: true });
       return;
     }
     case "spawn_worktree": {
@@ -6513,7 +7151,11 @@ async function _handleSessionSync(
     // paging available") rather than dangle a load-more affordance that
     // `loadMore` would no-op on (it guards on `nextBefore == null`).
     const max = _getSyncLimit();
-    const fallback = _mapAgentMessagesToEvents(ext.messageBuffer);
+    const fallback = _mapAgentMessagesToEvents(
+      ext.messageBuffer,
+      undefined,
+      ext.piSessionId,
+    );
     events = fallback.slice(-max);
     hasMore = false;
   }
@@ -6633,7 +7275,7 @@ async function _pageHistory(
         : [];
       const precedingUserId = streamed.precedingUserTs != null ? `sync_${streamed.precedingUserTs}` : undefined;
       return {
-        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId),
+        events: _mapAgentMessagesToEvents(pageMsgs, precedingUserId, ext.piSessionId),
         hasMore: streamed.hasMore,
         nextBefore: streamed.nextBefore ? encodeCursor(streamed.nextBefore) : undefined,
       };
@@ -6705,7 +7347,11 @@ async function _pageHistory(
     }
   }
 
-  const events = _mapAgentMessagesToEvents(pageMsgs, precedingUserId);
+  const events = _mapAgentMessagesToEvents(
+    pageMsgs,
+    precedingUserId,
+    ext.piSessionId,
+  );
 
   // Plan/158 — merge this session's agent_file refs into the page timeline.
   // Page span: [slots[startIdx].ts, slots[endIdx].ts) — lower bound inclusive
@@ -6731,6 +7377,7 @@ async function _pageHistory(
         ...(e.bytes ? { bytes: e.bytes } : {}),
         ...(e.caption ? { caption: e.caption } : {}),
         ...(e.allowNetwork ? { allow_network: true } : {}),
+        ...(e.viewer ? { viewer: e.viewer } : {}),
       });
     }
     if (refEvents.length > 0) {
@@ -6774,6 +7421,9 @@ function _resetSessionForNew(inReplyTo: string): void {
   ext.historyIndex = null; // new session rotates to a new `.jsonl`; drop the cache
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/178 — another session, or none: forget the pending links and the
+  // map. The map is read back from the file when history is next served.
+  ext.messageOrigins = createOriginState();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems({ broadcast: true });
   ext.sessionStartedAt = Date.now();
@@ -6822,7 +7472,11 @@ function _imagesFromContent(content: unknown): WireImage[] {
  */
 export function _mapAgentMessagesToEvents(
   messages: BufferMsg[],
-  precedingUserId?: string,
+  precedingUserId: string | undefined,
+  // Plan/178 — the session the rows belong to. Known since session_start,
+  // unlike the session file, which the SDK writes only after the first row.
+  // Left out, the in-memory links are all that is read (tests call it so).
+  sessionId: string | null = null,
 ): SessionHistoryEvent[] {
   const events: SessionHistoryEvent[] = [];
   // Plan/128 (review C2) — seed with the user id immediately before this page
@@ -6855,6 +7509,11 @@ export function _mapAgentMessagesToEvents(
         text: stringifyContent(m.content),
       };
       if (images.length > 0) ev.images = images;
+      // Plan/178 — the app message this row came from, when it came from
+      // one. A phone that missed the echo learns from history that its
+      // message arrived.
+      const originId = lookupOrigin(ext.messageOrigins, sessionId, ts, piperHomeDir());
+      if (originId) ev.origin_id = originId;
       events.push(ev);
     } else if (m.role === "assistant") {
       const content = Array.isArray(m.content) ? m.content : [];
@@ -7308,7 +7967,11 @@ async function _cmdClaudeCli(args: string[]): Promise<void> {
   const mcpConfigPath = join(tmpdir(), `remote-pi-mesh-mcp-${process.pid}.json`);
   writeFileSync(mcpConfigPath, JSON.stringify({
     mcpServers: {
-      [SERVER_NAME]: { command: process.execPath, args: [meshServerPath] },
+      [SERVER_NAME]: {
+        command: process.execPath,
+        args: [meshServerPath],
+        env: { REMOTE_PI_MCP_HOST: "claude" },
+      },
     },
   }));
 
@@ -7412,7 +8075,7 @@ export async function _cmdAgyCli(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const { ensureAgyMeshPluginInstalled } = await import("./session/agy_plugin.js");
+  const { ensureAgyMeshPluginInstalled, ensureAgyWorkspaceTrusted } = await import("./session/agy_plugin.js");
   let installed: InstalledAgyPluginPaths;
   try {
     installed = ensureAgyMeshPluginInstalled({
@@ -7434,6 +8097,9 @@ export async function _cmdAgyCli(args: string[]): Promise<void> {
   await _ensureCliLocalConfig(targetCwd, true);
 
   const absCwd = resolve(targetCwd);
+  try {
+    ensureAgyWorkspaceTrusted(absCwd);
+  } catch { /* best-effort */ }
   // The bare name lets the shell resolve whichever form the installer put on
   // PATH: `agy.exe` for the native installer, `agy.cmd` for an npm shim.
   // Asking for `agy.cmd` by name (until plan/173 A2) missed the plain `.exe`,
@@ -7453,6 +8119,7 @@ export async function _cmdAgyCli(args: string[]): Promise<void> {
     shell: needsCmdShell,
     env: {
       ...process.env,
+      REMOTE_PI_MCP_HOST: "agy",
       REMOTE_PI_MCP_CWD: absCwd,
       REMOTE_PI_MCP_NAME: process.env["REMOTE_PI_MCP_NAME"] ?? "agy",
       REMOTE_PI_MCP_AUTO_JOIN: "1",
