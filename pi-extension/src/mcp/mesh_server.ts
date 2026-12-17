@@ -228,7 +228,7 @@ let degradedReason = "connecting to the mesh…";
 // ── MCP server setup ──────────────────────────────────────────────────────────
 
 export const mcp = new McpServer(
-  { name: "remote-pi-mesh", version: "0.10.17" },
+  { name: "remote-pi-mesh", version: "0.10.18" },
   {
     capabilities: { experimental: { "claude/channel": {} } },
     instructions: [
