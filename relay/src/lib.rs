@@ -194,6 +194,16 @@ pub fn resolve_mailbox_max_frames(raw: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAILBOX_MAX_FRAMES)
 }
 
+/// Issue #144 — resolve the forward trace switch from
+/// `REMOTEPI_TRACE_FORWARD`. Only `1` / `true` (any case) turn it on: the
+/// line is written for EVERY forwarded frame, so a typo must fail closed.
+pub fn resolve_trace_forward(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| {
+        let v = s.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    })
+}
+
 // Allows mesh handlers to keep using `State<Arc<MeshStore>>` instead of
 // reaching into the full `AppState`.
 impl FromRef<AppState> for Arc<MeshStore> {
@@ -339,5 +349,29 @@ mod dedup_ttl_tests {
     #[test]
     fn below_floor_is_clamped() {
         assert_eq!(resolve_dedup_ttl_secs(Some("0")), MIN_DEDUP_TTL_SECS);
+    }
+}
+
+#[cfg(test)]
+mod trace_forward_tests {
+    use super::*;
+
+    #[test]
+    fn off_unless_asked_for() {
+        assert!(!resolve_trace_forward(None));
+        assert!(!resolve_trace_forward(Some("")));
+        assert!(!resolve_trace_forward(Some("0")));
+        assert!(!resolve_trace_forward(Some("false")));
+        assert!(!resolve_trace_forward(Some("yes")));
+        assert!(!resolve_trace_forward(Some("2")));
+    }
+
+    #[test]
+    fn on_for_one_or_true_in_any_case() {
+        assert!(resolve_trace_forward(Some("1")));
+        assert!(resolve_trace_forward(Some(" 1 ")));
+        assert!(resolve_trace_forward(Some("true")));
+        assert!(resolve_trace_forward(Some("TRUE")));
+        assert!(resolve_trace_forward(Some("True ")));
     }
 }

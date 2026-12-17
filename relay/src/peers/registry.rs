@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,6 +93,10 @@ pub struct PeerRegistry {
     pi_rosters: Mutex<HashMap<u64, Arc<HashSet<String>>>>,
     /// Plan 153 — best-effort wake events, independent of live room subscribers.
     push_events: Mutex<Option<PushEventSink>>,
+    /// Issue #144 — opt-in line per forwarded frame (`REMOTEPI_TRACE_FORWARD`):
+    /// which connections at the destination received it. Off by default; one
+    /// relaxed load per forward when off.
+    trace_forward: AtomicBool,
 }
 
 impl PeerRegistry {
@@ -129,7 +133,16 @@ impl PeerRegistry {
             mailbox_ttl,
             pi_rosters: Mutex::new(HashMap::new()),
             push_events: Mutex::new(None),
+            trace_forward: AtomicBool::new(false),
         }
+    }
+
+    /// Issue #144 — log one line per forwarded frame with its recipients.
+    /// Diagnostic switch for the "registered, alive, unanswered" daemon:
+    /// enable it only while chasing such an incident (it logs every frame).
+    pub fn with_forward_trace(mut self, on: bool) -> Self {
+        self.trace_forward = AtomicBool::new(on);
+        self
     }
 
     pub fn set_push_event_sink(&self, sink: PushEventSink) {
@@ -383,6 +396,10 @@ impl PeerRegistry {
         // burning a send attempt on a known-dead channel until the task's
         // own cleanup runs (an aborted task never runs it — the entry would
         // otherwise linger forever).
+        // Issue #144 — who received the frame, recorded only while the
+        // forward trace is on (no allocation on the default path).
+        let trace = self.trace_forward.load(Ordering::Relaxed);
+        let mut recipients: Vec<String> = Vec::new();
         let (delivered, room_emptied, peer_offlined) = {
             let mut lock = self.senders.lock().unwrap();
             let key = (dest_peer.to_string(), dest_room.to_string());
@@ -390,13 +407,16 @@ impl PeerRegistry {
                 return false;
             };
             let mut delivered = false;
-            v.retain_mut(|(cid, _, tx)| {
+            v.retain_mut(|(cid, meta, tx)| {
                 if *cid == from_conn_id {
                     return true; // skip-sender: never probed, never evicted
                 }
                 match tx.send(msg.clone()) {
                     Ok(()) => {
                         delivered = true;
+                        if trace {
+                            recipients.push(format_trace_recipient(*cid, meta));
+                        }
                         true
                     }
                     Err(_) => false,
@@ -409,6 +429,30 @@ impl PeerRegistry {
             let peer_offlined = room_emptied && !lock.keys().any(|(p, _)| p == dest_peer);
             (delivered, room_emptied, peer_offlined)
         };
+
+        // Issue #144 — emitted outside the lock (the subscriber writes
+        // synchronously). The caller's failure log names a missing
+        // destination; this names the recipients when the destination exists,
+        // so "the relay never gave it to the daemon" can be told from "the
+        // daemon got it and did not answer". Same fields as that failure
+        // line (routing keys only); the frame stays opaque.
+        if trace {
+            // Char-safe tail: `peer` is wire input and `parse_line` does not
+            // validate it, so a byte slice could land inside a multibyte char.
+            let tail: String = {
+                // (Chars is not ExactSizeIterator, so Take cannot be reversed.)
+                let mut last: Vec<char> = dest_peer.chars().rev().take(8).collect();
+                last.reverse();
+                last.into_iter().collect()
+            };
+            tracing::info!(
+                dest = %tail,
+                room = %dest_room,
+                from_conn = from_conn_id,
+                recipients = ?recipients,
+                "forwarded frame"
+            );
+        }
 
         // Plan/145 (review): eager eviction emptied the room — a later
         // `unregister` no longer finds the entry, so the notifications it
@@ -948,6 +992,18 @@ impl PeerRegistry {
             recipients,
             fallback: false,
         })
+    }
+}
+
+/// Issue #144 — format a recipient connection for `REMOTEPI_TRACE_FORWARD=1`.
+/// `/meta` marks a live session or device daemon that announced `cwd` or `model`;
+/// keeper mirrors (`keeper == Some(true)`) and control-only connections stay bare.
+fn format_trace_recipient(conn_id: u64, meta: &RoomMeta) -> String {
+    let announced = (meta.cwd.is_some() || meta.model.is_some()) && meta.keeper != Some(true);
+    if announced {
+        format!("{conn_id}/meta")
+    } else {
+        conn_id.to_string()
     }
 }
 
@@ -2224,5 +2280,20 @@ mod tests {
         assert!(!has_frame(&mut rxs[1]) && !has_frame(&mut rxs[2]));
         assert!(!reg.pi_rosters.is_poisoned());
         assert_eq!(reg.pi_roster(ids[0]).as_deref(), Some(&demo_roster()));
+    }
+
+    #[test]
+    fn trace_recipient_marks_real_meta_and_excludes_keeper_mirrors() {
+        let mut bare = make_meta("device");
+        assert_eq!(format_trace_recipient(1, &bare), "1");
+
+        bare.cwd = Some("/repo".into());
+        assert_eq!(format_trace_recipient(2, &bare), "2/meta");
+
+        let mut keeper = make_meta("main");
+        keeper.cwd = Some("/repo".into());
+        keeper.model = Some("zai/glm-5.4".into());
+        keeper.keeper = Some(true);
+        assert_eq!(format_trace_recipient(3, &keeper), "3");
     }
 }

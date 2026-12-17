@@ -90,7 +90,14 @@ import type {
   QueuedMessageItem,
 } from "./protocol/types.js";
 import { RelayClient, RoomAlreadyOpenError } from "./transport/relay_client.js";
-import { PlainPeerChannel } from "./transport/peer_channel.js";
+import {
+  PlainPeerChannel,
+  clearAllAwaiting,
+  clearAwaitingForPeer,
+  formatFrameEvent,
+  type FrameDropReason,
+  type FrameTrace,
+} from "./transport/peer_channel.js";
 import {
   createExtensionUiBridge,
   type ExtensionUiBridge,
@@ -2186,6 +2193,21 @@ async function _liveLocalPeers(): Promise<LivePeer[] | null> {
   return filterLocalPiPeers(infos);
 }
 
+/**
+ * Issue #144 — one line per client frame in this room's ext log, next to
+ * the relay lifecycle lines. The 2026-11-28 dark daemon left nothing of the
+ * kind: the supervisor's keeper logged the requests it saw, the daemon that
+ * had to answer them logged nothing, so "arrived? dropped? answered?" could
+ * not be told apart afterwards. Event names and line format:
+ * [formatFrameEvent]. Routing facts only — never message content.
+ */
+function _frameTrace(peerShort: string): FrameTrace {
+  return (e) => {
+    const line = formatFrameEvent(e, peerShort);
+    _relayLog(ext.myRoomId, line.event, line.detail);
+  };
+}
+
 function _probeBroadcast(msg: ServerMessage): void {
   if (msg.type === "agent_chunk") {
     const t = Date.now();
@@ -2437,10 +2459,13 @@ function _attachPeerChannel(appPeerId: string, channel: PlainPeerChannel): void 
 
 /** Detaches a single owner's channel + removes it from the map. Used by
  *  `_onPeerDisconnect`, `_cmdRevoke`, and the SelfRevoke callback. */
-function _detachPeerChannel(appPeerId: string): void {
+function _detachPeerChannel(
+  appPeerId: string,
+  opts?: { clearAwaiting?: boolean },
+): void {
   const ch = ext.activePeers.get(appPeerId);
   if (!ch) return;
-  try { ch.detach(); } catch { /* best-effort */ }
+  try { ch.detach(opts); } catch { /* best-effort */ }
   ext.activePeers.delete(appPeerId);
   if (ext.peerShort === appPeerId.slice(0, 8)) {
     // Pick a different remaining peer for the UX hint, or clear when none.
@@ -2561,9 +2586,10 @@ function _reportRevocationByFingerprint(canonicalOwnerPubkey: string): void {
 }
 
 function _revokeActiveOwnerRuntime(canonicalOwnerPubkey: string): void {
+  clearAwaitingForPeer(canonicalOwnerPubkey);
   if (!ext.activePeers.has(canonicalOwnerPubkey)) return;
   _refreshPairingsCache();
-  _detachPeerChannel(canonicalOwnerPubkey);
+  _detachPeerChannel(canonicalOwnerPubkey, { clearAwaiting: true });
   _refreshFooter();
   _reportRevocationByFingerprint(canonicalOwnerPubkey);
 }
@@ -2626,10 +2652,12 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
 
   if (ext.queuedItems.length > 0) _resetQueuedItems({ broadcast: true });
 
-  // Tear down every per-owner channel and clear the map.
+  // Tear down every per-owner channel and clear the map (including any
+  // awaiting request timers so stopped sessions never log `frame-no-reply`).
   for (const ch of ext.activePeers.values()) {
-    try { ch.detach(); } catch { /* best-effort */ }
+    try { ch.detach({ clearAwaiting: true }); } catch { /* best-effort */ }
   }
+  clearAllAwaiting();
   ext.activePeers.clear();
   _peerPresenceOnline.clear(); // stale relay's view — resubscribed on next start
   ext.peerShort = "";
@@ -3100,6 +3128,7 @@ function _attachOwner(
     (msg) => _routeClientMessageFrom(channel, msg, (_liveCtx() as typeof _noopCtx) ?? _noopCtx),
     () => _onPeerDisconnect(appPeerId),
     _innerSigPolicy(),
+    _frameTrace(peerShort),
   );
 
   _attachPeerChannel(appPeerId, channel);
@@ -3292,7 +3321,7 @@ function _innerSigPolicy() {
 /** Verdict for auto-listener paths (pair_request + reconnect). */
 type InboundOuterVerdict =
   | { ok: true; version: 1 | 2 }
-  | { ok: false };
+  | { ok: false; reason: "policy" | "downgrade" | "unsigned"; detail?: string };
 
 /**
  * Verifies an inbound outer envelope for the paths that bypass a live
@@ -3315,18 +3344,32 @@ function _verifyInboundOuter(
   if (hasSig2 || hasSig) policy.onSignaturePresent(peer);
   if (hasSig2) {
     const verdict = verifyInnerDual(peer, policy.ownPeerId, ct, sig, sig2, ts, policy.now());
-    if (!verdict.ok) return { ok: false };
+    if (!verdict.ok) return { ok: false, reason: "policy", detail: verdict.reason };
     policy.onV2Verified(peer);
     policy.onSignatureVerified(peer);
     return { ok: true, version: 2 };
   }
   if (hasSig) {
-    if (policy.peerV2(peer)) return { ok: false }; // downgrade strip
+    if (policy.peerV2(peer)) return { ok: false, reason: "downgrade" }; // downgrade strip
     const verdict = verifyInnerDual(peer, policy.ownPeerId, ct, sig, undefined, undefined, policy.now());
-    if (!verdict.ok) return { ok: false };
+    if (!verdict.ok) return { ok: false, reason: "policy", detail: verdict.reason };
     return { ok: true, version: 1 };
   }
-  return policy.requiresSignature(peer) ? { ok: false } : { ok: true, version: 1 };
+  return policy.requiresSignature(peer) ? { ok: false, reason: "unsigned" } : { ok: true, version: 1 };
+}
+
+function _traceAutoDrop(
+  appPeerId: string,
+  reason: FrameDropReason,
+  detail: string | undefined,
+  bytes: number,
+): void {
+  _frameTrace(appPeerId.slice(0, 8))({
+    kind: "drop",
+    reason,
+    ...(detail ? { detail } : {}),
+    bytes,
+  });
 }
 
 /** Signs a raw outer envelope body when the cached keypair is available. */
@@ -3413,6 +3456,7 @@ function _installAutoListener(relay: RelayClient): () => void {
 
     // Decode inner envelope (base64 JSON)
     let inner: ClientMessage;
+    let decodeError: "not-json" | "no-type" | null = null;
     try {
       const plaintext = Buffer.from(outer.ct, "base64").toString("utf8");
       const parsed = JSON.parse(plaintext) as unknown;
@@ -3420,22 +3464,40 @@ function _installAutoListener(relay: RelayClient): () => void {
         !parsed ||
         typeof parsed !== "object" ||
         typeof (parsed as Record<string, unknown>).type !== "string"
-      ) return;
-      inner = parsed as ClientMessage;
-    } catch { return; }
+      ) {
+        decodeError = "no-type";
+      } else {
+        inner = parsed as ClientMessage;
+      }
+    } catch {
+      decodeError = "not-json";
+    }
+    if (decodeError) {
+      const known = await _findKnownPeer(outer.peer);
+      if (known && hasListenerAuthority()) {
+        _traceAutoDrop(outer.peer, "undecodable", decodeError, outer.ct.length);
+      }
+      return;
+    }
 
     const appPeerId = outer.peer;
 
-    if (inner.type === "pair_request") {
+    if (inner!.type === "pair_request") {
       // Security fix 2026-08 — a pair_request with a BAD signature is dropped
       // outright; a valid v2 one ratchets the peer to `signing` (below); a
       // v1/unsigned one is the legacy path (token still gates pairing).
       const verdict = _verifyInboundOuter(appPeerId, outer.ct, outer.sig, outer.sig2, outer.ts);
-      if (!verdict.ok) return;
+      if (!verdict.ok) {
+        const known = await _findKnownPeer(appPeerId);
+        if (known && hasListenerAuthority()) {
+          _traceAutoDrop(appPeerId, verdict.reason, verdict.detail, outer.ct.length);
+        }
+        return;
+      }
       await _handlePairRequest(
         relay,
         appPeerId,
-        inner,
+        inner!,
         hasListenerAuthority,
         verdict.version === 2,
       );
@@ -3450,7 +3512,11 @@ function _installAutoListener(relay: RelayClient): () => void {
     if (known) {
       // Security fix 2026-08 — same gate as the live channel applies (invalid
       // sig drops; unsigned drops once the peer has ratcheted).
-      if (!_verifyInboundOuter(appPeerId, outer.ct, outer.sig, outer.sig2, outer.ts).ok) return;
+      const verdict = _verifyInboundOuter(appPeerId, outer.ct, outer.sig, outer.sig2, outer.ts);
+      if (!verdict.ok) {
+        _traceAutoDrop(appPeerId, verdict.reason, verdict.detail, outer.ct.length);
+        return;
+      }
       const channel = _attachOwner(relay, appPeerId, known.name);
       // PR #25 review #3 — route the triggering ct through the channel's
       // normal pipeline (parse → POLICY dedup → dispatch) instead of
@@ -5172,11 +5238,14 @@ async function _cmdRevoke(arg: string, ctx: Pick<ExtensionContext, "ui" | "cwd">
 
   // Storage removal uses the exact saved representation; the active channel
   // is indexed by its canonical identity.
-  if (peer.runtimeKey !== null && ext.activePeers.has(peer.runtimeKey)) {
-    const channel = ext.activePeers.get(peer.runtimeKey);
-    try { channel?.send({ type: "bye", reason: "session_replaced" }); } catch { /* best-effort */ }
-    _detachPeerChannel(peer.runtimeKey);
-    _refreshFooter();
+  if (peer.runtimeKey !== null) {
+    clearAwaitingForPeer(peer.runtimeKey);
+    if (ext.activePeers.has(peer.runtimeKey)) {
+      const channel = ext.activePeers.get(peer.runtimeKey);
+      try { channel?.send({ type: "bye", reason: "session_replaced" }); } catch { /* best-effort */ }
+      _detachPeerChannel(peer.runtimeKey, { clearAwaiting: true });
+      _refreshFooter();
+    }
   }
 
   ctx.ui.notify(
@@ -6814,7 +6883,16 @@ export function _routeClientMessageFrom(
     ext.extensionUiBridge?.respond(msg);
     return;
   }
-  if (!ext.pi) return;
+  if (!ext.pi) {
+    // Issue #144 — a bare return here was one more way for a request to
+    // vanish without a trace. The channel ends this request's wait and logs
+    // the drop itself, so it is not reported as "no reply" a minute later.
+    // (A test double may be a bare `{ send }`.)
+    if (typeof sender.noteDrop === "function") {
+      sender.noteDrop("id" in msg && typeof msg.id === "string" ? msg.id : undefined, "no-pi-bound");
+    }
+    return;
+  }
   switch (msg.type) {
     case "queued_message_set": {
       const text = msg.text.trim();
