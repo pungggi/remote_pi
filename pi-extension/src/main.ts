@@ -135,7 +135,7 @@ import { SAFE_MODEL_TOKEN } from "./protocol/types.js";
 import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWorktree, createWorktree, openTerminalTab, startModelProblem } from "./actions/open_terminal.js";
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
-import type { LivePeer } from "./actions/start_guard.js";
+import { filterLocalPiPeers, type LivePeer } from "./actions/start_guard.js";
 import { handleDeviceInfo } from "./actions/device_info.js";
 import { listAgyModels, probeAgy } from "./actions/agent_models.js";
 import { enrichAndFilterModels, loadModelProfiles } from "./actions/model_profiles.js";
@@ -2176,17 +2176,14 @@ function _relayLog(roomId: string | null | undefined, event: string, detail = ""
 
 /**
  * Issue #142 — the local roster for "Start session": every Pi live on this
- * host with its folder and assigned name. Cross-PC peers are left out: they
- * cannot hold a conversation file on this device. No mesh of our own yet is
- * an empty roster, not an error.
+ * host with its folder and assigned name. Cross-PC peers and MCP bridges are
+ * left out. Returns `null` when the local mesh is not joined (`!ext.meshNode`)
+ * so the caller treats the roster as unknown instead of pruning `rooms.json`.
  */
-async function _liveLocalPeers(): Promise<LivePeer[]> {
-  if (!ext.meshNode) return [];
+async function _liveLocalPeers(): Promise<LivePeer[] | null> {
+  if (!ext.meshNode) return null;
   const infos = await ext.meshNode.listPeerInfos();
-  return infos
-    // Plan/180 — MCP bridges (AGY / Claude) hold no Pi conversation.
-    .filter((p) => p.pc === undefined && p.kind !== "mcp")
-    .map(({ address, cwd, name }) => ({ address, cwd, name }));
+  return filterLocalPiPeers(infos);
 }
 
 function _probeBroadcast(msg: ServerMessage): void {

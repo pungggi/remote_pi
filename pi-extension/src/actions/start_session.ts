@@ -40,11 +40,11 @@
  * Always replies (never hangs the action channel).
  */
 import type { AgentResume, AgentCommandInput } from "./launch.js";
-import { buildAgentCommand } from "./launch.js";
+import { buildAgentCommand, isSafeSessionId } from "./launch.js";
 import type { ClientMessage } from "../protocol/types.js";
 import type { ActionReplySender } from "./handlers.js";
 import { remoteCwdAllowed } from "./cwd_policy.js";
-import { roomIdFor } from "../rooms.js";
+import { roomIdFor, roomIdForCwd } from "../rooms.js";
 import { clearSessionIds, readRoomsRegistry } from "../session/rooms_registry.js";
 import { sessionFileExists } from "../session/file_index.js";
 import { guardStart, type LivePeer } from "./start_guard.js";
@@ -75,10 +75,12 @@ export type StartSessionLog = (event: string, detail?: string) => void;
  * compatible; the defaults are the real ones.
  */
 export interface StartSessionDeps {
-  /** The local roster from the broker (`liveLocalPeers` in main). Absent, or
-   *  failing: unknown, and the start proceeds as before. The refusal is a
-   *  guard, not a precondition: a broker hiccup must not block the feature. */
-  livePeers?: () => Promise<LivePeer[]>;
+  /** The local roster from the broker (`liveLocalPeers` in main). Returning
+   *  `null` or throwing means the roster is unknown (mesh not joined / broker
+   *  unreachable): skip pruning and refuse so we never strip live ids or open a
+   *  second writer blindly. Omitting `livePeers` defaults to `[]` for callers
+   *  and tests without a broker. */
+  livePeers?: () => Promise<LivePeer[] | null>;
   fileExists?: (cwd: string, sessionId: string) => boolean;
   clearSessionIds?: (roomIds: string[]) => string[];
 }
@@ -152,15 +154,30 @@ export async function handleStartSession(
     if (tileRoom && tileRoom !== roomId) tileLabel = `tile_room=${tileRoom} `;
 
     // Issue #142 — never a second writer on one conversation, and no start
-    // built on a stored id that points at nothing. Prune first, then decide
-    // on the registry as it now stands.
-    let live: LivePeer[] = [];
+    // built on a stored id that points at nothing. When the roster is unknown
+    // (mesh unavailable or broker lookup failed), skip pruning and refuse so
+    // live rooms without a file yet are never stripped and no second writer starts.
+    let live: LivePeer[] | null = [];
     if (deps.livePeers) {
       try {
         live = await deps.livePeers();
+        if (live === null) log("live-peers", "mesh-unavailable");
       } catch (e) {
+        live = null;
         log("live-peers", `lookup-failed error=${e instanceof Error ? e.message : String(e)}`);
       }
+    }
+    if (live === null) {
+      log("start-session refused", `${tileLabel}cwd=${cwd} live=unknown pruned=0`);
+      sender.send({
+        type: "start_session_result",
+        in_reply_to: msg.id,
+        ok: false,
+        room_id: roomId,
+        message:
+          "Could not verify whether this session is already open (local mesh unavailable). Try again.",
+      });
+      return;
     }
     const registry = readRoomsRegistry();
     const verdict = guardStart({
@@ -180,9 +197,11 @@ export async function handleStartSession(
       );
     }
     if (!verdict.ok) {
+      const folder = roomIdForCwd(cwd);
+      const liveInFolder = live.filter((p) => roomIdForCwd(p.cwd) === folder).length;
       log(
         "start-session refused",
-        `${tileLabel}cwd=${cwd} live_in_folder=${live.length} peer=${verdict.peer} pruned=${verdict.pruned.length}`,
+        `${tileLabel}cwd=${cwd} live_in_folder=${liveInFolder} peer=${verdict.peer} pruned=${verdict.pruned.length}`,
       );
       sender.send({
         type: "start_session_result",
@@ -193,7 +212,12 @@ export async function handleStartSession(
       });
       return;
     }
-    sessionId = verdict.storedId;
+    if (verdict.storedId && !isSafeSessionId(verdict.storedId)) {
+      log("unsafe-session-id", `room=${roomId} fallback=continue`);
+      sessionId = undefined;
+    } else {
+      sessionId = verdict.storedId;
+    }
   }
   let command: string;
   let successMessage: string;

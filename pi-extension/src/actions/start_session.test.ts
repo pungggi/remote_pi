@@ -74,6 +74,7 @@ describe("handleStartSession visible terminal resume", () => {
     vi.mocked(roomForFolder).mockReset();
     vi.mocked(roomForFolder).mockReturnValue("room-1");
     vi.mocked(readRoomsRegistry).mockReturnValue(new Map());
+    vi.mocked(sessionFileExists).mockReturnValue(true);
     vi.mocked(openTerminalTab).mockReset();
   });
 
@@ -438,7 +439,9 @@ describe("handleStartSession visible terminal resume", () => {
     expect(log).not.toHaveBeenCalledWith("registry-pruned", expect.anything());
   });
 
-  test("a roster lookup that fails does not block the start", async () => {
+  test("a roster lookup that fails skips pruning and refuses the start (M1)", async () => {
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", STORED]));
+    vi.mocked(sessionFileExists).mockReturnValue(false);
     vi.mocked(openTerminalTab).mockResolvedValue(OK);
     const s = fakeSender();
     const log = vi.fn();
@@ -451,9 +454,77 @@ describe("handleStartSession visible terminal resume", () => {
     } as StartMsg, log, { livePeers });
     await flush();
 
-    expect(openTerminalTab).toHaveBeenCalledTimes(1);
-    expect(s.sent[0]).toMatchObject({ ok: true });
+    expect(clearSessionIds).not.toHaveBeenCalled();
+    expect(openTerminalTab).not.toHaveBeenCalled();
+    expect(s.sent[0]).toMatchObject({
+      type: "start_session_result",
+      in_reply_to: "broker-down",
+      ok: false,
+      message: expect.stringContaining("local mesh unavailable"),
+    });
     expect(log).toHaveBeenCalledWith("live-peers", "lookup-failed error=broker down");
+  });
+
+  test("an unavailable mesh node (livePeers returns null) skips pruning and refuses the start (M1)", async () => {
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", STORED]));
+    vi.mocked(sessionFileExists).mockReturnValue(false);
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+    const livePeers = vi.fn(async () => null);
+
+    await handleStartSession(s as any, {
+      type: "start_session_request", id: "no-mesh", cwd: "/x",
+    } as StartMsg, log, { livePeers });
+    await flush();
+
+    expect(clearSessionIds).not.toHaveBeenCalled();
+    expect(openTerminalTab).not.toHaveBeenCalled();
+    expect(s.sent[0]).toMatchObject({
+      ok: false,
+      message: expect.stringContaining("local mesh unavailable"),
+    });
+    expect(log).toHaveBeenCalledWith("live-peers", "mesh-unavailable");
+  });
+
+  test("a refusal logs live_in_folder scoped to cwd rather than host-wide (L3)", async () => {
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", STORED]));
+    const s = fakeSender();
+    const log = vi.fn();
+    const livePeers = vi.fn(async () => [
+      { address: "/x@worker", cwd: "/x", name: "worker" },
+      { address: "/other@a", cwd: "/other", name: "a" },
+      { address: "/other@b", cwd: "/other", name: "b" },
+    ]);
+
+    await handleStartSession(s as any, {
+      type: "start_session_request", id: "scoped-count", cwd: "/x",
+    } as StartMsg, log, { livePeers });
+    await flush();
+
+    expect(log).toHaveBeenCalledWith(
+      "start-session refused",
+      "cwd=/x live_in_folder=1 peer=/x@worker pruned=0",
+    );
+  });
+
+  test("a stored sessionId containing a quote falls back to --continue safely (L4)", async () => {
+    vi.mocked(readRoomsRegistry).mockReturnValue(registryWith(["room-1", "bad'id;rm -rf"]));
+    vi.mocked(openTerminalTab).mockResolvedValue(OK);
+    const s = fakeSender();
+    const log = vi.fn();
+
+    await handleStartSession(s as any, {
+      type: "start_session_request", id: "unsafe-id", cwd: "/x",
+    } as StartMsg, log);
+    await flush();
+
+    expect(openTerminalTab).toHaveBeenCalledWith("/x", "pi --continue", { newWindow: true, sessionName: "room-1" });
+    expect(s.sent[0]).toMatchObject({
+      ok: true,
+      message: "Opened terminal — continuing the latest Pi session in this folder.",
+    });
+    expect(log).toHaveBeenCalledWith("unsafe-session-id", "room=room-1 fallback=continue");
   });
 
   test("AGY holds no Pi conversation, so it is not guarded", async () => {

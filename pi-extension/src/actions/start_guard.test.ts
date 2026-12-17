@@ -8,7 +8,7 @@
  */
 import { describe, expect, test } from "vitest";
 import { roomIdFor } from "../rooms.js";
-import { guardStart, roomOfPeer, type LivePeer } from "./start_guard.js";
+import { filterLocalPiPeers, guardStart, roomOfPeer, type LivePeer } from "./start_guard.js";
 import type { RoomsRegistryEntry } from "../session/rooms_registry.js";
 
 const FOLDER = "/home/user/source/demo";
@@ -173,5 +173,23 @@ describe("roomOfPeer", () => {
     expect(roomOfPeer(worker)).toBe(workerRoom);
     // The folder's default agent name gives its legacy room.
     expect(roomOfPeer({ address: "x", cwd: FOLDER, name: "demo" })).toBe(folderRoom);
+  });
+});
+
+describe("filterLocalPiPeers (review L2)", () => {
+  test("keeps local non-mcp peers and excludes cross-pc and mcp peers", () => {
+    expect(
+      filterLocalPiPeers([
+        { address: "/a@pi", cwd: "/a", name: "pi", kind: "interactive" },
+        { address: "/a@w1", cwd: "/a", name: "w1", kind: "headless" },
+        { address: "/a@legacy", cwd: "/a", name: "legacy" },
+        { address: "/a@agy", cwd: "/a", name: "agy", kind: "mcp" },
+        { pc: "laptop", address: "laptop:/a@pi", cwd: "/a", name: "pi", kind: "interactive" },
+      ]),
+    ).toEqual([
+      { address: "/a@pi", cwd: "/a", name: "pi" },
+      { address: "/a@w1", cwd: "/a", name: "w1" },
+      { address: "/a@legacy", cwd: "/a", name: "legacy" },
+    ]);
   });
 });

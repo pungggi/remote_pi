@@ -24,7 +24,17 @@
  * session id; the id comes from the rooms registry of that Pi's room.
  */
 import { roomIdFor, roomIdForCwd } from "../rooms.js";
+import type { PeerInfo } from "../session/broker.js";
 import type { RoomsRegistryEntry } from "../session/rooms_registry.js";
+
+/** Issue #142 / Plan/180 — keep local Pi peers only (`pc === undefined` and
+ *  `kind !== "mcp"`). Cross-PC peers cannot hold a local conversation file, and
+ *  MCP bridges (AGY / Claude) hold no Pi conversation. */
+export function filterLocalPiPeers(infos: readonly PeerInfo[]): LivePeer[] {
+  return infos
+    .filter((p) => p.pc === undefined && p.kind !== "mcp")
+    .map(({ address, cwd, name }) => ({ address, cwd, name }));
+}
 
 /** One live local Pi, as the broker reports it (plan/38). */
 export interface LivePeer {

@@ -52,6 +52,14 @@ export interface AgentCommandInput {
   model?: { provider: string; model_id: string } | null;
 }
 
+/** Safe charset for a stored Pi `sessionId` before shell interpolation
+ *  (Issue #142 review L4 — prevents single-quote breakout on POSIX `sh -c`). */
+export const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
+
+export function isSafeSessionId(id: string): boolean {
+  return SAFE_SESSION_ID.test(id);
+}
+
 /** Escape a string for single-quoted interpolation in PowerShell and POSIX
  *  shells (`'` becomes `''`). Session ids are plain tokens, so this is a
  *  guard for a value nothing composes today. */
