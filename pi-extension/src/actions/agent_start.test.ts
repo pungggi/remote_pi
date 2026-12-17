@@ -22,8 +22,17 @@ vi.mock("../session/local_config.js", () => ({
   loadLocalConfigFile: vi.fn(() => ({})),
   loadLocalConfig: vi.fn(() => ({})),
 }));
-vi.mock("../rooms.js", () => ({ roomIdFor: vi.fn(() => "room-1") }));
-vi.mock("../session/rooms_registry.js", () => ({ readRoomsRegistry: vi.fn(() => new Map()) }));
+vi.mock("../rooms.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../rooms.js")>()),
+  roomIdFor: vi.fn(() => "room-1"),
+}));
+vi.mock("../session/rooms_registry.js", () => ({
+  readRoomsRegistry: vi.fn(() => new Map()),
+  clearSessionIds: vi.fn(() => []),
+}));
+// Issue #142 — the start guard looks for the stored id's transcript. The
+// tests' ids are invented: say every file exists, never touch the real ones.
+vi.mock("../session/file_index.js", () => ({ sessionFileExists: vi.fn(() => true) }));
 vi.mock("../termux.js", () => ({ isTermux: vi.fn(() => false) }));
 vi.mock("./agent_models.js", () => ({ agyModelIds: vi.fn(), listAgyModels: vi.fn(), probeAgy: vi.fn() }));
 vi.mock("./open_terminal.js", async (importOriginal) => ({

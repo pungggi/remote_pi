@@ -250,6 +250,30 @@ export function forgetRoom(
   return prev;
 }
 
+/**
+ * Issue #142 — drop the stored `sessionId` of the given rooms and persist.
+ * The entries stay (cwd, room, git, ...); only the resume identity goes, so
+ * the next start of such a room takes the `pi --continue` path instead of an
+ * id that points at nothing, or at another room's live conversation.
+ * Returns the rooms that actually carried an id (nothing is written when
+ * none did).
+ */
+export function clearSessionIds(
+  roomIds: Iterable<string>,
+  path: string = roomsRegistryPath(),
+): string[] {
+  const map = readRoomsRegistry(path);
+  const cleared: string[] = [];
+  for (const roomId of roomIds) {
+    const entry = map.get(roomId);
+    if (!entry?.sessionId) continue;
+    delete entry.sessionId;
+    cleared.push(roomId);
+  }
+  if (cleared.length > 0) writeRoomsRegistry(map, path);
+  return cleared;
+}
+
 /** Hard cap on stored rooms (newest by lastSeenAt kept). Bounds the file
  *  and the keeper's candidate pool — the 2026-09-08 fleet registered 207
  *  rooms in ONE day, and an unbounded registry would keep growing. */

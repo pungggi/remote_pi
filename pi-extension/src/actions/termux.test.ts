@@ -6,12 +6,13 @@
  */
 import { EventEmitter } from "node:events";
 import { describe, expect, test } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChildProcess } from "node:child_process";
 import {
   envWithoutDaemonIdentity,
+  FAILED_PANE_HOLD_SECONDS,
   startTermuxSession,
   termuxShellCommand,
   tmuxFailureMessage,
@@ -41,6 +42,49 @@ function fakeChild() {
 
 type SpawnCall = { cmd: string; args: string[]; options: Record<string, unknown> };
 
+const SCRUB = "unset REMOTE_PI_DIRECT_CONFIG REMOTE_PI_DAEMON";
+
+/** The tail every command has carried since issue #142: a failing program
+ *  keeps its pane open instead of taking the error away with it. */
+const HOLD =
+  '; rc=$?; if [ "$rc" -ne 0 ]; then echo "Exit code $rc. This pane closes in 10 minutes."; sleep 600; fi';
+
+/** A POSIX `sh` to run the tmux command string in, where one exists. */
+function findPosixSh(): string | null {
+  const candidates = [
+    process.env.SHELL,
+    "sh",
+    "C:\\Program Files\\Git\\bin\\sh.exe",
+    "C:\\Program Files (x86)\\Git\\bin\\sh.exe",
+  ].filter((c): c is string => !!c);
+  for (const c of candidates) {
+    if (c.includes("\\") && !existsSync(c)) continue;
+    try {
+      execFileSync(c, ["-c", "true"], { stdio: "ignore", timeout: 5000 });
+      return c;
+    } catch {
+      /* not usable: try the next */
+    }
+  }
+  return null;
+}
+const SH = findPosixSh();
+
+function runSh(script: string): Promise<{ stdout: string; code: number; ms: number }> {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    execFile(SH!, ["-c", script], { timeout: 10_000 }, (err, stdout) => {
+      const code =
+        err && typeof (err as { code?: unknown }).code === "number"
+          ? (err as { code: number }).code
+          : err
+            ? -1
+            : 0;
+      resolve({ stdout: String(stdout).trim(), code, ms: Date.now() - t0 });
+    });
+  });
+}
+
 describe("tmux session name + arguments", () => {
   test("room ids (12 base64url chars) are valid tmux names; tmux-hostile ones are not", () => {
     expect(tmuxSessionNameOk("AbC_012-xYZ9ab")).toBe(true);
@@ -55,14 +99,14 @@ describe("tmux session name + arguments", () => {
   test("new-session: detached, named after the room, in the folder, command last", () => {
     expect(tmuxNewSessionArgs({ session: "AbC_012-xYZ9ab", cwd: "/data/home/source/demo", command: "pi --continue" })).toEqual([
       "new-session", "-d", "-s", "AbC_012-xYZ9ab", "-c", "/data/home/source/demo",
-      "unset REMOTE_PI_DIRECT_CONFIG REMOTE_PI_DAEMON; pi --continue",
+      `${SCRUB}; pi --continue${HOLD}`,
     ]);
   });
 
   test("optional -x/-y set the detached window size (TUIs that draw before attach)", () => {
     expect(tmuxNewSessionArgs({ session: "s", cwd: "/x", command: "agy", cols: 210.7, rows: 50 })).toEqual([
       "new-session", "-d", "-s", "s", "-c", "/x", "-x", "210", "-y", "50",
-      "unset REMOTE_PI_DIRECT_CONFIG REMOTE_PI_DAEMON; agy",
+      `${SCRUB}; agy${HOLD}`,
     ]);
     // Zero / negative sizes are dropped rather than passed to tmux.
     expect(tmuxNewSessionArgs({ session: "s", cwd: "/x", cols: 0, rows: -3 })).not.toContain("-x");
@@ -73,7 +117,7 @@ describe("tmux session name + arguments", () => {
   });
 
   test("the daemon identity is unset in front of the command; no command opens a login shell", () => {
-    expect(termuxShellCommand("pi --session 'id'")).toBe("unset REMOTE_PI_DIRECT_CONFIG REMOTE_PI_DAEMON; pi --session 'id'");
+    expect(termuxShellCommand("pi --session 'id'")).toBe(`${SCRUB}; pi --session 'id'${HOLD}`);
     expect(termuxShellCommand(undefined)).toBe(
       "unset REMOTE_PI_DIRECT_CONFIG REMOTE_PI_DAEMON; exec \"${SHELL:-/data/data/com.termux/files/usr/bin/bash}\" -l",
     );
@@ -84,6 +128,36 @@ describe("tmux session name + arguments", () => {
       PATH: "/x", REMOTE_PI_DIRECT_CONFIG: "{\"room_id\":\"device\"}", REMOTE_PI_DAEMON: "1", REMOTE_PI_RELAY: "http://pc:3000",
     });
     expect(out).toEqual({ PATH: "/x", REMOTE_PI_RELAY: "http://pc:3000" });
+  });
+
+  // Issue #142 — `pi --session <id>` used to print "No session found" and
+  // exit; the pane closed with it and nobody could read why.
+  test("issue #142: a failing program keeps its pane and says why; a bare login shell holds nothing", () => {
+    expect(termuxShellCommand("pi --session-id 'x'", 300)).toBe(
+      `${SCRUB}; pi --session-id 'x'; rc=$?; if [ "$rc" -ne 0 ]; then echo "Exit code $rc. This pane closes in 5 minutes."; sleep 300; fi`,
+    );
+    // `exec` replaces the shell: there is no `$?` to look at afterwards.
+    expect(termuxShellCommand(undefined)).not.toContain("sleep");
+    expect(FAILED_PANE_HOLD_SECONDS).toBe(600);
+  });
+
+  // The command string is POSIX sh that tmux runs. Where a POSIX sh exists
+  // (Linux CI, Git for Windows) it is run for real, so the quoting is proven
+  // rather than assumed. `(exit 3)` stands in for a program that exits 3.
+  describe.skipIf(!SH)("the command string under a real sh", () => {
+    test("a failing program prints its exit code, holds, then lets the pane close", async () => {
+      const r = await runSh(termuxShellCommand("(exit 3)", 1));
+      expect(r.stdout).toBe("Exit code 3. This pane closes in 1 second.");
+      expect(r.code).toBe(0);
+      expect(r.ms).toBeGreaterThanOrEqual(900);
+    });
+
+    test("a program that exits 0 prints nothing and returns at once", async () => {
+      const r = await runSh(termuxShellCommand("true", 600));
+      expect(r.stdout).toBe("");
+      expect(r.code).toBe(0);
+      expect(r.ms).toBeLessThan(800);
+    });
   });
 });
 

@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearSessionIds,
   forgetRoom,
   pruneRooms,
   readRoomsRegistry,
@@ -243,5 +244,49 @@ describe("rooms_registry plan/149 fields (gh_ref / stats)", () => {
     );
     const updated = upsertRoomMeta("roomAAA", { ghRef: null }, p)!;
     expect(updated.ghRef ?? null).toBeNull();
+  });
+});
+
+// Issue #142 — a stored session id that points at nothing must not survive.
+describe("clearSessionIds (issue #142)", () => {
+  it("clears the id of the named rooms that carry one and keeps everything else", () => {
+    const p = tempPath();
+    upsertRoom({ cwd: "C:\\proj", roomId: "roomAAA", lastSeenAt: 1, sessionId: "id-a" }, p);
+    upsertRoom(
+      { cwd: "C:\\proj", roomId: "roomBBB", lastSeenAt: 2, sessionId: "id-b", git: TEST_GIT },
+      p,
+    );
+    upsertRoom({ cwd: "C:\\proj", roomId: "roomCCC", lastSeenAt: 3 }, p);
+
+    expect(clearSessionIds(["roomAAA", "roomCCC", "no-such-room"], p)).toEqual(["roomAAA"]);
+
+    const map = readRoomsRegistry(p);
+    expect(map.get("roomAAA")).toEqual({ cwd: "C:\\proj", roomId: "roomAAA", lastSeenAt: 1 });
+    // An id not named stays, and so does the rest of a cleared entry's data.
+    expect(map.get("roomBBB")?.sessionId).toBe("id-b");
+    expect(map.get("roomCCC")?.lastSeenAt).toBe(3);
+  });
+
+  it("keeps cwd, room and git of a cleared entry", () => {
+    const p = tempPath();
+    upsertRoom(
+      { cwd: "C:\\proj", roomId: "roomAAA", lastSeenAt: 7, sessionId: "id-a", git: TEST_GIT },
+      p,
+    );
+    expect(clearSessionIds(["roomAAA"], p)).toEqual(["roomAAA"]);
+    expect(readRoomsRegistry(p).get("roomAAA")).toEqual({
+      cwd: "C:\\proj",
+      roomId: "roomAAA",
+      lastSeenAt: 7,
+      git: TEST_GIT,
+    });
+  });
+
+  it("writes nothing when no named room carries an id", () => {
+    const p = tempPath();
+    upsertRoom({ cwd: "C:\\proj", roomId: "roomCCC", lastSeenAt: 3 }, p);
+    const before = readFileSync(p, "utf8");
+    expect(clearSessionIds(["roomCCC"], p)).toEqual([]);
+    expect(readFileSync(p, "utf8")).toBe(before);
   });
 });

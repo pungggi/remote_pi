@@ -468,3 +468,41 @@ describe("cross-PC bridge discovery boundary", () => {
     }
   });
 });
+
+// Issue #142 — "Start session" asks the broker which Pi is live in which
+// folder before it opens a terminal there. `listPeers` returns addresses
+// only; this returns the folder too.
+describe("listPeerInfos (issue #142)", () => {
+  test("returns each peer's folder and assigned name, minus this Pi and malformed entries", async () => {
+    const { node, peer } = testNode();
+    peer.request.mockResolvedValue({
+      body: {
+        peers: ["/proj@worker", "agent"],
+        peers_detailed: [
+          { address: "/proj@worker", cwd: "/proj", name: "worker" },
+          { address: "agent", cwd: "/self", name: "agent" }, // this Pi
+          { address: "/broken" }, // no cwd / name: not trusted
+          "junk",
+        ],
+      },
+    });
+
+    await expect(node.listPeerInfos()).resolves.toEqual([
+      { address: "/proj@worker", cwd: "/proj", name: "worker" },
+    ]);
+    expect(peer.request).toHaveBeenCalledWith("broker", { type: "list_peers" }, 2000);
+  });
+
+  test("a reply without peers_detailed is an empty roster, not an error", async () => {
+    const { node, peer } = testNode();
+    peer.request.mockResolvedValue({ body: { peers: ["x"] } });
+    await expect(node.listPeerInfos()).resolves.toEqual([]);
+  });
+
+  test("a broker that does not answer in time rejects: the caller logs and proceeds", async () => {
+    const { node, peer } = testNode();
+    peer.request.mockRejectedValue(new Error("request timeout"));
+    await expect(node.listPeerInfos(25)).rejects.toThrow("request timeout");
+    expect(peer.request).toHaveBeenCalledWith("broker", { type: "list_peers" }, 25);
+  });
+});

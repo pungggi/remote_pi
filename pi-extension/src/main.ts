@@ -142,6 +142,7 @@ import { SAFE_MODEL_TOKEN } from "./protocol/types.js";
 import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWorktree, createWorktree, openTerminalTab, startModelProblem } from "./actions/open_terminal.js";
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
+import { filterLocalPiPeers, type LivePeer } from "./actions/start_guard.js";
 import { handleDeviceInfo } from "./actions/device_info.js";
 import { listAgyModels, probeAgy } from "./actions/agent_models.js";
 import { enrichAndFilterModels, loadModelProfiles } from "./actions/model_profiles.js";
@@ -2178,6 +2179,18 @@ function _relayLog(roomId: string | null | undefined, event: string, detail = ""
   } catch {
     // Observability only — never break the relay path on an unwritable home.
   }
+}
+
+/**
+ * Issue #142 — the local roster for "Start session": every Pi live on this
+ * host with its folder and assigned name. Cross-PC peers and MCP bridges are
+ * left out. Returns `null` when the local mesh is not joined (`!ext.meshNode`)
+ * so the caller treats the roster as unknown instead of pruning `rooms.json`.
+ */
+async function _liveLocalPeers(): Promise<LivePeer[] | null> {
+  if (!ext.meshNode) return null;
+  const infos = await ext.meshNode.listPeerInfos();
+  return filterLocalPiPeers(infos);
 }
 
 /**
@@ -7069,7 +7082,13 @@ export function _routeClientMessageFrom(
     // stored Pi session (plan/152, issue #149). No new worktree, no pin.
     // Issue #149 — every start leaves one line in this session's ext log.
     case "start_session_request":
-      void handleStartSession(sender, msg, (event, detail) => _relayLog(ext.myRoomId, event, detail));
+      void handleStartSession(
+        sender,
+        msg,
+        (event, detail) => _relayLog(ext.myRoomId, event, detail),
+        // Issue #142 — the local roster, for the second-writer check.
+        { livePeers: () => _liveLocalPeers() },
+      );
       break;
     // Plan/173 — the paired device describes itself (host class, terminal
     // kind, startable agents, version) for the app's start sheet.

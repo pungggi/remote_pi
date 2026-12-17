@@ -26,7 +26,7 @@
  * Path helpers are a TS port of cockpit's `session_history_impl.dart`
  * (`_sessionsRoot` / `_encode` / `_idOf`) so both clients resolve the same file.
  */
-import { createReadStream, readdirSync, statSync, type Stats } from "node:fs";
+import { createReadStream, existsSync, readdirSync, statSync, type Stats } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -101,6 +101,24 @@ export function encodeCwd(cwd: string): string {
   const stripped = cwd.replace(/^[/\\]/, "");
   const slug = stripped.replace(/[/\\:]/g, "-");
   return `--${slug}--`;
+}
+
+/**
+ * Issue #142 — does a transcript for `sessionId` exist under `cwd`? Same
+ * match as `forget_room`: `<ts>_<id>.jsonl` or `<id>.jsonl`. Pi writes the
+ * file with the first message, so a session that was only opened has none.
+ * Best-effort: a folder that cannot be read counts as "no file", never throws.
+ */
+export function sessionFileExists(cwd: string, sessionId: string): boolean {
+  try {
+    const dir = join(sessionsRoot(), encodeCwd(cwd));
+    if (!existsSync(dir)) return false;
+    return readdirSync(dir).some(
+      (f) => f.endsWith(`_${sessionId}.jsonl`) || f === `${sessionId}.jsonl`,
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -22,6 +22,11 @@
  * names has one, else the folder room's; with none the folder's latest
  * session is continued.
  *
+ * Issue #142 — before anything opens, `guardStart` prunes stored ids that
+ * point at nothing and refuses a second writer: a conversation that is
+ * already open elsewhere on this device is not started again. The local mesh
+ * says which Pi is live in which folder (see [StartSessionDeps]).
+ *
  * Plan/173 — the request may name another agent and a one-session model.
  * `agent: "agy"` starts `remote-pi agy` in the folder instead: AGY has no
  * stored session to resume here, so it always starts fresh, and its chat is
@@ -35,12 +40,14 @@
  * Always replies (never hangs the action channel).
  */
 import type { AgentResume, AgentCommandInput } from "./launch.js";
-import { buildAgentCommand } from "./launch.js";
+import { buildAgentCommand, isSafeSessionId } from "./launch.js";
 import type { ClientMessage } from "../protocol/types.js";
 import type { ActionReplySender } from "./handlers.js";
 import { remoteCwdAllowed } from "./cwd_policy.js";
-import { roomIdFor } from "../rooms.js";
-import { readRoomsRegistry } from "../session/rooms_registry.js";
+import { roomIdFor, roomIdForCwd } from "../rooms.js";
+import { clearSessionIds, readRoomsRegistry } from "../session/rooms_registry.js";
+import { sessionFileExists } from "../session/file_index.js";
+import { guardStart, type LivePeer } from "./start_guard.js";
 import {
   AGY_TMUX_SIZE,
   openTerminalTab,
@@ -62,10 +69,27 @@ type StartSessionRequestMsg = Extract<
  */
 export type StartSessionLog = (event: string, detail?: string) => void;
 
+/**
+ * Issue #142 — what the handler needs from its host for the second-writer
+ * check. Everything is optional so tests and older callers stay source
+ * compatible; the defaults are the real ones.
+ */
+export interface StartSessionDeps {
+  /** The local roster from the broker (`liveLocalPeers` in main). Returning
+   *  `null` or throwing means the roster is unknown (mesh not joined / broker
+   *  unreachable): skip pruning and refuse so we never strip live ids or open a
+   *  second writer blindly. Omitting `livePeers` defaults to `[]` for callers
+   *  and tests without a broker. */
+  livePeers?: () => Promise<LivePeer[] | null>;
+  fileExists?: (cwd: string, sessionId: string) => boolean;
+  clearSessionIds?: (roomIds: string[]) => string[];
+}
+
 export async function handleStartSession(
   sender: ActionReplySender,
   msg: StartSessionRequestMsg,
   log: StartSessionLog = () => {},
+  deps: StartSessionDeps = {},
 ): Promise<void> {
   // Plan/173 — a bad agent or model token is refused before the folder is
   // even looked at.
@@ -127,11 +151,73 @@ export async function handleStartSession(
     // folder room's.
     const tileRoom = name ? roomIdFor(cwd, name) : undefined;
     roomId = roomForFolder(cwd);
-    const registry = readRoomsRegistry();
-    sessionId =
-      (tileRoom && registry.get(tileRoom)?.sessionId?.trim()) ||
-      registry.get(roomId)?.sessionId?.trim();
     if (tileRoom && tileRoom !== roomId) tileLabel = `tile_room=${tileRoom} `;
+
+    // Issue #142 — never a second writer on one conversation, and no start
+    // built on a stored id that points at nothing. When the roster is unknown
+    // (mesh unavailable or broker lookup failed), skip pruning and refuse so
+    // live rooms without a file yet are never stripped and no second writer starts.
+    let live: LivePeer[] | null = [];
+    if (deps.livePeers) {
+      try {
+        live = await deps.livePeers();
+        if (live === null) log("live-peers", "mesh-unavailable");
+      } catch (e) {
+        live = null;
+        log("live-peers", `lookup-failed error=${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (live === null) {
+      log("start-session refused", `${tileLabel}cwd=${cwd} live=unknown pruned=0`);
+      sender.send({
+        type: "start_session_result",
+        in_reply_to: msg.id,
+        ok: false,
+        room_id: roomId,
+        message:
+          "Could not verify whether this session is already open (local mesh unavailable). Try again.",
+      });
+      return;
+    }
+    const registry = readRoomsRegistry();
+    const verdict = guardStart({
+      cwd,
+      idRooms: tileRoom && tileRoom !== roomId ? [tileRoom, roomId] : [roomId],
+      registry,
+      live,
+      fileExists: deps.fileExists ?? sessionFileExists,
+    });
+    if (verdict.pruned.length > 0) {
+      (deps.clearSessionIds ?? clearSessionIds)(verdict.pruned.map((p) => p.roomId));
+      log(
+        "registry-pruned",
+        verdict.pruned
+          .map((p) => `room=${p.roomId} reason=${p.reason}${p.keptBy ? ` kept_by=${p.keptBy}` : ""}`)
+          .join(" "),
+      );
+    }
+    if (!verdict.ok) {
+      const folder = roomIdForCwd(cwd);
+      const liveInFolder = live.filter((p) => roomIdForCwd(p.cwd) === folder).length;
+      log(
+        "start-session refused",
+        `${tileLabel}cwd=${cwd} live_in_folder=${liveInFolder} peer=${verdict.peer} pruned=${verdict.pruned.length}`,
+      );
+      sender.send({
+        type: "start_session_result",
+        in_reply_to: msg.id,
+        ok: false,
+        room_id: roomId,
+        message: verdict.message,
+      });
+      return;
+    }
+    if (verdict.storedId && !isSafeSessionId(verdict.storedId)) {
+      log("unsafe-session-id", `room=${roomId} fallback=continue`);
+      sessionId = undefined;
+    } else {
+      sessionId = verdict.storedId;
+    }
   }
   let command: string;
   let successMessage: string;
