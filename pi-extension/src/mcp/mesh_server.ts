@@ -21,7 +21,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { MeshNode } from "../session/mesh_node.js";
 import { loadLocalConfig, defaultAgentName, localConfigExists } from "../session/local_config.js";
-import { formatMeshAckResult } from "./mesh_result.js";
+import { AGENT_SEND_INPUT_SCHEMA, executeAgentSend } from "./mesh_send.js";
 import { SAFE_MODEL_TOKEN } from "../protocol/types.js";
 import {
   DEFAULT_WAIT_TIMEOUT_MS,
@@ -35,14 +35,34 @@ import {
   type InboxMessageLike,
 } from "./inbox_state.js";
 import {
-  buildWakeDedupKey,
   findConversationForInbox,
-  maybeWakeIdleConversationForInbox,
+  pruneDeadConversations,
+  removeConversationsForHost,
 } from "../session/conversation_registry.js";
+import {
+  createMcpPresence,
+  syncMcpInboxChange,
+  type McpPresence,
+  type McpTurnState,
+} from "./presence.js";
+import {
+  attemptWakeForInbox,
+  createAgyWakeState,
+  isAgyMcpHost,
+} from "../session/agy_wake.js";
+import { extractRpControl, handleMcpControlEnvelope } from "./control_handler.js";
+import { classifyInboundEnvelope, toConversationalMessage } from "./inbound.js";
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
 import { resolveRelayUrl } from "../config.js";
 import { acquireNamedCwdLock, type NamedAcquiredLock } from "../session/cwd_lock.js";
-import { formatModelLines } from "../session/control_tools.js";
+import { composeAddress, sanitizeMeshName } from "../session/broker.js";
+import {
+  BLACKBOARD_TOOL_METADATA,
+  canonicalizeCallerCwd,
+  createBlackboardToolHandlers,
+  type BlackboardToolDeps,
+} from "../session/blackboard_tools.js";
+import { formatModelsCatalog, type FormattableModel } from "../session/control_tools.js";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -70,12 +90,8 @@ for (let i = 0; i < _argv.length; i++) {
   else if (_argv[i] === "--no-bridge") { _bridgeEnabled = false; }
 }
 
-function canonicalizeCwd(rawCwd: string): string {
-  try {
-    return realpathSync(rawCwd);
-  } catch {
-    return rawCwd;
-  }
+export function canonicalizeCwd(rawCwd: string): string {
+  return canonicalizeCallerCwd(rawCwd);
 }
 
 function resolveBaseAgentName(cwd: string, nameOverride?: string): string {
@@ -95,96 +111,111 @@ function logErr(msg: string): void {
   process.stderr.write(`[remote-pi-mesh ${isoNow()}] ${msg}\n`);
 }
 
-process.on("unhandledRejection", (reason) => {
-  logErr(`unhandledRejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`);
-});
-process.on("uncaughtException", (err) => {
-  logErr(`uncaughtException: ${err.stack ?? err.message}`);
-});
-
 // ── Incoming message buffer + state file sync ─────────────────────────────────
 
 let _mesh: MeshNode | null = null;
+let _presence: McpPresence | null = null;
 let _inboxStatePath: string | null = null;
-let _fallbackWakeTimer: ReturnType<typeof setTimeout> | null = null;
-let _fallbackWakeErrorCount = 0;
+let _wakeTimer: ReturnType<typeof setTimeout> | null = null;
+let _wakeInFlight = false;
+let _wakeErrorCount = 0;
+const _wakeState = createAgyWakeState();
 
-function clearFallbackWakeTimer(): void {
-  if (_fallbackWakeTimer) {
-    clearTimeout(_fallbackWakeTimer);
-    _fallbackWakeTimer = null;
+function clearWakeTimer(): void {
+  if (_wakeTimer) {
+    clearTimeout(_wakeTimer);
+    _wakeTimer = null;
   }
 }
 
-function scheduleFallbackAgentApiWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
+function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
   if (_shuttingDown) return;
-  if (!process.env["ANTIGRAVITY_LS_ADDRESS"] && !process.env["ANTIGRAVITY_AGENTAPI_EXE"]) {
-    return;
-  }
-  clearFallbackWakeTimer();
-  _fallbackWakeTimer = setTimeout(() => {
-    _fallbackWakeTimer = null;
+  if (!isAgyMcpHost(_baseAgentName)) return;
+  clearWakeTimer();
+  _wakeTimer = setTimeout(() => {
+    _wakeTimer = null;
     if (_shuttingDown || inbox.count() === 0) return;
-    try {
-      const states = readUnreadInboxStates([_canonCwd]);
-      const mine = states.find((s) => s.pid === process.pid);
-      if (!mine || mine.unreadCount <= 0) return;
-
-      const woken = maybeWakeIdleConversationForInbox(mine);
-      _fallbackWakeErrorCount = 0;
-      if (woken) return;
-
-      // Reschedule while the conversation still has un-woken unread messages
-      // (e.g. currently `busy`, or a sidecar's `pendingWake` is in flight) so
-      // we recover if the turn ends in `USER_CANCELLED` or the sidecar fails.
-      const conv = findConversationForInbox(mine);
-      if (!conv) return;
-      const lastMsgId =
-        mine.lastMessageId ??
-        (mine.preview.length > 0 ? (mine.preview[mine.preview.length - 1]?.id ?? null) : null);
-      const dedupKey = buildWakeDedupKey(conv.conversationId, lastMsgId, mine.unreadCount);
-      if (conv.lastWokenKey !== dedupKey && inbox.count() > 0 && !_shuttingDown) {
-        scheduleFallbackAgentApiWake(DIRECT_WAKE_BUSY_RETRY_MS);
-      }
-    } catch {
-      // Transient agentapi failure / language server restart: retry up to
-      // MAX_FALLBACK_WAKE_ERROR_RETRIES while messages remain unread.
-      _fallbackWakeErrorCount++;
-      if (
-        _fallbackWakeErrorCount <= MAX_FALLBACK_WAKE_ERROR_RETRIES &&
-        inbox.count() > 0 &&
-        !_shuttingDown
-      ) {
-        scheduleFallbackAgentApiWake(DIRECT_WAKE_BUSY_RETRY_MS);
-      }
+    if (_wakeInFlight) {
+      scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+      return;
     }
+    _wakeInFlight = true;
+    void (async () => {
+      try {
+        const states = readUnreadInboxStates([_canonCwd]);
+        const mine = states.find((s) => s.pid === process.pid);
+        if (!mine || mine.unreadCount <= 0) return;
+
+        const outcome = await attemptWakeForInbox(mine, _wakeState, {
+          isAgyHost: isAgyMcpHost(_baseAgentName),
+          hostPid: process.ppid,
+        });
+        if (outcome.action === "woken" || outcome.action === "already_woken") {
+          _wakeErrorCount = 0;
+          return;
+        }
+        if (outcome.action === "wait_cold_start") {
+          _wakeErrorCount = 0;
+          if (inbox.count() > 0 && !_shuttingDown) scheduleAgyWake(outcome.delayMs);
+          return;
+        }
+        if (outcome.action === "busy_retry") {
+          _wakeErrorCount = 0;
+          if (inbox.count() > 0 && !_shuttingDown) scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+          return;
+        }
+        if (outcome.action === "error_retry") {
+          _wakeErrorCount += 1;
+          logErr(`agy wake attempt ${_wakeErrorCount} failed: ${outcome.detail}`);
+          if (_wakeErrorCount <= MAX_FALLBACK_WAKE_ERROR_RETRIES && inbox.count() > 0 && !_shuttingDown) {
+            scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+          }
+        }
+      } catch (err) {
+        _wakeErrorCount += 1;
+        logErr(`agy wake error (${_wakeErrorCount}): ${err instanceof Error ? err.message : String(err)}`);
+        if (_wakeErrorCount <= MAX_FALLBACK_WAKE_ERROR_RETRIES && inbox.count() > 0 && !_shuttingDown) {
+          scheduleAgyWake(DIRECT_WAKE_BUSY_RETRY_MS);
+        }
+      } finally {
+        _wakeInFlight = false;
+      }
+    })();
   }, delayMs);
-  _fallbackWakeTimer.unref?.();
+  _wakeTimer.unref?.();
 }
 
 function syncInboxState(messages: readonly InboxMessageLike[]): void {
   const address = _mesh?.address() ?? `${_canonCwd}@${_lockedAgentName}`;
-  const path = writeInboxStateSafe({
-    cwd: _canonCwd,
-    name: _lockedAgentName,
-    address,
-    messages,
+  syncMcpInboxChange(messages, {
+    // Plan/182 — the unread count is the `queue` other peers see in their ACKs.
+    // Refresh before writing the sidecar so a sidecar failure does not delay it.
+    refreshPresence: () => _presence?.refresh(),
+    writeSidecar: (items) => writeInboxStateSafe({
+      cwd: _canonCwd,
+      name: _lockedAgentName,
+      address,
+      messages: items,
+    }),
+    onSidecarError: () => {
+      // The sidecar only feeds Antigravity lifecycle hooks — it must never take
+      // the connected mesh down (a throw here previously landed in the join
+      // catch AFTER _joined was set, permanently disabling every mesh tool).
+      logErr("inbox sidecar write failed — hooks cannot see unread messages until it succeeds");
+    },
+    onSidecarSynced: (path) => {
+      _inboxStatePath = path;
+      if (messages.length > 0) {
+        _wakeErrorCount = 0;
+        scheduleAgyWake();
+      } else {
+        _wakeErrorCount = 0;
+        _wakeState.lastColdStartWokenKey = null;
+        _wakeState.lastTerminalWakeAt = null;
+        clearWakeTimer();
+      }
+    },
   });
-  if (path === null) {
-    // The sidecar only feeds Antigravity lifecycle hooks — it must never take
-    // the connected mesh down (a throw here previously landed in the join
-    // catch AFTER _joined was set, permanently disabling every mesh tool).
-    logErr("inbox sidecar write failed — hooks cannot see unread messages until it succeeds");
-    return;
-  }
-  _inboxStatePath = path;
-  if (messages.length > 0) {
-    _fallbackWakeErrorCount = 0;
-    scheduleFallbackAgentApiWake();
-  } else {
-    _fallbackWakeErrorCount = 0;
-    clearFallbackWakeTimer();
-  }
 }
 
 const inbox = new MeshInbox((messages) => {
@@ -196,8 +227,8 @@ let degradedReason = "connecting to the mesh…";
 
 // ── MCP server setup ──────────────────────────────────────────────────────────
 
-const mcp = new McpServer(
-  { name: "remote-pi-mesh", version: "0.10.7" },
+export const mcp = new McpServer(
+  { name: "remote-pi-mesh", version: "0.10.17" },
   {
     capabilities: { experimental: { "claude/channel": {} } },
     instructions: [
@@ -207,6 +238,7 @@ const mcp = new McpServer(
       "Use agent_send to send messages — pass the exact address returned by list_peers (form `<cwd>@<name>`, `<pc>:` prefix cross-PC) VERBATIM; never build one by hand.",
       "Use wait_for_message when you have sent a request to another agent and want to block until their reply arrives.",
       "Use the session-control tools (session_compact, session_reset, session_shutdown, model_set, list_models, spawn_worktree) to manage a Pi peer's session by address — every one takes a required `target`.",
+      "Use blackboard_read, blackboard_put, and blackboard_update for shared project notes and tasks (claim before working, mark done when finished; never store credentials).",
       'Use "broadcast" as the target to send to all peers in your folder (cwd) at once.',
       "Follow the agent-network protocol for ACK statuses, replies via re, `<cwd>@<name>` addresses, and cross-PC `<pc>:` prefixes.",
     ].join("\n"),
@@ -267,26 +299,10 @@ mcp.registerTool("mesh_status", {
 
 mcp.registerTool("agent_send", {
   description: 'Send a message to another agent. Use "broadcast" to send to all peers.',
-  inputSchema: {
-    to: z.string().describe('Peer address from list_peers (form "<cwd>@<name>", or "<pc>:<cwd>@<name>" cross-PC) echoed verbatim, or "broadcast"'),
-    body: z.unknown().describe("Message body — any JSON value"),
-    re: z.string().optional().describe("Optional: id of the message you are replying to"),
-  },
-}, async ({ to, body, re }) => {
+  inputSchema: AGENT_SEND_INPUT_SCHEMA,
+}, async ({ to, body, re, interrupt }) => {
   if (!(await awaitMeshReady()) || !_mesh) return notReady();
-  if (to === _mesh.address() || to === _mesh.name()) {
-    return { content: [{ type: "text" as const, text: "Cannot send to yourself" }], isError: true };
-  }
-  try {
-    if (to === "broadcast") {
-      await _mesh.send(to, body, re ?? null);
-      return { content: [{ type: "text" as const, text: "Broadcast sent" }] };
-    }
-    const ack = await _mesh.sendWithAck(to, body, re ?? null);
-    return formatMeshAckResult(to, ack);
-  } catch (e) {
-    return { content: [{ type: "text" as const, text: `send failed: ${String(e)}` }], isError: true };
-  }
+  return executeAgentSend(_mesh, { to, body, re, interrupt });
 });
 
 mcp.registerTool("get_messages", {
@@ -353,8 +369,13 @@ interface ControlResultBody {
   ok: boolean;
   action: string;
   error?: string;
-  models?: Array<{ id: string; name: string; provider: string }>;
-  current?: { id: string; provider: string };
+  models?: FormattableModel[];
+  current?: FormattableModel;
+  agent?: "pi" | "agy";
+  agy_models?: FormattableModel[];
+  agy_available?: boolean;
+  agy_hidden_count?: number;
+  pi_hidden_count?: number;
   message?: string;
   path?: string;
   branch?: string;
@@ -429,8 +450,20 @@ async function controlRequest(target: string, ctrl: Record<string, unknown>) {
     };
   }
   if (res.action === "list_models") {
-    const lines = formatModelLines(res.models ?? [], res.current);
-    return { content: [{ type: "text" as const, text: lines.length > 0 ? lines.join("\n") : "(no models available)" }] };
+    return {
+      content: [{
+        type: "text" as const,
+        text: formatModelsCatalog({
+          models: res.models ?? [],
+          current: res.current,
+          agent: res.agent,
+          agy_models: res.agy_models,
+          agy_available: res.agy_available,
+          agy_hidden_count: res.agy_hidden_count,
+          pi_hidden_count: res.pi_hidden_count,
+        }),
+      }],
+    };
   }
   if (res.action === "spawn_worktree") {
     return {
@@ -475,13 +508,19 @@ mcp.registerTool("model_set", {
 
 mcp.registerTool("list_models", {
   description:
-    "List the models available to a remote peer plus its current model. agent:'agy' lists the " +
-    "Antigravity CLI's models on that machine instead of Pi's registry (plan/173).",
+    "List the models available to a remote peer plus its current model, strength tiers " +
+    "(fast/mid/strong/frontier), UTC windows, and curated AGY models from ~/.pi/piper/models.json. " +
+    "Omit agent for Pi + configured AGY; pass agent:'pi' or agent:'agy' to filter; pass include_all:true to include unconfigured/hidden models.",
   inputSchema: {
     target: z.string().describe("Peer address from list_peers, echoed verbatim"),
-    agent: z.enum(["pi", "agy"]).optional().describe("'agy' for the Antigravity CLI's catalogue on that machine (default: Pi's registry)"),
+    agent: z.enum(["pi", "agy"]).optional().describe("Optional filter: 'pi' or 'agy' (omit for Pi + configured AGY)"),
+    include_all: z.boolean().optional().describe("Include explicitly hidden and unconfigured AGY models (default: false)"),
   },
-}, async ({ target, agent }) => controlRequest(target, { op: "list_models", ...(agent === "agy" ? { agent } : {}) }));
+}, async ({ target, agent, include_all }) => controlRequest(target, {
+  op: "list_models",
+  ...(agent ? { agent } : {}),
+  ...(include_all === true ? { include_all: true } : {}),
+}));
 
 mcp.registerTool("spawn_worktree", {
   description: "Create a git worktree on a remote peer's machine and start a fresh `pi` session there (visible terminal, auto-joins the mesh). Optional model via the standard --model flag. headless:true spawns an invisible transient worker under the Piper supervisor instead of a terminal window (requires the supervisor on the target machine).",
@@ -517,6 +556,70 @@ mcp.registerTool("spawn_worktree", {
   });
 });
 
+// ── Plan/184 PR2 — project blackboard tools ──────────────────────────────────
+
+export function registerBlackboardMcpTools(server: McpServer, deps: BlackboardToolDeps): void {
+  const meta = BLACKBOARD_TOOL_METADATA;
+  const handlers = createBlackboardToolHandlers(deps);
+
+  server.registerTool(
+    meta.read.name,
+    {
+      description: meta.read.description,
+      inputSchema: z.strictObject({
+        key: z.string().optional().describe(meta.read.fields.key),
+        sinceRevision: z.number().int().min(0).optional().describe(meta.read.fields.sinceRevision),
+        state: z.enum(["open", "claimed", "done"]).optional().describe(meta.read.fields.state),
+        topic: z.string().optional().describe(meta.read.fields.topic),
+      }),
+    },
+    async (args) => {
+      const res = await handlers.read(args);
+      return { content: res.content, ...(res.details.ok ? {} : { isError: true }) };
+    },
+  );
+
+  server.registerTool(
+    meta.put.name,
+    {
+      description: meta.put.description,
+      inputSchema: z.strictObject({
+        key: z.string().describe(meta.put.fields.key),
+        text: z.string().describe(meta.put.fields.text),
+        topic: z.string().optional().describe(meta.put.fields.topic),
+        expectedVersion: z.number().int().min(1).optional().describe(meta.put.fields.expectedVersion),
+      }),
+    },
+    async (args) => {
+      const res = await handlers.put(args);
+      return { content: res.content, ...(res.details.ok ? {} : { isError: true }) };
+    },
+  );
+
+  server.registerTool(
+    meta.update.name,
+    {
+      description: meta.update.description,
+      inputSchema: z.strictObject({
+        key: z.string().describe(meta.update.fields.key),
+        action: z
+          .enum(["claim", "release", "done", "reopen", "remove"])
+          .describe(meta.update.fields.action),
+      }),
+    },
+    async (args) => {
+      const res = await handlers.update(args);
+      return { content: res.content, ...(res.details.ok ? {} : { isError: true }) };
+    },
+  );
+}
+
+registerBlackboardMcpTools(mcp, {
+  getCwd: () => _canonCwd,
+  getAddress: () =>
+    _mesh?.address() ?? composeAddress({ cwd: _canonCwd, name: sanitizeMeshName(_lockedAgentName) }),
+});
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 function isoNow(): string {
@@ -529,26 +632,52 @@ let _lockAttempt = 0;
 let _joined = false;
 let _shuttingDown = false;
 
+/**
+ * Plan/182 — the AGY conversation's turn state (`busy`/`idle`, written by the
+ * lifecycle hooks), or null when this host has none: Claude, or AGY before
+ * its first hook ran.
+ */
+function readHostTurnState(): McpTurnState | null {
+  if (!isAgyMcpHost(_baseAgentName)) return null;
+  const conversation = findConversationForInbox({
+    cwd: _canonCwd,
+    ppid: process.ppid,
+    name: _lockedAgentName,
+  });
+  return conversation?.state ?? null;
+}
+
 function createConfiguredMeshNode(agentName: string): MeshNode {
   const node = new MeshNode({
     sockPath: BROKER_SOCK,
     name: agentName,
     cwd: _canonCwd,
     auditPath: AUDIT_PATH,
+    kind: "mcp",
+    queue: inbox.count(),
     ...(_bridgeEnabled ? { bridge: { relayUrl, cwd: _cwd } } : {}),
     log: () => { /* no-op */ },
   });
 
   node.onMessage((env) => {
-    if (env.from === "broker" || env.from.endsWith(":broker")) return;
+    const inbound = classifyInboundEnvelope(env);
 
-    const msg: InboxMessageLike = {
-      from: env.from,
-      body: env.body,
-      id: env.id,
-      re: env.re,
-      at: isoNow(),
-    };
+    // Intercept `$rp_control` frames BEFORE conversational inbox delivery so
+    // remote session-control requests (list_models, session_*, model_set, …)
+    // never leak into the user inbox or stall callers on the 30 s timeout.
+    if (inbound === "control") {
+      const ctrl = extractRpControl(env.body)!;
+      void handleMcpControlEnvelope(node, env, ctrl, {
+        isAgyHost: isAgyMcpHost(_baseAgentName),
+        allowRemoteSessionControl: loadLocalConfig(_cwd).allow_remote_session_control !== false,
+      });
+      return;
+    }
+
+    // Plan/182 — only a conversational envelope becomes an inbox entry:
+    // `seen` receipts are dropped here (see classifyInboundEnvelope).
+    const msg = toConversationalMessage(env, isoNow());
+    if (!msg) return;
     inbox.push(msg);
     void mcp.server.notification({
       method: "notifications/claude/channel",
@@ -653,16 +782,26 @@ async function tryJoinMesh(): Promise<void> {
 
   try {
     await node.connect();
+    // Prune dead-PID conversation records left over by previous ephemeral runs.
+    pruneDeadConversations();
     // Sidecar sync is last-but-non-throwing; only flip the "up" flags once
     // everything that the join contract needs has succeeded — otherwise the
     // catch below would release the lock while _joined=true suppresses retries.
     syncInboxState(inbox.peekAll());
+    _presence = createMcpPresence({
+      publish: (patch) => node.updateMeta(patch),
+      readTurnState: readHostTurnState,
+      readQueue: () => inbox.count(),
+    });
+    _presence.start();
     meshReady = true;
     _joined = true;
     _lockAttempt = 0;
   } catch (e) {
     _lockAttempt++;
     meshReady = false;
+    _presence?.stop();
+    _presence = null;
     try { _lock.release(); } catch { /* best-effort */ }
     _lock = null;
     _mesh = null;
@@ -697,9 +836,14 @@ function shutdown(): void {
   if (_shuttingDown) return;
   _shuttingDown = true;
   if (_lockRetryTimer) { clearTimeout(_lockRetryTimer); _lockRetryTimer = null; }
-  clearFallbackWakeTimer();
+  clearWakeTimer();
+  _presence?.stop();
   inbox.close();
   removeInboxState(_inboxStatePath);
+  // Clean up ephemeral conversation records owned by this host (e.g. `agy -p`)
+  // and sweep any stale dead-PID entries.
+  removeConversationsForHost(process.ppid, _canonCwd);
+  pruneDeadConversations();
   try { _lock?.release(); } catch { /* OS frees the UDS lock on exit anyway */ }
   const node = _mesh;
   _mesh = null;
@@ -708,7 +852,34 @@ function shutdown(): void {
     .finally(() => process.exit(0));
 }
 
-main().catch((err: unknown) => {
-  process.stderr.write(`[remote-pi-mesh] fatal: ${String(err)}\n`);
-  process.exit(1);
-});
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync(entry);
+    if (selfPath === entryPath) return true;
+    process.stderr.write(
+      `[remote-pi-mesh] skipped direct startup: argv[1] (${entryPath}) does not match ${selfPath}\n`,
+    );
+    return false;
+  } catch (err) {
+    process.stderr.write(
+      `[remote-pi-mesh] skipped direct startup: could not resolve argv[1] (${entry}): ${String(err)}\n`,
+    );
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  process.on("unhandledRejection", (reason) => {
+    logErr(`unhandledRejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`);
+  });
+  process.on("uncaughtException", (err) => {
+    logErr(`uncaughtException: ${err.stack ?? err.message}`);
+  });
+  main().catch((err: unknown) => {
+    process.stderr.write(`[remote-pi-mesh] fatal: ${String(err)}\n`);
+    process.exit(1);
+  });
+}

@@ -105,3 +105,33 @@ describe("updateFooter — terminal title (post-2026-05-24 two-part format)", ()
     expect(ctx.titleCalls.at(-1)).not.toContain("local");
   });
 });
+
+describe("updateFooter — headless statusline slot (plan/180)", () => {
+  test("renders remote-pi:headless slot when headlessBadge is set, clears when absent", () => {
+    const ctx = makeMockCtx();
+    updateFooter(ctx, {
+      session: "local",
+      peerCount: 2,
+      headlessBadge: { text: "🤖 1 headless (busy)", tone: "warning" },
+    });
+    const slot = ctx.statusCalls.find((c) => c.key === "remote-pi:headless");
+    expect(slot?.value).toBe("🤖 1 headless (busy)");
+
+    ctx.statusCalls.length = 0;
+    updateFooter(ctx, { session: "local", peerCount: 1 });
+    const cleared = ctx.statusCalls.find((c) => c.key === "remote-pi:headless");
+    expect(cleared?.value).toBeUndefined();
+  });
+
+  test("applies theme.fg(tone, text) when ui.theme is provided", () => {
+    const ctx = makeMockCtx();
+    ctx.ui.theme = { fg: (color, text) => `<${color}>${text}</${color}>` };
+    updateFooter(ctx, {
+      session: "local",
+      peerCount: 2,
+      headlessBadge: { text: "🤖 1 headless (err)", tone: "error" },
+    });
+    const slot = ctx.statusCalls.find((c) => c.key === "remote-pi:headless");
+    expect(slot?.value).toBe("<error>🤖 1 headless (err)</error>");
+  });
+});

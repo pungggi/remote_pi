@@ -13,6 +13,10 @@ enum MsgRole { user, assistant, tool, compaction }
 class MessageFile {
   final String kind; // markdown | text | pdf | html | mermaid
 
+  /// plan/179 — presentation hint, only ever "tab" (a kind "html" push whose
+  /// bytes are a filled bass TAB sheet). Null on everything else.
+  final String? viewer;
+
   /// Plan/158 — base64 raw file bytes. Null on metadata-only refs (plan/158):
   /// the bubble fetches the bytes from the Pi on demand.
   final String? data;
@@ -30,6 +34,7 @@ class MessageFile {
 
   const MessageFile({
     required this.kind,
+    this.viewer,
     this.data,
     this.mime,
     this.allowNetwork = false,
@@ -40,6 +45,7 @@ class MessageFile {
 
   Map<String, dynamic> toJson() => {
     'kind': kind,
+    if (viewer != null) 'viewer': viewer,
     if (data != null) 'data': data,
     if (mime != null) 'mime': mime,
     if (allowNetwork) 'allow_network': true,
@@ -50,6 +56,7 @@ class MessageFile {
 
   factory MessageFile.fromJson(Map<String, dynamic> j) => MessageFile(
     kind: j['kind'] as String,
+    viewer: j['viewer'] as String?,
     data: j['data'] as String?,
     mime: j['mime'] as String?,
     allowNetwork: (j['allow_network'] as bool?) ?? false,
@@ -62,6 +69,7 @@ class MessageFile {
   bool operator ==(Object other) =>
       other is MessageFile &&
       other.kind == kind &&
+      other.viewer == viewer &&
       other.data == data &&
       other.mime == mime &&
       other.allowNetwork == allowNetwork &&
@@ -70,8 +78,8 @@ class MessageFile {
       other.bytes == bytes;
 
   @override
-  int get hashCode => Object.hash(kind, data, mime, allowNetwork, fileId, name,
-      bytes);
+  int get hashCode => Object.hash(kind, viewer, data, mime, allowNetwork, fileId,
+      name, bytes);
 }
 
 class MessageRecord {
@@ -110,6 +118,11 @@ class MessageRecord {
   /// not cleared by the steer-consumed lifecycle (unlike [steering]).
   final bool followUp;
 
+  /// Plan/178 — for a user row that came from history: the id the app sent
+  /// the message under, when the Pi remembers it. Null for every other
+  /// row, and from every Pi before plan/178.
+  final String? originId;
+
   /// Plan/32 - tokens reclaimed by a compaction (compaction rows only).
   final int? tokensBefore;
 
@@ -126,6 +139,7 @@ class MessageRecord {
     this.pending = false,
     this.steering = false,
     this.followUp = false,
+    this.originId,
     this.tokensBefore,
   });
 
@@ -133,6 +147,7 @@ class MessageRecord {
   /// time: only the Pi's echo passes it (replacing the optimistic send time),
   /// so it follows the usual `?? this` rule.
   MessageRecord copyWith({
+    String? id,
     int? seq,
     String? text,
     MessageImage? image,
@@ -143,8 +158,9 @@ class MessageRecord {
     bool? pending,
     bool? steering,
     bool? followUp,
+    String? originId,
   }) => MessageRecord(
-    id: id,
+    id: id ?? this.id,
     seq: seq ?? this.seq,
     role: role,
     text: text ?? this.text,
@@ -156,6 +172,7 @@ class MessageRecord {
     pending: pending ?? this.pending,
     steering: steering ?? this.steering,
     followUp: followUp ?? this.followUp,
+    originId: originId ?? this.originId,
     tokensBefore: tokensBefore,
   );
 
@@ -172,6 +189,7 @@ class MessageRecord {
     'pending': pending,
     if (steering) 'steering': true,
     if (followUp) 'followUp': true,
+    if (originId != null) 'origin_id': originId,
     if (tokensBefore != null) 'tokens_before': tokensBefore,
   };
 
@@ -201,6 +219,7 @@ class MessageRecord {
           ? MessageFile.fromJson(fileRaw.cast<String, dynamic>())
           : null,
       ts: DateTime.fromMillisecondsSinceEpoch((j['ts'] as num).toInt()),
+      originId: j['origin_id'] as String?,
       pending: (j['pending'] as bool?) ?? false,
       steering: (j['steering'] as bool?) ?? false,
       followUp: (j['followUp'] as bool?) ?? false,
@@ -231,6 +250,7 @@ class MessageRecord {
           return AgentFileMsg(
             id: id,
             kind: agentFile.kind,
+            viewer: agentFile.viewer,
             data: agentFile.data,
             mime: agentFile.mime,
             path: imagePath,

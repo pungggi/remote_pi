@@ -44,6 +44,16 @@ import { ext, CTRL_PREFIX } from "./extension-state.js";
 export type { RemoteState, RelayConnectivity } from "./extension-state.js";
 import type { BufferMsg, ExtensionState } from "./extension-state.js";
 import { registerAgentTools } from "./session/tools.js";
+import { registerBlackboardTools } from "./session/blackboard_tools.js";
+import { registerInboxTools } from "./session/inbox_tools.js";
+import {
+  NOTICE_MAX_LINES,
+  NOTICE_PREVIEW_CHARS,
+  formatInboxNotice,
+  formatReceiptNotice,
+  inboxNoticeMessage,
+  type InboxNoticeMessage,
+} from "./session/inbox_text.js";
 import { cliVersionLine, isVersionFlag } from "./version.js";
 import { registerSessionControlTools } from "./session/control_tools.js";
 import { ensureGlobalDirs, skillsDir } from "./session/global_config.js";
@@ -144,6 +154,34 @@ function _isPureDataContextMessage(message: unknown): boolean {
     && typeof m.customType === "string"
     && m.customType.startsWith("remote-pi:")
     && m.display === false;
+}
+
+/**
+ * Plan/182 — the inbox notice for one model call, or null when there is
+ * nothing to say: no mesh message waits and no receipt is unread. Reads the
+ * delivery controller bound to `pi` without creating one, so an idle session
+ * pays one Map lookup. A receipt stays unread until the agent peeks or the
+ * turn ends in which a model call showed it (see the `agent_end` handler),
+ * so its line repeats for the rest of that turn instead of flashing by once.
+ */
+function _inboxNoticeFor(pi: ExtensionAPI): InboxNoticeMessage | null {
+  const snapshot = ext.meshDelivery
+    .find(pi)?.waiting(Date.now(), NOTICE_PREVIEW_CHARS, NOTICE_MAX_LINES);
+  const shownMessages = ext.seenReceipts.unreadMessageCount();
+  const shownSteered = ext.seenReceipts.unreadSteeredMessageCount();
+  const hasUnread = shownMessages > 0 || shownSteered > 0;
+  let content: string | null = null;
+  if (snapshot) {
+    content = formatInboxNotice(snapshot, shownMessages, shownSteered);
+  } else if (hasUnread) {
+    // A sender learns that its message was read early or steered, even while nothing else waits.
+    content = formatReceiptNotice(shownMessages, shownSteered);
+  }
+  if (content === null) return null;
+  // What this call renders may be retired when the turn ends. A receipt that
+  // no model call rendered stays unread, so the next turn gets to show it.
+  if (hasUnread) ext.seenReceipts.markShown();
+  return inboxNoticeMessage(content);
 }
 
 function _filterInternalMessagesFromContext<T>(messages: T[] | undefined): T[] {
@@ -298,6 +336,14 @@ export function _setMessageBufferForTest(msgs: unknown[]): void {
   ext.messageBuffer = msgs as BufferMsg[];
 }
 
+/** Plan/178 — test-only: a view of the links this process holds. */
+export function _messageOriginsForTest(): {
+  pending: number;
+  byTs: ReadonlyMap<number, string>;
+} {
+  return { pending: ext.messageOrigins.pending.length, byTs: ext.messageOrigins.byTs };
+}
+
 /** Test-only accessor: returns a defensive copy of the buffer. */
 export function _getMessageBufferForTest(): unknown[] {
   return [...ext.messageBuffer];
@@ -426,7 +472,20 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // session network natively. Getter captures `ext.meshNode` live so the
   // tool always sees the current state. The tool module is thin (plain JSON
   // Schema literals + type-only imports — no typebox), so it stays static.
-  registerAgentTools(pi, () => ext.meshNode?.peer() ?? null);
+  // Plan/180: pass ext.delegations so outgoing sends are tracked in-memory
+  // for the statusline indicator and Mesh Inspector dialog.
+  registerAgentTools(pi, () => ext.meshNode?.peer() ?? null, ext.delegations);
+  // Plan/182 — early read for a busy agent: `mesh_inbox_peek` / `mesh_inbox_take`.
+  registerInboxTools(pi, {
+    getController: () => ext.meshDelivery.find(pi),
+    getPeer: () => ext.meshNode?.peer() ?? null,
+    receipts: ext.seenReceipts,
+  });
+  // Plan/184 — project blackboard: `blackboard_read` / `blackboard_put` / `blackboard_update`.
+  registerBlackboardTools(pi, {
+    getCwd: () => ext.lastCtx?.cwd ?? process.cwd(),
+    getAddress: () => ext.meshNode?.peer()?.address() ?? null,
+  });
 
   // Plan/161 — session-control tools (compact / reset / model / spawn),
   //  local (self) + remote (peer target via $rp_control envelopes).
@@ -458,9 +517,15 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // every provider request; the actual Android image still reaches the model via
   // the paired sendUserMessage call. Inline: the filter is light AND the SDK
   // requires the return value synchronously.
-  pi.on("context", (event) => ({
-    messages: _filterInternalMessagesFromContext(event.messages),
-  }));
+  pi.on("context", (event) => {
+    const messages = _filterInternalMessagesFromContext(event.messages);
+    // Plan/182 — a busy agent learns that mesh messages wait behind its
+    // turn. The notice is appended here, on the way to the model, so it is
+    // never written to the transcript. Nothing waits: same result as before.
+    const notice = _inboxNoticeFor(pi);
+    if (!notice) return { messages };
+    return { messages: [...messages, notice as unknown as (typeof messages)[number]] };
+  });
 
   // Tool calls execute without prompting the remote user. The Pi SDK has no
   // native `requiresApproval` per tool, and a hardcoded gate (Bash/Edit/Write)
@@ -554,6 +619,10 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     }
   });
   pi.on("agent_end", (_event, ctx) => {
+    // Plan/182 — the receipt line of the inbox notice lasts for one turn: it
+    // repeats on every model call until the agent peeks or the turn ends. Only
+    // receipts that a model call showed are retired here.
+    ext.seenReceipts.settleTurn();
     if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onAgentEnd(pi, ctx)); return; }
     flushPendingReceivedImagePreviews();  // empty pre-relay — kept for fidelity
     ext.turnText = "";
@@ -566,30 +635,37 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     setTimeout(() => {
       if (ext.agentRunGeneration !== endedGeneration) return;
       ext.agentRunActive = false;
-      if (ext.currentTurnId !== null && ext.currentTurnId.startsWith("resume_")) {
-        ext.currentTurnId = null;
+      // Same rule as main.onAgentEnd: a run that is over has no turn id,
+      // whatever it was called, and its room is not working. The relay
+      // publish is impossible here; the cache is what the next hello carries.
+      ext.currentTurnId = null;
+      if (ext.myRoomMeta?.working === true) {
+        ext.myRoomMeta = { ...ext.myRoomMeta, working: false };
       }
     }, 0);
   });
   pi.on("turn_start", (_event, ctx) => {
     if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onTurnStart(ctx)); return; }
-    // Late model hydration (same as main.onTurnStart); the room_meta publish
-    // and context-usage refresh are relay-gated and impossible here.
-    if (!ext.currentModel) {
-      try {
-        const m = (ctx as { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
-        const name = m?.name ?? m?.id;
-        if (name) {
-          ext.currentModel = name;
-          // Plan/161 — hydrate the provider slug with the model (grouping +
-          // plan-usage probing read it).
-          if (typeof m?.provider === "string" && m.provider) ext.currentProvider = m.provider;
-          if (ext.myRoomMeta) {
-            ext.myRoomMeta = { ...ext.myRoomMeta, model: name, ...(m?.provider ? { provider: m.provider } : {}) };
-          }
+    // Late model hydration and correction (same rule as main.onTurnStart). The
+    // relay publish and context-usage refresh are relay-gated and impossible
+    // here; the cache is what the next hello carries, so it must not keep the
+    // guess connect made.
+    try {
+      const m = (ctx as { getModel?: () => { name?: string; id?: string; provider?: string } | undefined }).getModel?.();
+      const name = m?.name ?? m?.id;
+      const sameModel =
+        name === ext.currentModel ||
+        (m?.id !== undefined && m?.id === ext.currentModel);
+      if (name && !sameModel) {
+        ext.currentModel = name;
+        // Plan/161 — hydrate the provider slug with the model (grouping +
+        // plan-usage probing read it).
+        if (typeof m?.provider === "string" && m.provider) ext.currentProvider = m.provider;
+        if (ext.myRoomMeta) {
+          ext.myRoomMeta = { ...ext.myRoomMeta, model: name, ...(m?.provider ? { provider: m.provider } : {}) };
         }
-      } catch { /* defensive — never block a turn on a model lookup */ }
-    }
+      }
+    } catch { /* defensive — never block a turn on a model lookup */ }
     if (ext.myRoomMeta) {
       ext.myRoomMeta = { ...ext.myRoomMeta, working: true, provider_error: false };
     }
@@ -779,6 +855,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
         "relay", "relay start", "relay stop", "relay status", "relay url",
         "config",
         "peers",  // plan/25 Wave D — local + cross-PC inventory
+        "mesh",   // plan/180 — interactive Mesh & Headless Inspector dialog
+        "interrupt", "interrupt on", "interrupt off", "interrupt status", // plan/183
         "create", "remove", "daemons",  // daemon registry (plan/26 W1)
         "doctor",  // plan/159 — stack pre-flight
         // Fleet ops use the `daemon` prefix so `/remote-pi stop` keeps
@@ -832,6 +910,23 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     description: "List local + cross-PC mesh peers, grouped by PC label",
     handler: async (_, ctx) => { ext.lastCtx = ctx; await dispatch("peers", ctx); },
   });
+
+  // Plan/180 — interactive Mesh & Headless Inspector dialog (+ Alt+M shortcut).
+  pi.registerCommand("remote-pi mesh", {
+    description: "Open the Mesh & Headless Inspector dialog (current session, active nodes, delegations; Alt+M)",
+    handler: async (_, ctx) => { ext.lastCtx = ctx; await dispatch("mesh", ctx); },
+  });
+  // Plan/183 — toggle priority interrupts for incoming urgent mesh messages.
+  pi.registerCommand("remote-pi interrupt", {
+    description: "Toggle or check priority interrupts for incoming mesh messages (on | off | status)",
+    handler: async (args, ctx) => { ext.lastCtx = ctx; await dispatch(`interrupt ${args.trim()}`, ctx); },
+  });
+  if (typeof pi.registerShortcut === "function") {
+    pi.registerShortcut("alt+m", {
+      description: "Open Remote Pi Mesh & Headless Inspector",
+      handler: async (ctx) => { ext.lastCtx = ctx; await dispatch("mesh", ctx); },
+    });
+  }
 
   // Daemon registry (plan/26 Wave 1) — create + remove. start/stop/send/
   // status/install/uninstall come in later waves with the supervisor.

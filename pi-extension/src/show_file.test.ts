@@ -11,7 +11,7 @@
  * broadcasts` test).
  */
 import { describe, expect, test, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
@@ -24,6 +24,10 @@ process.env.PI_CODING_AGENT_DIR = tmpAgentDir;
 
 const indexModule = await import("./index.js");
 const extension = indexModule.default as ExtensionFactory;
+
+// plan/179 — pure TAB helpers + the registry loader for push-assertions.
+const { parseBassTabDocument, serializeTabData, fillTabTemplate } = await import("./images/pipeline.js");
+const { loadRegistryEntries, registryTargetForCwd } = await import("./session/file_registry.js");
 
 afterAll(async () => {
   if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -409,5 +413,145 @@ describe("show_file tool (plan/126)", () => {
       expect(result.details?.error as string).toContain("too large");
       rmSync(path, { force: true });
     });
+  });
+});
+
+describe("show_file bass TAB (plan/179)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = tmpDir();
+    rmSync(join(tmpAgentDir, "sessions"), { recursive: true, force: true });
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const TAB_DOC = {
+    format: "bass-tab-v1",
+    title: "Stay With Me",
+    artist: "Sample Artist",
+    tuning: ["E", "A", "D", "G"],
+    bpm: 88,
+    time: "4/4",
+    measures: [
+      { n: 1, events: [{ type: "note", t: 0, dur: 4, string: "E", fret: 0 }] },
+    ],
+  };
+
+  /** Extract the template's data element from a filled page and parse it back. */
+  function tabDataOf(filled: string): Record<string, unknown> {
+    const m = filled.match(
+      /<script type="application\/json" id="tab-data">([\s\S]*?)<\/script>/,
+    );
+    expect(m).not.toBeNull();
+    return JSON.parse(m![1]!.trim()) as Record<string, unknown>;
+  }
+
+  test("auto-detect: .json with format bass-tab-v1 pushes as a TAB sheet", async () => {
+    const path = join(dir, "stay-with-me.json");
+    writeFileSync(path, JSON.stringify(TAB_DOC));
+
+    const tool = captureShowFileTool();
+    const result = await tool.execute("call-tab-1", { path });
+
+    expect(result.details).toMatchObject({
+      shown: false,
+      kind: "tab",
+      mime: "text/html",
+      reason: expect.stringContaining("no active peer"),
+    });
+    assertNoBase64Payload(result, Buffer.from(JSON.stringify(TAB_DOC)).toString("base64"));
+
+    // Registry: the FETCHABLE artifact is the filled HTML (kind html + viewer
+    // tab), not the JSON — that is what keeps old apps fully functional.
+    const entries = loadRegistryEntries(registryTargetForCwd(process.cwd()));
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.kind).toBe("html");
+    expect(entry.viewer).toBe("tab");
+    expect(entry.mime).toBe("text/html");
+    expect(entry.name).toBe("stay-with-me.json");
+    expect(entry.bytes).toBe(result.details?.bytes);
+    expect(entry.bytes).toBeGreaterThan(JSON.stringify(TAB_DOC).length);
+
+    // Cache file: self-contained page — placeholder replaced, data intact.
+    const filled = readFileSync(entry.absPath, "utf8");
+    expect(filled).not.toContain("__TAB_DATA__");
+    expect(tabDataOf(filled)).toMatchObject(TAB_DOC as unknown as Record<string, unknown>);
+  });
+
+  test("explicit kind=tab works on a foreign extension", async () => {
+    const path = join(dir, "song.tabdata");
+    writeFileSync(path, JSON.stringify(TAB_DOC));
+
+    const tool = captureShowFileTool();
+    const result = await tool.execute("call-tab-2", { path, kind: "tab" });
+    expect(result.details?.kind).toBe("tab");
+    expect(result.details?.mime).toBe("text/html");
+  });
+
+  test("explicit kind=tab on a non-bass-tab JSON is rejected with the reason", async () => {
+    const path = join(dir, "other.json");
+    writeFileSync(path, JSON.stringify({ format: "chordpro", measures: [] }));
+
+    const tool = captureShowFileTool();
+    const result = await tool.execute("call-tab-3", { path, kind: "tab" });
+    expect(result.details?.shown).toBe(false);
+    expect(result.details?.error as string).toContain("not a bass-tab-v1 document");
+    expect(result.details?.error as string).toContain("format is \"chordpro\"");
+  });
+
+  test("plain .json without the bass-tab format keeps the text viewer", async () => {
+    const path = join(dir, "plain.json");
+    const body = JSON.stringify({ hello: "world", measures: "not-an-array" });
+    writeFileSync(path, body);
+
+    const tool = captureShowFileTool();
+    const result = await tool.execute("call-tab-4", { path });
+    expect(result.details?.kind).toBe("text");
+    expect(result.details?.mime).toBe("text/plain");
+
+    const entries = loadRegistryEntries(registryTargetForCwd(process.cwd()));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.kind).toBe("text");
+    expect(entries[0]!.viewer).toBeUndefined();
+  });
+
+  test("a literal </script> in the document cannot break out of the data element", async () => {
+    const hostile = {
+      ...TAB_DOC,
+      title: "</script><script>alert(1)</script>",
+    };
+    const path = join(dir, "hostile.json");
+    writeFileSync(path, JSON.stringify(hostile));
+
+    const tool = captureShowFileTool();
+    const result = await tool.execute("call-tab-5", { path });
+    expect(result.details?.kind).toBe("tab");
+
+    const entries = loadRegistryEntries(registryTargetForCwd(process.cwd()));
+    const filled = readFileSync(entries[0]!.absPath, "utf8");
+    // The data is escaped: every literal `<` became `\u003c`, so the sequence
+    // that could terminate the script element (`</script`) cannot occur —
+    // JSON.parse decodes the escapes back to the original strings.
+    expect(filled).toContain("\\u003c/script>");
+    expect(tabDataOf(filled)).toMatchObject({ title: hostile.title });
+  });
+
+  test("parseBassTabDocument rejections name the reason", () => {
+    expect(parseBassTabDocument(Buffer.from("not json"))).toMatchObject({ ok: false });
+    expect(parseBassTabDocument(Buffer.from("[]"))).toMatchObject({ ok: false });
+    expect(parseBassTabDocument(Buffer.from('{"format":"chordpro"}'))).toMatchObject({ ok: false });
+    expect(parseBassTabDocument(Buffer.from('{"format":"bass-tab-v1"}'))).toMatchObject({ ok: false });
+    expect(parseBassTabDocument(Buffer.from(JSON.stringify(TAB_DOC)))).toMatchObject({ ok: true });
+  });
+
+  test("serializeTabData escapes < everywhere; fillTabTemplate enforces one placeholder", () => {
+    expect(serializeTabData({ format: "bass-tab-v1", title: "a<b" } as never)).not.toContain("<");
+    const template = "A" + "__TAB_DATA__" + "B";
+    const filled = fillTabTemplate(template, '{"x":"$& no pattern"}');
+    expect(filled).toBe("A{\"x\":\"$& no pattern\"}B");
+    expect(() => fillTabTemplate("no placeholder", "x")).toThrow(/placeholders, expected 1/);
+    expect(() => fillTabTemplate("__TAB_DATA__ __TAB_DATA__", "x")).toThrow(/expected 1/);
   });
 });

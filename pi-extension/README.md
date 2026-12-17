@@ -466,6 +466,7 @@ Useful commands:
 |---|---|
 | `/remote-pi` | Join the local mesh (and start the relay, if enabled) |
 | `/remote-pi peers` | List local + cross-PC mesh peers, grouped by PC |
+| `/remote-pi mesh` | Open the interactive Mesh & Headless Inspector dialog (`Alt+M`) |
 | `/remote-pi rename <new>` | Rename this agent in the current session |
 | `/remote-pi stop` | Leave the local mesh and disconnect the relay |
 

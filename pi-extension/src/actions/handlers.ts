@@ -29,6 +29,12 @@ import type {
   ActionName,
   ThinkingLevel,
 } from "../protocol/types.js";
+import {
+  enrichAndFilterModels,
+  enrichSingleModel,
+  loadModelProfiles,
+  type ModelProfilesConfig,
+} from "./model_profiles.js";
 
 /**
  * Structural subset of the SDK's `Model<Api>` interface (defined in
@@ -326,6 +332,15 @@ export async function handleListModels(
   reg: ActionModelRegistry,
   sender: ActionReplySender,
   msg: ListModelsMsg,
+  opts?: {
+    profiles?: ModelProfilesConfig;
+    now?: Date;
+    extraFields?: {
+      agy_models?: WireModel[];
+      agy_available?: boolean;
+      agy_hidden_count?: number;
+    };
+  },
 ): Promise<void> {
   // refresh() can throw if `models.json` is malformed — wrap in try so the
   // app gets an explicit error reply instead of a silent drop.
@@ -344,16 +359,25 @@ export async function handleListModels(
     // alias/dated-version selection, and de-dup. Empty array = no scoping →
     // whole catalogue (pi's fallback); undefined = no ctx → also catalogue.
     const scoped = ctx?.scopedModels;
-    const models =
+    const rawModels =
       scoped && scoped.length > 0
         ? scoped.map((sm) => wireFromModel(sm.model))
         : liveReg.getAvailable().map(wireFromModel);
+    const profiles = opts?.profiles ?? loadModelProfiles();
+    const now = opts?.now ?? new Date();
+    const { models, hiddenCount } = enrichAndFilterModels("pi", rawModels, profiles, {
+      includeAll: msg.include_all === true,
+      now,
+    });
     const current = ctx?.getModel?.();
+    const currentWire = current ? enrichSingleModel("pi", wireFromModel(current), profiles, now).model : undefined;
     sender.send({
       type: "models_list",
       in_reply_to: msg.id,
       models,
-      current: current ? wireFromModel(current) : undefined,
+      current: currentWire,
+      ...(hiddenCount > 0 ? { pi_hidden_count: hiddenCount } : {}),
+      ...(opts?.extraFields ?? {}),
     });
   } catch (e) {
     sender.send({

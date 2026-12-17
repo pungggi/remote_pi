@@ -8,7 +8,7 @@ import {
   busyTransition,
   parseCustomMessageEnd,
   parsePairCodeDetails,
-  resolvePiBin, resolvePiSpawn, termuxPiScript, _npmShimTarget, rpcSpawnArgs, type RpcChildExitEvent } from "./rpc_child.js";
+  resolvePiBin, resolvePiSpawn, termuxPiScript, _npmShimTarget, rpcSpawnArgs, rpcChildEnv, type RpcChildExitEvent } from "./rpc_child.js";
 
 /**
  * Regression for the orphaned-daemon bug: a deliberate `stop()` kills the
@@ -423,11 +423,17 @@ describe("RpcChild — isBusy", () => {
 
   test("passive flag opens/closes on stream markers", () => {
     dir = mkdtempSync(join(tmpdir(), "pi-busy-"));
-    const child = new RpcChild({ piBin: "/usr/bin/true", extensionPath: "/x", cwd: dir });
+    const child = new RpcChild({ piBin: "/usr/bin/true", extensionPath: "/x", cwd: dir, model: "zai/glm-5.4" });
+    expect(child.model).toBe("zai/glm-5.4");
     expect(child.isBusy).toBe(false);
     child._ingestStdoutForTest('{"type":"message_start"}');
     expect(child.isBusy).toBe(true);
     child._ingestStdoutForTest('{"type":"message_end"}');
+    expect(child.isBusy).toBe(false);
+    // Plan/180: any get_state response (e.g. from ping()) keeps _busy synced too.
+    child._ingestStdoutForTest('{"type":"response","command":"get_state","id":"ping-1","success":true,"data":{"isStreaming":true}}');
+    expect(child.isBusy).toBe(true);
+    child._ingestStdoutForTest('{"type":"response","command":"get_state","id":"ping-2","success":true,"data":{"isStreaming":false}}');
     expect(child.isBusy).toBe(false);
   });
 
@@ -572,5 +578,48 @@ describe("RpcChild.requestCustomMessage (plan/173)", () => {
     dir = mkdtempSync(join(tmpdir(), "pi-pair-none-"));
     const child = new RpcChild({ piBin: "/usr/bin/true", extensionPath: "/x", cwd: dir });
     expect(await child.requestCustomMessage("remote-pi:x", "y", 100)).toBeNull();
+  });
+});
+
+describe("rpcChildEnv (the environment a daemon child is spawned with)", () => {
+  // What the supervisor's own environment might hold. A child started without
+  // a model must not inherit it: that model belongs to another process.
+  const parent = { PATH: "/usr/bin", REMOTE_PI_START_MODEL: "stale/from-the-parent" };
+
+  test("a session started with a model hands its exact provider/id to the child", () => {
+    const env = rpcChildEnv(
+      { extensionPath: "/x", cwd: "/tmp", model: "strata/qwen4-35b-a3b-ud-q4_k_xl" },
+      parent,
+    );
+    expect(env.REMOTE_PI_DAEMON).toBe("1");
+    expect(env.REMOTE_PI_START_MODEL).toBe("strata/qwen4-35b-a3b-ud-q4_k_xl");
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.REMOTE_PI_DIRECT_CONFIG).toBeUndefined();
+  });
+
+  test("no model: nothing is handed over, and the parent's value does not leak in", () => {
+    const env = rpcChildEnv({ extensionPath: "/x", cwd: "/tmp" }, parent);
+    expect(env.REMOTE_PI_START_MODEL).toBeUndefined();
+    expect("REMOTE_PI_START_MODEL" in env).toBe(false);
+  });
+
+  test("the inline config rides along as JSON", () => {
+    const env = rpcChildEnv(
+      { extensionPath: "/x", cwd: "/tmp", config: { agent_name: "device", auto_start_relay: true } },
+      {},
+    );
+    expect(JSON.parse(env.REMOTE_PI_DIRECT_CONFIG ?? "{}")).toEqual({
+      agent_name: "device",
+      auto_start_relay: true,
+    });
+  });
+
+  test("the mandatory marker wins over anything the caller adds", () => {
+    const env = rpcChildEnv(
+      { extensionPath: "/x", cwd: "/tmp", env: { REMOTE_PI_DAEMON: "0", EXTRA: "1" } },
+      {},
+    );
+    expect(env.REMOTE_PI_DAEMON).toBe("1");
+    expect(env.EXTRA).toBe("1");
   });
 });

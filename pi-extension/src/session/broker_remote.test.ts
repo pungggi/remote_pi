@@ -733,6 +733,34 @@ describe("BrokerRemote.handleIncoming (anti-spoof + injection)", () => {
     expect((acks[0]!.env.body as { status: string }).status).toBe("received");
   });
 
+  test("cross-PC received ACK forwards the target's published presence (plan/182 PR2)", () => {
+    const fakePi = new FakePi();
+    const { broker } = makeFakeBroker({ injectStatus: "received" });
+    (broker as unknown as { localPeerPresence: (addr: string) => unknown }).localPeerPresence = vi.fn(
+      () => ({ busy: true, busy_since: 1_800_000_000_000, queue: 2 }),
+    );
+    new BrokerRemote({
+      broker, pi: fakePi as never,
+      topology: topology(
+        { pcLabel: "casa-local", pcPubkey: KEY_A, legacyPcLabel: "casa wire" },
+        [{ pcLabel: "trab-local", pcPubkey: KEY_B, legacyPcLabel: "trab wire" }],
+      ),
+    });
+
+    const inbound = envelope("trab wire:agent-1", "casa wire:sess-3", { hello: "world" });
+    fakePi.emit("envelope", inbound, KEY_B);
+
+    const ack = fakePi.sent.find((s) => (s.env.body as { type?: string } | null)?.type === "ack");
+    expect(ack?.env.body).toMatchObject({
+      type: "ack",
+      status: "received",
+      target: "sess-3",
+      busy: true,
+      busy_since: 1_800_000_000_000,
+      queue: 2,
+    });
+  });
+
   test("target prefix is display-only after Relay selected this Pi", () => {
     const fakePi = new FakePi();
     const { broker, injectFromRemote } = makeFakeBroker();
@@ -1115,6 +1143,63 @@ describe("BrokerRemote: control envelopes (peers_update / peers_request)", () =>
       { pc: "trab", cwd: "/w/app", name: "App", address: "trab:/w/app@App" },
       { pc: "trab", cwd: "/w/api", name: "Api", address: "trab:/w/api@Api" },
     ]);
+  });
+
+  test("plan/180: peers_update preserves optional kind/busy/model and drops invalid metadata", () => {
+    const fakePi = new FakePi();
+    const { broker } = makeFakeBroker();
+    const br = new BrokerRemote({
+      broker, pi: fakePi as never,
+      topology: topology(
+        { pcLabel: "casa", pcPubkey: KEY_A },
+        [{ pcLabel: "trab", pcPubkey: KEY_B }],
+      ),
+    });
+
+    fakePi.emit("envelope", envelope(
+      "trab:_broker_remote", "casa:_broker_remote",
+      {
+        type: "peers_update",
+        peers: ["/w/w1@worker"],
+        peers_detailed: [
+          {
+            cwd: "/w/w1",
+            name: "worker",
+            address: "/w/w1@worker",
+            kind: "headless",
+            busy: true,
+            model: "zai/glm-5.4",
+          },
+        ],
+      },
+    ), KEY_B);
+
+    expect(br.listRemotePeerInfos()).toEqual([
+      {
+        pc: "trab",
+        cwd: "/w/w1",
+        name: "worker",
+        address: "trab:/w/w1@worker",
+        kind: "headless",
+        busy: true,
+        model: "zai/glm-5.4",
+      },
+    ]);
+
+    // Invalid kind is rejected by isBoundedPeerRoster -> previous cache stays untouched.
+    fakePi.emit("envelope", envelope(
+      "trab:_broker_remote", "casa:_broker_remote",
+      {
+        type: "peers_update",
+        peers: ["/w/bad@x"],
+        peers_detailed: [
+          { cwd: "/w/bad", name: "x", address: "/w/bad@x", kind: "unknown-kind" },
+        ],
+      },
+    ), KEY_B);
+
+    expect(br.listRemotePeerInfos()).toHaveLength(1);
+    expect(br.listRemotePeerInfos()[0]?.name).toBe("worker");
   });
 
   test("back-compat: peers_update with ONLY peers[] (Fase-1 sibling) → synthesized infos, mesh not broken", () => {

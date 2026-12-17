@@ -2621,6 +2621,10 @@ class AgentFileRef extends ServerMessage {
   final String fileId;
   final int? ts; // epoch millis
   final String kind; // markdown | text | pdf | html | mermaid | file
+  /// plan/179 — optional presentation hint; only ever "tab" (kind "html"
+  /// whose bytes are a filled bass TAB sheet). Absent on every other push and
+  /// on extensions older than plan/179; unknown values are ignored by design.
+  final String? viewer;
   final String? mime;
   final String? name; // display basename
   final int? bytes; // declared size (for the progress bar)
@@ -2633,6 +2637,7 @@ class AgentFileRef extends ServerMessage {
     required this.fileId,
     this.ts,
     required this.kind,
+    this.viewer,
     this.mime,
     this.name,
     this.bytes,
@@ -2650,6 +2655,7 @@ class AgentFileRef extends ServerMessage {
     fileId: (j['file_id'] ?? j['fileId']) as String,
     ts: (j['ts'] as num?)?.toInt(),
     kind: j['kind'] as String,
+    viewer: j['viewer'] as String?,
     mime: j['mime'] as String?,
     name: j['name'] as String?,
     bytes: (j['bytes'] as num?)?.toInt(),
@@ -2864,6 +2870,8 @@ sealed class SessionHistoryEvent {
         id: j['id'] as String,
         text: j['text'] as String,
         image: _firstImage(j['images']),
+        // Plan/178 — optional; an old Pi never sends it.
+        originId: j['origin_id'] as String?,
       ),
       'tool_request' => ToolRequestEvt(
         ts: ts,
@@ -2897,6 +2905,7 @@ sealed class SessionHistoryEvent {
         ts: ts,
         fileId: (j['file_id'] ?? j['fileId']) as String,
         kind: j['kind'] as String,
+        viewer: j['viewer'] as String?,
         mime: j['mime'] as String?,
         name: j['name'] as String?,
         bytes: (j['bytes'] as num?)?.toInt(),
@@ -2916,11 +2925,17 @@ class UserInputEvt extends SessionHistoryEvent {
   /// travel, so the bubble reconstructs on cold start / reconnect).
   final WireImage? image;
 
+  /// Plan/178 — the id the app sent this message under, when the Pi
+  /// remembers it. The same id the echo carries. Absent for a row typed in
+  /// the Pi's terminal, and from every Pi before plan/178.
+  final String? originId;
+
   const UserInputEvt({
     required super.ts,
     required this.id,
     required this.text,
     this.image,
+    this.originId,
   });
 }
 
@@ -2988,6 +3003,9 @@ class CompactionEvt extends SessionHistoryEvent {
 class AgentFileRefEvt extends SessionHistoryEvent {
   final String fileId;
   final String kind; // markdown | text | pdf | html | mermaid | file
+  /// plan/179 — optional presentation hint, only ever "tab". See live
+  /// [AgentFileRef.viewer].
+  final String? viewer;
   final String? mime;
   final String? name;
   final int? bytes;
@@ -2997,6 +3015,7 @@ class AgentFileRefEvt extends SessionHistoryEvent {
     required super.ts,
     required this.fileId,
     required this.kind,
+    this.viewer,
     this.mime,
     this.name,
     this.bytes,

@@ -1,15 +1,20 @@
 import { describeUnconfirmedDenial } from "../session/ack_policy.js";
+import { describeReceived } from "../session/ack_state.js";
 import type { AckResult } from "../session/peer.js";
 
-type MeshAckResult = {
+export type MeshAckResult = {
   content: [{ type: "text"; text: string }];
   isError?: true;
 };
 
-export function formatMeshAckResult(to: string, ack: AckResult): MeshAckResult {
+export function formatMeshAckResult(
+  to: string,
+  ack: AckResult,
+  wasInterrupt: boolean = false,
+): MeshAckResult {
   switch (ack.status) {
     case "received":
-      return textResult(`Delivered to ${ack.target ?? to}`);
+      return textResult(formatReceived(to, ack, wasInterrupt));
     case "busy":
       return errorResult(
         `NOT delivered — "${to}" came back BUSY, which only happens when an ` +
@@ -22,6 +27,12 @@ export function formatMeshAckResult(to: string, ack: AckResult): MeshAckResult {
     case "timeout":
       return errorResult(formatTimeout(to, ack));
   }
+}
+
+/** Plan/182 — `Delivered to X`, plus the target's load and the raw fields. */
+function formatReceived(to: string, ack: AckResult, wasInterrupt: boolean): string {
+  const delivered = `Delivered to ${ack.target ?? to}`;
+  return describeReceived(ack, delivered, delivered, undefined, wasInterrupt);
 }
 
 function formatDenied(to: string, ack: AckResult): string {

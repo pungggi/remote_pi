@@ -128,6 +128,321 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
 
+## [0.10.17] - 2026-12-17
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Exit trace for AGY sessions** (plan/187, pi-extension). Every removed
+  conversation registry record writes one JSON line to `agy-registry.log`
+  under `.pi/piper` of the home directory: `pruned-dead` when the process
+  was no longer alive, `removed-on-shutdown` when the host exited. A line
+  carries the process, the conversation, its last sign of life and the
+  moment the record went. Before, a session that ended left no trace.
+- **Watchdog dispatches the review sweep inside the slot** (plan/186,
+  pi-extension script). GitHub delivers the schedule of `pungggi/ai-review`
+  about once a day at a random hour, so `piper-watchdog.ps1` now dispatches
+  the central sweep itself: inside 16:00 to 00:00 UTC, once per quarter
+  hour, never while the previous run is still going. The heartbeat line
+  ends with `sweep=off|idle|sent|done|running`, or `FAIL*n`/`gh?*n` with the
+  number of failed attempts in that quarter hour.
+- **Watchdog keeps the local model server up** (plan/185, pi-extension
+  script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
+  every cycle and starts it through the owner's shortcut when no process is
+  running, also at every login. A process without a listener is replaced
+  after about ten minutes, a port that stops answering after about thirty;
+  five starts without a process in a row without an answer end the trying
+  until health returns. The heartbeat line ends with `strata=OK|FAIL|start|busy`.
+
+## [0.10.16] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Project blackboard for Pi and MCP peers (plan/184 PR1 + PR2, pi-extension)**:
+  adds a machine-local, per-project shared board (`~/.pi/piper/blackboard/<repo>-<hash>.json`,
+  shared across all worktrees of the main git repository, or per working
+  directory outside git) with locked read-modify-write + atomic rename, 200
+  entries / 4000-char text / 64-char key & topic limits, and three shared tools
+  (`blackboard_read`, `blackboard_put`, `blackboard_update` for
+  `claim`/`release`/`done`/`reopen`/`remove`) registered for both Pi sessions
+  and MCP peers (`agy` / Claude via `mesh_server`) with identical parameters
+  and output. The `agent-network` skill documents the tools and usage rules for
+  both runtimes.
+- **Priority interrupts for busy Pi and MCP mesh peers (plan/183, PR1+PR2, pi-extension)**:
+  urgent `agent_send({ ..., interrupt: true })` messages reach a busy Pi peer
+  after its current tool batch and before its next model call, without aborting
+  running work, and prioritize urgent messages for MCP/AGY hosts.
+  - **Wire marker & steer path**: `$rp_interrupt: true` steers directly via
+    `pi.sendMessage(..., { deliverAs: "steer", triggerTurn: true })` while busy,
+    bypassing the FIFO and triggering a terminal `ui.notify` alongside the app
+    tool pair. Idle peers, non-interrupt bodies, and failed steers use the
+    ordinary FIFO.
+  - **Three guards**: explicit `interrupt: true` flag on Pi and MCP
+    `agent_send` (never broadcast or `agent_request`), a per-run cap of 3
+    steered messages reset at `agent_start` (excess messages queue in the
+    FIFO), and `/remote-pi interrupt on|off|status` plus `REMOTE_PI_INTERRUPT=off`
+    for supervised daemons.
+  - **`steered` receipts & `interrupt` presence**: a steered message sends
+    `{ "$rp_steered": "<id>" }` (`re: null`, informational only) surfaced in
+    `mesh_inbox_peek` and the inbox notice next to `seen` receipts. Brokers,
+    cross-PC `BrokerRemote`, and `received` ACKs carry optional `interrupt`
+    presence (`details.interrupt`, raw ACK tail, and an explicit warning when
+    `interrupt: false`).
+  - **AGY / MCP inbox order & `PreInvocation` nudge (PR2)**: MCP `agent_send`
+    accepts optional `interrupt?: boolean` (unicast only, sharing
+    `withInterruptKey`). On AGY, urgent messages cannot steer a running turn;
+    instead `get_messages`, `wait_for_message`, and inbox sidecar previews order
+    `$rp_interrupt: true` messages ahead of ordinary unread ones (stable FIFO
+    order within each group), and the `PreInvocation` hook nudge starts with
+    `URGENT` naming the urgent message first.
+
+## [0.10.15] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Changed
+
+- **`agent_send` ACK text names the idle case and ends with the raw fields**
+  (plan/182 follow-up, pi-extension). An idle target with an empty inbox now
+  reads `peer idle, nothing queued ahead of yours` instead of the bare
+  delivered text, which a model could not tell from a target that reports
+  nothing. Every ACK that carries presence ends with the raw fields, for
+  example `[busy=true busy_since=1734000000000 queue=2]`, listing only the
+  fields present. The Pi tool and the MCP tool give the same words.
+
+## [0.10.14] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **`agent_send` ACK reports target busy state and queue depth (plan/182, PR2, pi-extension)**:
+  senders can distinguish an idle peer that will read right away from a busy
+  peer with messages already queued ahead, without adding new ops or changing
+  delivery semantics.
+  - **Additive ACK fields**: local (`Broker`) and cross-PC (`BrokerRemote`)
+    `received` ACKs copy optional `busy`, `busy_since` (ms epoch, only while
+    busy), and `queue` (messages waiting ahead of the new one) from the
+    target's broker peer record. Legacy targets or brokers omit them; absence
+    means "busy state unknown", never "idle".
+  - **Presence publishing**: Pi peers publish `busy_since` alongside `busy` at
+    run start/end and subscribe to `MeshDeliveryController` depth changes,
+    coalescing `queue` updates to at most one `peer_meta` frame per 100 ms
+    window (without broadcasting `peer_updated` floods). MCP peers
+    (`mesh_server`) publish `busy` from the host's AGY conversation state and
+    `queue` from their unread count.
+  - **Tool output**: Pi `agent_send` (plus `details.busy`, `details.busy_since`,
+    `details.queue`) and MCP `agent_send` report `peer busy since <age>, <N>
+    queued ahead of yours` for busy targets, keep the bare received text for
+    idle targets with an empty inbox, and append `(busy state unknown)` when
+    the fields are absent.
+
+## [0.10.13] - 2026-12-16
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Early read for busy Pi peers: inbox notice, `mesh_inbox_peek` / `mesh_inbox_take`, `seen` receipts (plan/182, pi-extension)**:
+  a busy agent can answer mesh messages before its turn ends, and senders
+  learn when their message was read early.
+  - **Inbox notice**: while messages wait behind the running turn, the next
+    model call gets one bounded notice (up to three entries with their ids).
+    It lives only in the model context, never in the transcript, and a
+    session with nothing to report gets nothing.
+  - **`mesh_inbox_peek` / `mesh_inbox_take`**: list what waits (the first 20
+    with a preview), or read ONE message now and remove it from the queue,
+    so the idle delivery cannot bring it twice. Delivery at turn end is
+    unchanged.
+  - **`seen` receipts**: taking a message tells its sender, with a reserved
+    `$rp_seen` body that an older build cannot mistake for a reply. A receipt
+    never starts a turn, settles neither a delegation nor a pending
+    `agent_request`, and shows up in `mesh_inbox_peek` and as one line of the
+    inbox notice until the sender peeks or the turn in which it was shown
+    ends. MCP hosts drop receipts before the conversational inbox.
+  - **Docs**: the agent-network skill states what "next turn" means per peer
+    kind and lists the countermeasures for time-critical messages.
+- **Model strength tiers, profiles, and filtered AGY inclusion in `list_models` (plan/181, pi-extension)**:
+  gives mesh orchestrators clear signal on model strength, availability windows, and
+  curated AGY options before spawning workers or switching models.
+  - **User-configurable profiles (`~/.pi/piper/models.json`)**: assign strength
+    tiers (`fast`, `mid`, `strong`, `frontier`), tags, notes, UTC windows
+    (`windowUtc`, e.g. `"17-01"`), and `hidden: true` using exact keys or `*`
+    globs (`pi:` / `agy:` scoped or unprefixed).
+  - **Filtered AGY inclusion**: `list_models()` now includes configured AGY models
+    alongside Pi in separate `## Pi` and `## AGY` sections when AGY is installed,
+    filtering out unconfigured AGY models by default (with a hidden-count hint and
+    `include_all: true` opt-in). Mobile app pickers keep their single-agent lists.
+  - **Resilient profiles and AGY probe**: a `models.json` that cannot be
+    parsed keeps the AGY allowlist active (instead of silently listing every
+    AGY model again) and logs what is wrong with the file. A failing AGY CLI
+    no longer degrades without a log line when `list_models()` builds its
+    AGY section.
+  - **Window labels**: `list_models` output says `[in window 17-01 UTC]` for a
+    window that is open right now and `[outside window …]` for a closed one.
+- **AGY `PreInvocation` nudge with sender and preview (plan/182, PR3, pi-extension)**:
+  a busy AGY agent sees at its next tool boundary who wrote what, so it can
+  judge urgency without a `get_messages` round trip. The nudge previews up to
+  three messages, 120 characters each (the inbox store cuts them there). The
+  `Stop` continuation, the idle wake, and the empty-inbox output are unchanged.
+- **Headless statusline indicator and Mesh Inspector dialog (plan/180, pi-extension)**:
+  gives interactive Pi users immediate TUI visibility when headless supervisor
+  workers or mesh delegations are active, without manually calling `list_peers`
+  or `/remote-pi daemons`.
+  - **Statusline slot (`remote-pi:headless`)**: shows active headless workers,
+    daemon errors, and in-flight or failed delegations (for example
+    `🤖 2 headless (1 busy, 1 idle) · 1 deleg`), tinted with the active Pi theme
+    and hidden when idle.
+  - **Interactive dialog (`/remote-pi mesh`, shortcut `Alt+M`)**: opens a
+    floating overlay showing the current session, active local/remote mesh nodes
+    (distinguishing visible terminals, headless workers, daemons, device
+    daemons, and MCP bridges), active/recent delegations, and safe quick actions
+    (live refresh, two-step confirmed shutdown, clear finished delegations).
+  - **Backward-compatible metadata**: adds optional `kind`, `busy`, and `model`
+    fields on broker `PeerInfo`/`RegisterMsg` (plus `peer_meta` -> `peer_updated`
+    observability events) and optional `busy`, `agent_name`, and `model` fields
+    on supervisor `DaemonInfo`, while preserving Plan 34 reliable delivery and
+    Plan 143's thin-entry lazy boundary.
+
+### Fixed
+
+- **Antigravity (`agy`) mesh wake, cold-start, and `$rp_control` handling (pi-extension)**:
+  resolved three gaps found during live Windows orchestration with `agy` CLI 1.5.x.
+  - **Cold-start and idle wake (`src/session/agy_wake.ts`, `agy-plugin/scripts/console_wake.ps1`)**:
+    `agy` CLI disables native sidecars (`enable-sidecars: null`) and does not pass
+    `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_AGENTAPI_EXE` to MCP servers or hooks,
+    leaving freshly spawned or idle `agy` CLI sessions unable to wake on `agent_send`.
+    `mesh_server.ts` now wakes idle and cold-start `agy` CLI terminals via `CONIN$`
+    (`WriteConsoleInputW` on Windows, `tmux send-keys` on POSIX/Termux) while keeping
+    `agentapi` wake for Antigravity Hub/Desktop and leaving mid-turn bursts to hooks.
+    `ensureAgyWorkspaceTrusted` also pre-registers newly spawned worktrees in
+    `~/.gemini/antigravity-cli/settings.json` so unattended `spawn_worktree(agent: "agy")`
+    sessions do not stall on the interactive folder-trust prompt.
+  - **`$rp_control` interception in MCP peers (`src/mcp/control_handler.ts`)**:
+    `mesh_server.ts` now intercepts `$rp_control` envelopes before `MeshInbox` delivery.
+    `list_models` resolves the AGY catalogue via `listAgyModels()` on `agy` peers, and
+    unsupported session-control ops immediately reply `{ rp_control_result: { ok: false, ... } }`
+    instead of leaking into the user inbox and stalling callers for 30 s.
+  - **Stale conversation cleanup (`src/session/conversation_registry.ts`)**:
+    `mesh_server.ts` now prunes dead-PID and host-owned conversation records on join
+    and shutdown so ephemeral `agy -p` runs do not accumulate stale files.
+
+## [0.10.12] - 2026-12-08
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **A follow-up sent to an idle session runs at once.** Found on a phone on
+  2026-12-08: "nice", sent as a follow-up, never ran. The turn before it
+  was typed in the terminal and ended while the app was closed, so its
+  turn id was never cleared. The room looked busy for good, and the
+  follow-up was parked for a turn end that had already happened.
+  - **Now**: the end of a run clears its turn id, whatever it was called,
+    and only that id. Queued messages drain under the same rule.
+  - **Now**: the end of a run also clears `working`, for a run that ends
+    with no turn in between. Before, the room stayed "working" until its
+    next turn, and the app offers follow-ups only for a room it believes
+    is working.
+  - **Compat**: nothing on the wire changes. A follow-up that was already
+    parked by an old version is not recovered; that Pi has to be restarted.
+
+## [0.10.11] - 2026-12-08
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **A room shows its model from the first moment when the session was
+  started with one.** 0.10.10 corrects the model at the first turn; until
+  then a room showed the configured default, because a headless Pi only
+  learns its model from the SDK when a turn starts. The supervisor knows
+  the exact model before the process exists, and now hands it to the child
+  (`REMOTE_PI_START_MODEL`), which the extension announces at connect.
+  - **Now**: a session the app starts with a model (plans 124 and 173) is
+    announced with that model at connect, not at its first turn.
+  - **Compat**: the turn-start correction of 0.10.10 stays, for a session
+    resumed on another model. Nothing on the wire changes.
+  - **Rollout**: the supervisor hands the model over, so it has to run this
+    version too. A supervisor that still runs an older version starts
+    children without the model, and they behave as 0.10.10.
+
+## [0.10.10] - 2026-12-08
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **A room reports the model it runs, not the configured default.** Found
+  on a phone with app 1.6.7: the room said `ornith-coder:latest`, the
+  global default, while pi itself answered `strata/qwen4-35b` to every
+  command it ran.
+  - **Before**: a headless Pi does not know its model at connect, so the
+    extension guessed the configured default. The correction at the first
+    turn ran only when nothing had been announced, and the guess made that
+    false for the life of the room.
+  - **Now**: a session that was resumed, or started on another model
+    (`--model`, `PI_MODEL`), is corrected from the SDK's live model at its
+    first turn, provider included, on the normal path and on the
+    pre-runtime path.
+  - **Compat**: nothing on the wire changes. No change for a daemon on its
+    default, a model picked in the app, or a one-turn override.
+
+## [0.10.9] - 2026-12-06
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Fixed
+
+- **The first message of a new session keeps its `origin_id` across a
+  restart (plan/178)**. 0.10.8 linked the Pi's stored row to the app's
+  message id by the session *file*. The SDK tells extensions about a row
+  before it writes that file, so for the first row of a brand-new session
+  there was no file yet: the link stayed in memory, and the first read of
+  the file dropped it. Found on a device on 2026-12-05, where of two app
+  messages to a new session only the second got a line in
+  `message-origins.jsonl`.
+  - **Now**: the record is keyed by the session *id*, known since
+    `session_start` and the part the session file is named after. Verified
+    on the same device: the first message of a new session gets its line,
+    and its timestamp equals the row the Pi persisted.
+  - **Compat**: lines written by 0.10.8, keyed by file path, still count.
+
+## [0.10.8] - 2026-12-05
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **History keeps the app's message id: `origin_id` on `user_input`**
+  (plan/178, extension half; the app half is under [Unreleased]). The Pi
+  echoes a message when it accepts it, with the app's id. The row the SDK
+  persisted a moment later carried only its own timestamp, and history
+  named it by that time (`sync_<ts>`). A phone that missed the echo could
+  never learn from history whether its message had arrived, and a
+  delegation sent from the side stayed in flight forever.
+  - **Now**: every accepted app message is linked to the row the SDK
+    persists for it, by its text and never by a fallback that could hand a
+    row to the wrong message. The link outlives a restart in
+    `~/.pi/piper/message-origins.jsonl` (ids and times, no text), keyed by
+    the session file, and `session_history` carries it as `origin_id`.
+  - **Compat**: ids are unchanged, so nothing built on `sync_<ts>` moves,
+    and an app that predates plan/178 ignores the field.
+  - **A dropped relay keeps the links** that still wait for their row.
+    Only a new session clears them.
 ## [0.10.7] - 2026-12-01
 
 Release of the extension only (`pi-extension`). The app keeps its own
@@ -392,6 +707,62 @@ entries that mix app, relay or extension work stay under [Unreleased].
 
 ### Added
 
+- **Local LLM manager, front desk core (plan/177)**: a request for an
+  orchestrator that was offline had nowhere to go. The app could only send
+  to the session it was attached to, so the words were lost or had to be
+  repeated. This lays the front desk: the part of the manager that runs
+  with no model loaded and without Termux. Nothing here is reachable from
+  the UI yet, and nothing changes for anyone until the manager room ships.
+  - A durable delegation queue (Hive box `delegation_queue`). The user's
+    words are stored word for word, with a target and a snapshot of the
+    repo. State only moves forward (`queued`, `sent`, `delivered`, or
+    `removed`). Ids are short (`q1`, `q2`, …) and never reused.
+  - A rules-only router. It names a target only when exactly one room fits
+    and otherwise hands the sentence back un-routed, so nothing the user
+    says is guessed at. An ambiguous sentence is not stored as work.
+  - A task ledger derived on every read, so "what is in flight" is answered
+    without a model.
+  - A localhost API for the brain: `127.0.0.1` only, a bearer token from
+    secure storage, `401` without it, `404` for anything not on the
+    whitelist. It reads status, ledger, queue and audit, queues a
+    delegation, and drops one only after an in-app confirmation. Every
+    request is audited before it is answered. A body over 256 KiB is
+    refused with a `413` the caller can still read; one that never stops
+    sending is cut off after ten seconds. It is registered but not
+    started: nothing can call it before the brain exists.
+  - Delivery to a room the user is not looking at (option C). A queued
+    row is sent to its room over the existing connection, without moving
+    the active session, as a follow-up so it queues behind a running turn
+    instead of steering into it. It reaches the connected device's rooms
+    only, and each row at most once. The Pi's echo confirms it; a wait
+    that runs out is opened again, so an echo is not lost to a socket
+    that drops at that moment.
+  - Not in this change: reaching a device other than the connected one,
+    running app actions from the side, the manager room, embeddings, and
+    the brain itself.
+- **History keeps the app's message id (plan/178)**: a message sent from
+  the side is confirmed by the Pi's echo, and the echo goes out the moment
+  the Pi accepts it. If the app was closed, or on another device, at that
+  moment, the echo was lost for good and the row stayed "in flight"
+  forever: the Pi names a stored message by time (`sync_<ts>`) and forgot
+  the app's id once the message left its queue.
+  - pi-extension: every accepted app message is linked to the row the SDK
+    persists for it, by text and never by a fallback that could hand a row
+    to the wrong message. The link outlives a restart in
+    `~/.pi/piper/message-origins.jsonl`, keyed by the session file, and
+    `session_history` carries it as `origin_id` on `user_input`. Ids are
+    unchanged, so nothing built on `sync_<ts>` moves, and an old app
+    ignores the field. Inert until an extension release ships it.
+  - app: a sent row is delivered when a history row names it, through the
+    room's transcript or through one ask sent to the room from the side
+    once the echo has had thirty seconds. The open room is not asked: the
+    app syncs it itself. A page that does not name the row is not an
+    answer; the row stays in flight and is never resent.
+  - One message is one row. A history row that names an echoed message
+    (`origin_id`) is merged into it: the local copy is kept, under the Pi's
+    id, with the app's id as an alias. Before, a re-sync showed your own
+    message twice, and never confirmed a pending send. Twins that were
+    already stored are left alone.
 - **Android (Termux) as a session host, stage A3 (plan/173)**: a phone can
   now be set up as an always-on host with one command. Before, the Termux
   setup was nine manual steps and nothing restarted the supervisor when it

@@ -8,6 +8,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
+## [Unreleased]
+
+### Added
+
+- **Bass TAB sheets (plan/179)**: a transcription pushed as
+  `bass-tab-v1` JSON used to open as raw text, which nobody can read on a
+  phone. It now opens as a full-screen, interactive TAB sheet.
+  - **How it arrives**: the Pi extension fills its TAB viewer template with
+    the document and pushes the rendered page. The push stays
+    `kind: "html"` with a new optional `viewer: "tab"` hint.
+  - **Gestures**: one-finger drag pans, pinch zooms, and a zoom toolbar
+    (＋ / − / fit) is always available. Zooming out never goes below
+    fit-width.
+  - **Offline**: the sheet renders fully offline in the sandboxed viewer,
+    like HTML pages and Mermaid diagrams.
+  - **Chat card**: TAB pushes show a "Bass TAB" label and a music-note icon.
+  - **Save / Share**: exports `<name>.tab.html`.
+  - **Compatibility**: older apps ignore the hint and open the same page as
+    a plain HTML document, whose own zoom buttons still work.
+
+### Fixed
+
+- **HTML viewer: vertical scrolling and panning now reach the page.** A
+  swipe-down-to-close gesture sat above every HTML document and took the
+  touch away from it, so a long page could not be scrolled and a pan/zoom
+  sheet could not be dragged up or down. A fast downward drag even closed
+  the viewer.
+  - **What changes**: for HTML and Mermaid documents the close gesture now
+    applies to the top bar only. The content area belongs to the page.
+  - **Unchanged**: the Close button, and swipe-down for text, Markdown and
+    PDF documents.
+
+---
+## [1.6.7] - 2026-12-08
+
+### Added
+
+- **Local LLM manager, front desk core (plan/177)**: a request for an
+  orchestrator that was offline had nowhere to go. The app could only send
+  to the session it was attached to, so the words were lost or had to be
+  repeated. This lays the front desk: the part of the manager that runs
+  with no model loaded and without Termux. Nothing here is reachable from
+  the UI yet, and nothing changes for anyone until the manager room ships.
+  - A durable delegation queue (Hive box `delegation_queue`). The user's
+    words are stored word for word, with a target and a snapshot of the
+    repo. State only moves forward (`queued`, `sent`, `delivered`, or
+    `removed`). Ids are short (`q1`, `q2`, …) and never reused.
+  - A rules-only router. It names a target only when exactly one room fits
+    and otherwise hands the sentence back un-routed, so nothing the user
+    says is guessed at. An ambiguous sentence is not stored as work.
+  - A task ledger derived on every read, so "what is in flight" is answered
+    without a model.
+  - A localhost API for the brain: `127.0.0.1` only, a bearer token from
+    secure storage, `401` without it, `404` for anything not on the
+    whitelist. It reads status, ledger, queue and audit, queues a
+    delegation, and drops one only after an in-app confirmation. Every
+    request is audited before it is answered. A body over 256 KiB is
+    refused with a `413` the caller can still read; one that never stops
+    sending is cut off after ten seconds. It is registered but not
+    started: nothing can call it before the brain exists.
+  - Two new durable boxes, `delegation_queue` and `manager_audit`. Both are
+    additive: nothing existing changes shape, and opening creates them.
+  - Delivery to a room the user is not looking at (option C). A queued
+    row is sent to its room over the existing connection, without moving
+    the active session, as a follow-up so it queues behind a running turn
+    instead of steering into it. It reaches the connected device's rooms
+    only, and each row at most once. The Pi's echo confirms it; a wait
+    that runs out is opened again, so an echo is not lost to a socket
+    that drops at that moment.
+  - Not in this change: reaching a device other than the connected one,
+    running app actions from the side, the manager room, embeddings, and
+    the brain itself.
+- **History keeps the app's message id (plan/178)**: a message sent from
+  the side is confirmed by the Pi's echo, and the echo goes out the moment
+  the Pi accepts it. If the app was closed, or on another device, at that
+  moment, the echo was lost for good and the row stayed "in flight"
+  forever: the Pi names a stored message by time (`sync_<ts>`) and forgot
+  the app's id once the message left its queue.
+  - pi-extension: every accepted app message is linked to the row the SDK
+    persists for it, by text and never by a fallback that could hand a row
+    to the wrong message. The link outlives a restart in
+    `~/.pi/piper/message-origins.jsonl`, keyed by the session id, and
+    `session_history` carries it as `origin_id` on `user_input`. Ids are
+    unchanged, so nothing built on `sync_<ts>` moves, and an old app
+    ignores the field. Shipped in remote-pi 0.10.9.
+  - app: a sent row is delivered when a history row names it, through the
+    room's transcript or through one ask sent to the room from the side
+    once the echo has had thirty seconds. The open room is not asked: the
+    app syncs it itself. A page that does not name the row is not an
+    answer; the row stays in flight and is never resent.
+  - One message is one row. A history row that names an echoed message
+    (`origin_id`) is merged into it: the local copy is kept, under the Pi's
+    id, with the app's id as an alias. Before, a re-sync showed your own
+    message twice, and never confirmed a pending send. Twins that were
+    already stored are left alone.
+  - Both halves need remote-pi 0.10.9 or later on the computer. With an
+    older version the app behaves as 1.6.6 did: a message sent from the
+    side that loses its echo stays in flight, and a message of yours that
+    was echoed still shows twice once the room's history is re-synced, for
+    example after leaving and reopening the room.
+
 ## [1.6.6] - 2026-11-26
 
 ### Added

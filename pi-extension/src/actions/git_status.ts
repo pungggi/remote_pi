@@ -229,6 +229,21 @@ export function mainRepositoryRoot(
 }
 
 /**
+ * Resolves the main repository root for `cwd` (linked worktrees resolve to
+ * the primary checkout; directories outside git return `null`).
+ */
+export async function resolveMainRepositoryRoot(
+  cwd: string,
+  run: GitRunner = runGit,
+): Promise<string | null> {
+  const [repoRoot, commonDir] = await Promise.all([
+    run(cwd, ["rev-parse", "--show-toplevel"]),
+    run(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+  ]);
+  return mainRepositoryRoot(repoRoot, commonDir);
+}
+
+/**
  * Replies with a `git_status_result`. `status` is `null` when the cwd is null,
  * not a git repo, or git is unavailable — the app renders "not a git repo".
  * Never throws: a git failure is a null status, not a protocol error.
