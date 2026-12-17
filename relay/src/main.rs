@@ -61,13 +61,21 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("REMOTEPI_MAILBOX_MAX_FRAMES").ok().as_deref(),
     );
     info!(mailbox_ttl_secs, mailbox_max_frames, "room mailbox bounds");
-    let registry = Arc::new(relay::PeerRegistry::with_mailbox(
-        presence.clone(),
-        rooms.clone(),
-        metrics.clone(),
-        mailbox_max_frames,
-        std::time::Duration::from_secs(mailbox_ttl_secs),
-    ));
+    let registry = Arc::new(
+        relay::PeerRegistry::with_mailbox(
+            presence.clone(),
+            rooms.clone(),
+            metrics.clone(),
+            mailbox_max_frames,
+            std::time::Duration::from_secs(mailbox_ttl_secs),
+        )
+        // Issue #144 — `REMOTEPI_TRACE_FORWARD=1` logs one line per forwarded
+        // frame with its recipients (diagnosing a "registered, alive,
+        // unanswered" daemon). Off unless asked for.
+        .with_forward_trace(relay::resolve_trace_forward(
+            std::env::var("REMOTEPI_TRACE_FORWARD").ok().as_deref(),
+        )),
+    );
     let mesh_auth = Arc::new(relay::MeshAuthCache::new());
 
     // Plan 153 — stable VAPID identity and explicit private-endpoint policy.
