@@ -415,15 +415,7 @@ impl PeerRegistry {
                     Ok(()) => {
                         delivered = true;
                         if trace {
-                            // `/meta`: the connection announced room meta (a
-                            // real session or the device daemon). Bare: none —
-                            // the keeper's control-only mirror, or another app.
-                            let announced = meta.cwd.is_some() || meta.model.is_some();
-                            recipients.push(if announced {
-                                format!("{cid}/meta")
-                            } else {
-                                cid.to_string()
-                            });
+                            recipients.push(format_trace_recipient(*cid, meta));
                         }
                         true
                     }
@@ -1000,6 +992,18 @@ impl PeerRegistry {
             recipients,
             fallback: false,
         })
+    }
+}
+
+/// Issue #144 — format a recipient connection for `REMOTEPI_TRACE_FORWARD=1`.
+/// `/meta` marks a live session or device daemon that announced `cwd` or `model`;
+/// keeper mirrors (`keeper == Some(true)`) and control-only connections stay bare.
+fn format_trace_recipient(conn_id: u64, meta: &RoomMeta) -> String {
+    let announced = (meta.cwd.is_some() || meta.model.is_some()) && meta.keeper != Some(true);
+    if announced {
+        format!("{conn_id}/meta")
+    } else {
+        conn_id.to_string()
     }
 }
 
@@ -2276,5 +2280,20 @@ mod tests {
         assert!(!has_frame(&mut rxs[1]) && !has_frame(&mut rxs[2]));
         assert!(!reg.pi_rosters.is_poisoned());
         assert_eq!(reg.pi_roster(ids[0]).as_deref(), Some(&demo_roster()));
+    }
+
+    #[test]
+    fn trace_recipient_marks_real_meta_and_excludes_keeper_mirrors() {
+        let mut bare = make_meta("device");
+        assert_eq!(format_trace_recipient(1, &bare), "1");
+
+        bare.cwd = Some("/repo".into());
+        assert_eq!(format_trace_recipient(2, &bare), "2/meta");
+
+        let mut keeper = make_meta("main");
+        keeper.cwd = Some("/repo".into());
+        keeper.model = Some("zai/glm-5.4".into());
+        keeper.keeper = Some(true);
+        assert_eq!(format_trace_recipient(3, &keeper), "3");
     }
 }

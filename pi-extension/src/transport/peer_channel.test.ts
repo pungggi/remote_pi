@@ -27,6 +27,9 @@ import {
 import {
   NO_REPLY_MS,
   PlainPeerChannel,
+  awaitingPeerCount,
+  clearAllAwaiting,
+  clearAwaitingForPeer,
   formatFrameEvent,
   type FrameTraceEvent,
 } from "../transport/peer_channel.js";
@@ -370,9 +373,11 @@ function makeTracedChannel(policy?: ReturnType<typeof makePolicy>) {
 // reply. Every one of those outcomes must leave a named line.
 describe("PlainPeerChannel frame trace (issue #144)", () => {
   beforeEach(() => {
+    clearAllAwaiting();
     vi.useFakeTimers();
   });
   afterEach(() => {
+    clearAllAwaiting();
     vi.useRealTimers();
   });
 
@@ -644,5 +649,49 @@ describe("PlainPeerChannel frame trace (issue #144)", () => {
     // A frame without an id still reads cleanly.
     expect(formatFrameEvent({ kind: "in", type: "user_input", bytes: 12 }, "5f3c9a10").detail)
       .toBe("type=user_input from=5f3c9a10 bytes=12");
+  });
+
+  // Review L1: read-only lookups must not insert empty maps, and settling
+  // the last awaited request of a peer must delete the outer peer key.
+  test("L1: read-only noteDrop/send leave no map entry; last reply removes peer key", () => {
+    const { relay, channel } = makeTracedChannel(makePolicy());
+    expect(awaitingPeerCount()).toBe(0);
+
+    channel.noteDrop("missing-id", "no-pi-bound");
+    channel.send({ type: "pong", in_reply_to: "missing-id" } as ServerMessage);
+    expect(awaitingPeerCount()).toBe(0);
+
+    relay.emit("message", dualFrame(ownerKp.publicKey.toString("base64"), { type: "ping", id: "p-last" }, piAId));
+    expect(awaitingPeerCount()).toBe(1);
+    channel.send({ type: "pong", in_reply_to: "p-last" } as ServerMessage);
+    expect(awaitingPeerCount()).toBe(0);
+  });
+
+  // Review L2: permanent teardown (detach({ clearAwaiting: true }) /
+  // clearAwaitingForPeer) drops pending timers; plain detach() keeps them.
+  test("L2: detach({ clearAwaiting: true }) drops pending waits; plain detach() preserves them", () => {
+    const { relay, events, channel } = makeTracedChannel(makePolicy());
+    relay.emit("message", dualFrame(ownerKp.publicKey.toString("base64"), { type: "ping", id: "p-keep" }, piAId));
+    expect(vi.getTimerCount()).toBe(1);
+
+    channel.detach();
+    expect(awaitingPeerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    channel.detach({ clearAwaiting: true });
+    expect(awaitingPeerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(NO_REPLY_MS);
+    expect(events.filter((e) => e.kind === "no-reply")).toEqual([]);
+
+    // clearAwaitingForPeer also clears directly by peer id.
+    const { relay: relay2, events: events2 } = makeTracedChannel(makePolicy());
+    relay2.emit("message", dualFrame(ownerKp.publicKey.toString("base64"), { type: "ping", id: "p-clear" }, piAId));
+    expect(awaitingPeerCount()).toBe(1);
+    clearAwaitingForPeer(ownerKp.publicKey.toString("base64"));
+    expect(awaitingPeerCount()).toBe(0);
+    vi.advanceTimersByTime(NO_REPLY_MS);
+    expect(events2.filter((e) => e.kind === "no-reply")).toEqual([]);
   });
 });

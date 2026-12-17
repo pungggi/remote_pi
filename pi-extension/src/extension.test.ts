@@ -9478,3 +9478,94 @@ describe("plan/157 reset-card redemption", () => {
     }
   });
 });
+
+describe("frame trace lifecycle & auto-listener drops (issue #144 review L2/L3)", () => {
+  beforeEach(() => {
+    _knownPeers.length = 0;
+    _removedPeers.length = 0;
+    relayRef.current = null;
+    relayInstances.length = 0;
+    _defaultConnectImpl = async () => undefined;
+  });
+
+  function readExtLog(): string {
+    const dir = join(extensionTestHome, ".pi", "piper");
+    const file = join(dir, `ext-${ext.myRoomId ?? "default"}.log`);
+    return readFileSync(file, "utf8");
+  }
+
+  test("L2: _goIdle (stop) and revocation clear pending waits so no frame-no-reply fires; _onRelayClose preserves them", async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (() => new Promise(() => undefined)) as typeof fetch;
+    try {
+      const authDir = join(extensionTestHome, ".pi", "agent");
+      mkdirSync(authDir, { recursive: true });
+      writeFileSync(join(authDir, "auth.json"), JSON.stringify({ zai: { type: "api", key: "test-key" } }));
+
+      const sendReq = async (id: string) => {
+        ext.currentProvider = "zai";
+        ext.planResetInFlight = false;
+        _setPiForTest({ sendMessage: () => undefined, sendUserMessage: () => undefined });
+        relayRef.current!.emit("message", makeInnerLine(OWNER_STANDARD_FIXTURE, {
+          type: "plan_reset_card_request", id, kind: "week",
+        }));
+        await vi.waitFor(() => expect(_hasActivePeerForTest(OWNER_STANDARD_FIXTURE)).toBe(true));
+        await vi.waitFor(() => expect(readExtLog()).toContain(`frame-in type=plan_reset_card_request id=${id}`));
+      };
+
+      // 1. Stop (_goIdle) clears awaited waits.
+      _knownPeers.push({ name: "Phone", remote_epk: OWNER_STANDARD_FIXTURE, paired_at: "now" });
+      captureHandler("remote-pi");
+      await _connectForTest(makeMockCtx());
+      await sendReq("req-stop");
+      const stop = captureHandler("remote-pi stop");
+      await stop("", makeMockCtx());
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(readExtLog()).not.toContain("frame-no-reply");
+
+      // 2. Revocation clears awaited waits.
+      await _connectForTest(makeMockCtx());
+      await sendReq("req-revoke");
+      const revoke = captureHandler("remote-pi revoke");
+      await revoke(OWNER_STANDARD_FIXTURE, makeMockCtx());
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(readExtLog()).not.toContain("frame-no-reply");
+
+      // 3. _onRelayClose preserves awaited waits across reconnect.
+      _knownPeers.push({ name: "Phone", remote_epk: OWNER_STANDARD_FIXTURE, paired_at: "now" });
+      await _connectForTest(makeMockCtx());
+      await sendReq("req-close");
+      relayInstances.at(-1)!.emit("close");
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(readExtLog()).toContain("frame-no-reply type=plan_reset_card_request id=req-close");
+    } finally {
+      globalThis.fetch = origFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  test("L3: undecodable or invalid-signature frames from a known detached peer log frame-drop", async () => {
+    _knownPeers.push({ name: "Phone", remote_epk: OWNER_STANDARD_FIXTURE, paired_at: "now" });
+    await _connectForTest(makeMockCtx());
+    expect(_hasActivePeerForTest(OWNER_STANDARD_FIXTURE)).toBe(false);
+
+    // Undecodable ct (not JSON)
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: OWNER_STANDARD_FIXTURE,
+      ct: Buffer.from("not-json").toString("base64"),
+    }));
+    // Invalid signature on a known detached peer
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: OWNER_STANDARD_FIXTURE,
+      ct: Buffer.from(JSON.stringify({ type: "ping", id: "bad-sig-1" })).toString("base64"),
+      sig: "AAAA",
+    }));
+
+    await vi.waitFor(() => {
+      const log = readExtLog();
+      expect(log).toContain("frame-drop reason=undecodable (not-json)");
+      expect(log).toContain("frame-drop reason=policy");
+    });
+  });
+});

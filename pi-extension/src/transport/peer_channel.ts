@@ -190,13 +190,47 @@ interface Awaiting {
  */
 const awaitingByPeer = new Map<string, Map<string, Awaiting>>();
 
-function awaitingFor(peerId: string): Map<string, Awaiting> {
+function getOrCreateAwaiting(peerId: string): Map<string, Awaiting> {
   let map = awaitingByPeer.get(peerId);
   if (!map) {
     map = new Map();
     awaitingByPeer.set(peerId, map);
   }
   return map;
+}
+
+function deleteAwaitingEntry(peerId: string, id: string): boolean {
+  const map = awaitingByPeer.get(peerId);
+  if (!map) return false;
+  const entry = map.get(id);
+  if (!entry) return false;
+  clearTimeout(entry.timer);
+  map.delete(id);
+  if (map.size === 0) awaitingByPeer.delete(peerId);
+  return true;
+}
+
+/** Issue #144 — clear pending reply timers for one peer (permanent
+ *  teardown or revocation, so `frame-no-reply` does not fire 60 s later). */
+export function clearAwaitingForPeer(peerId: string): void {
+  const map = awaitingByPeer.get(peerId);
+  if (!map) return;
+  for (const entry of map.values()) clearTimeout(entry.timer);
+  awaitingByPeer.delete(peerId);
+}
+
+/** Issue #144 — clear all pending reply timers across every peer (bulk
+ *  teardown in `_goIdle`). */
+export function clearAllAwaiting(): void {
+  for (const map of awaitingByPeer.values()) {
+    for (const entry of map.values()) clearTimeout(entry.timer);
+  }
+  awaitingByPeer.clear();
+}
+
+/** Read-only count of peers currently holding awaited requests (tests). */
+export function awaitingPeerCount(): number {
+  return awaitingByPeer.size;
 }
 
 /**
@@ -320,18 +354,15 @@ export class PlainPeerChannel implements PeerChannel {
     this._traceReply(msg, sent);
   }
 
-  /** Detaches from relay (does not close the relay itself). */
-  detach(): void {
+  /** Detaches from relay (does not close the relay itself). Pass
+   *  `clearAwaiting: true` on permanent teardown or revocation so pending
+   *  reply timers for this peer are dropped instead of logging `no-reply`. */
+  detach(opts?: { clearAwaiting?: boolean }): void {
     this._unsubscribe();
+    if (opts?.clearAwaiting) clearAwaitingForPeer(this.remotePeerId);
   }
 
   // ── Issue #144: ingress/egress trace ────────────────────────────────────────
-
-  /** This peer's awaited requests (see `awaitingByPeer`): shared with every
-   *  other channel of the same peer, so they outlive `detach()`. */
-  private get _awaiting(): Map<string, Awaiting> {
-    return awaitingFor(this.remotePeerId);
-  }
 
   private _trace(event: FrameTraceEvent): void {
     try {
@@ -361,27 +392,21 @@ export class PlainPeerChannel implements PeerChannel {
 
   private _awaitReply(type: string, id: string): void {
     // The same id twice (an app retry) awaits the newer request only.
-    this._forgetAwaiting(id);
-    if (this._awaiting.size >= MAX_AWAITING) {
-      const oldest = this._awaiting.keys().next().value;
-      if (oldest !== undefined) this._forgetAwaiting(oldest);
+    deleteAwaitingEntry(this.remotePeerId, id);
+    const awaiting = getOrCreateAwaiting(this.remotePeerId);
+    if (awaiting.size >= MAX_AWAITING) {
+      const oldest = awaiting.keys().next().value;
+      if (oldest !== undefined) deleteAwaitingEntry(this.remotePeerId, oldest);
     }
     const timer = setTimeout(() => {
-      const entry = this._awaiting.get(id);
+      const entry = awaitingByPeer.get(this.remotePeerId)?.get(id);
       if (!entry) return;
-      this._awaiting.delete(id);
+      deleteAwaitingEntry(this.remotePeerId, id);
       this._trace({ kind: "no-reply", type: entry.type, id, ms: Date.now() - entry.at });
     }, NO_REPLY_MS);
     // Never keep a process alive for a log line.
     timer.unref?.();
-    this._awaiting.set(id, { type, at: Date.now(), timer });
-  }
-
-  private _forgetAwaiting(id: string): void {
-    const entry = this._awaiting.get(id);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    this._awaiting.delete(id);
+    awaiting.set(id, { type, at: Date.now(), timer });
   }
 
   /**
@@ -392,9 +417,9 @@ export class PlainPeerChannel implements PeerChannel {
    */
   noteDrop(id: string | undefined, detail: string): void {
     if (!this.trace || !id) return;
-    const entry = this._awaiting.get(id);
+    const entry = awaitingByPeer.get(this.remotePeerId)?.get(id);
     if (!entry) return;
-    this._forgetAwaiting(id);
+    deleteAwaitingEntry(this.remotePeerId, id);
     this._trace({ kind: "drop", reason: "router", detail, type: entry.type, id });
   }
 
@@ -402,10 +427,9 @@ export class PlainPeerChannel implements PeerChannel {
     if (!this.trace) return;
     const replyTo = (msg as { in_reply_to?: unknown }).in_reply_to;
     if (typeof replyTo !== "string") return;
-    const entry = this._awaiting.get(replyTo);
+    const entry = awaitingByPeer.get(this.remotePeerId)?.get(replyTo);
     if (!entry) return;
-    clearTimeout(entry.timer);
-    this._awaiting.delete(replyTo);
+    deleteAwaitingEntry(this.remotePeerId, replyTo);
     this._trace({
       kind: "reply",
       type: entry.type,
