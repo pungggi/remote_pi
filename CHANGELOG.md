@@ -16,24 +16,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
-- **Every client frame leaves a line on the Pi side (issue #144)**. The
-  device daemon could sit "dark": registered at the relay, alive and idle,
-  while "Start session" and "Open terminal" ran into their timeout. The
-  supervisor's keeper logged the requests it saw. The daemon that had to
-  answer them logged nothing, so nobody could tell a request that never
-  arrived from one that was dropped before a handler or left unanswered.
-  - pi-extension: the room's `ext-<room>.log` (`ext-device.log` on a phone)
-    records four events per client frame. `frame-in`: it reached the
-    handlers. `frame-drop`: discarded before any handler, with the reason
-    (signature policy, stripped signature, unsigned, undecodable, replay,
-    or no Pi bound). `frame-reply`: the answer left for the relay, or could
-    not because the relay socket was down. `frame-no-reply`: an awaited
-    request got no answer within a minute. A request id joins the lines.
-    Lines carry type, id, peer prefix and size, never content.
-  - relay: `REMOTEPI_TRACE_FORWARD=1` logs one line per forwarded frame with
-    the connections that received it. A `/meta` suffix marks a connection
-    that announced room meta, which tells the daemon from the keeper's
-    mirror. Off by default, because it logs every frame.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -110,6 +92,48 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   button. Outage window for the incident class: hours → minutes (replays:
   ≈41 s ping bounce, ≈105 s wedged-supervisor restart).
 
+- **Relay: a cross-PC unicast goes to the connection that owns the target**
+  (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
+  to every connection of the target key. The relay now remembers which local
+  addresses a connection advertised in the `peers_update` frames it sent,
+  and delivers `to = "<pc>:<address>"` only to the connections that advertise
+  the address. When none does, every connection gets the frame, as before.
+  Control envelopes between brokers are never narrowed. Rosters live in
+  memory only: never logged, never persisted.
+  - **Rollout**: relay first is safe. An old relay keeps the fan-out, and the
+    extension has sent these rosters since plan/25 (`peers`) and plan/38
+    (`peers_detailed`), so nothing changes there.
+  - **With both halves in place** a unicast normally gets one answer, and
+    the extension's 0.8 s wait only applies to a send that really ends as
+    `denied`.
+- **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.18] - 2026-12-17
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Every client frame leaves a line on the Pi side (issue #144)**. The
+  device daemon could sit "dark": registered at the relay, alive and idle,
+  while "Start session" and "Open terminal" ran into their timeout. The
+  supervisor's keeper logged the requests it saw. The daemon that had to
+  answer them logged nothing, so nobody could tell a request that never
+  arrived from one that was dropped before a handler or left unanswered.
+  - pi-extension: the room's `ext-<room>.log` (`ext-device.log` on a phone)
+    records four events per client frame. `frame-in`: it reached the
+    handlers. `frame-drop`: discarded before any handler, with the reason
+    (signature policy, stripped signature, unsigned, undecodable, replay,
+    or no Pi bound). `frame-reply`: the answer left for the relay, or could
+    not because the relay socket was down. `frame-no-reply`: an awaited
+    request got no answer within a minute. A request id joins the lines.
+    Lines carry type, id, peer prefix and size, never content.
+  - relay: `REMOTEPI_TRACE_FORWARD=1` logs one line per forwarded frame with
+    the connections that received it. A `/meta` suffix marks a connection
+    that announced room meta, which tells the daemon from the keeper's
+    mirror. Off by default, because it logs every frame.
+
 ### Fixed
 
 - **"Start session" never opens a conversation twice, and keeps a failed
@@ -136,23 +160,9 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     with the pane. A normal quit still ends the tmux session at once.
   - **Logged**: `registry-pruned` and `start-session refused` lines next to
     the `start-session` line in `ext-<room>.log`.
-  - **Fail-open**: when the broker does not answer, the start proceeds as
-    before and the log says so.
-- **Relay: a cross-PC unicast goes to the connection that owns the target**
-  (issue #140, relay part). `pi_forward.rs` forwarded every cross-PC frame
-  to every connection of the target key. The relay now remembers which local
-  addresses a connection advertised in the `peers_update` frames it sent,
-  and delivers `to = "<pc>:<address>"` only to the connections that advertise
-  the address. When none does, every connection gets the frame, as before.
-  Control envelopes between brokers are never narrowed. Rosters live in
-  memory only: never logged, never persisted.
-  - **Rollout**: relay first is safe. An old relay keeps the fan-out, and the
-    extension has sent these rosters since plan/25 (`peers`) and plan/38
-    (`peers_detailed`), so nothing changes there.
-  - **With both halves in place** a unicast normally gets one answer, and
-    the extension's 0.8 s wait only applies to a send that really ends as
-    `denied`.
-- **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+  - **Fail-closed**: when the broker does not answer or the Pi is not
+    joined to the mesh, the start is refused and nothing is pruned, so the
+    id of a live session is never stripped on a guess. The log says why.
 
 ## [0.10.17] - 2026-12-17
 
