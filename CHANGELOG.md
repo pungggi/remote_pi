@@ -16,26 +16,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
-- **Exit trace for AGY sessions** (plan/187, pi-extension). Every removed
-  conversation registry record writes one JSON line to `agy-registry.log`
-  under `.pi/piper` of the home directory: `pruned-dead` when the process
-  was no longer alive, `removed-on-shutdown` when the host exited. A line
-  carries the process, the conversation, its last sign of life and the
-  moment the record went. Before, a session that ended left no trace.
-- **Watchdog dispatches the review sweep inside the slot** (plan/186,
-  pi-extension script). GitHub delivers the schedule of `pungggi/ai-review`
-  about once a day at a random hour, so `piper-watchdog.ps1` now dispatches
-  the central sweep itself: inside 16:00 to 00:00 UTC, once per quarter
-  hour, never while the previous run is still going. The heartbeat line
-  ends with `sweep=off|idle|sent|done|running`, or `FAIL*n`/`gh?*n` with the
-  number of failed attempts in that quarter hour.
-- **Watchdog keeps the local model server up** (plan/185, pi-extension
-  script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
-  every cycle and starts it through the owner's shortcut when no process is
-  running, also at every login. A process without a listener is replaced
-  after about ten minutes, a port that stops answering after about thirty;
-  five starts without a process in a row without an answer end the trying
-  until health returns. The heartbeat line ends with `strata=OK|FAIL|start|busy`.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -129,6 +109,34 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the extension's 0.8 s wait only applies to a send that really ends as
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
+
+## [0.10.17] - 2026-12-17
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Exit trace for AGY sessions** (plan/187, pi-extension). Every removed
+  conversation registry record writes one JSON line to `agy-registry.log`
+  under `.pi/piper` of the home directory: `pruned-dead` when the process
+  was no longer alive, `removed-on-shutdown` when the host exited. A line
+  carries the process, the conversation, its last sign of life and the
+  moment the record went. Before, a session that ended left no trace.
+- **Watchdog dispatches the review sweep inside the slot** (plan/186,
+  pi-extension script). GitHub delivers the schedule of `pungggi/ai-review`
+  about once a day at a random hour, so `piper-watchdog.ps1` now dispatches
+  the central sweep itself: inside 16:00 to 00:00 UTC, once per quarter
+  hour, never while the previous run is still going. The heartbeat line
+  ends with `sweep=off|idle|sent|done|running`, or `FAIL*n`/`gh?*n` with the
+  number of failed attempts in that quarter hour.
+- **Watchdog keeps the local model server up** (plan/185, pi-extension
+  script). `piper-watchdog.ps1` checks the Strata server on `127.0.0.1:8080`
+  every cycle and starts it through the owner's shortcut when no process is
+  running, also at every login. A process without a listener is replaced
+  after about ten minutes, a port that stops answering after about thirty;
+  five starts without a process in a row without an answer end the trying
+  until health returns. The heartbeat line ends with `strata=OK|FAIL|start|busy`.
 
 ## [0.10.16] - 2026-12-16
 
