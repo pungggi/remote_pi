@@ -31,6 +31,26 @@ import 'package:app/ui/home/viewmodels/session_cleanup_report.dart';
 /// [ConnectionManager.switchTo] before giving up on an [openTerminal] call.
 const kTerminalOpenConnectTimeout = Duration(seconds: 15);
 
+/// Issue #154 — how long a Home action waits for the app's OWN link when it
+/// is not online at the moment of its liveness check. The 15 s above are for
+/// a peer switch; this is the reconnect that lands between a check and the
+/// dispatch. On 2026-11-30 and 12-01 that window answered "offline" on a
+/// phone whose link was back seconds later.
+const kReconnectGrace = Duration(seconds: 5);
+
+/// Issue #144 — how long a repair waits for the restarted device daemon to
+/// announce its room again. Plan/168 measured about 1 s for a crash-exit
+/// restart and 41 s when the supervisor's ping loop has to bounce a wedged
+/// daemon, which its own loop does without the app; this covers the first
+/// and tells the user when the daemon did not come back.
+const kDaemonReturnWait = Duration(seconds: 10);
+
+/// Issue #144 — after a restart is acked, the daemon exits "soon". The room
+/// is given this long to go dark before the wait for it to light up begins:
+/// a still-cached entry would otherwise end that wait at once, and the retry
+/// would race the exit.
+const kDaemonGoneWait = Duration(seconds: 2);
+
 class HomeViewModel extends ViewModel<HomeState> {
   final PairingStorage _storage;
   final Preferences _prefs;
@@ -79,6 +99,26 @@ class HomeViewModel extends ViewModel<HomeState> {
   // 60s timer fires, applied to every emitted HomeList via _emitHome.
   bool _reliabilityBannerWanted = false;
 
+  /// Issue #154 / #144 — see [kReconnectGrace], [kDaemonReturnWait].
+  final Duration _reconnectGrace;
+  final Duration _daemonReturnWait;
+
+  /// Issue #144 — short, human sentences about a repair in flight ("The
+  /// device daemon on X is not answering. Restarting it…"). A Home action
+  /// takes up to 15 s + 10 s while it heals the daemon; without a word the
+  /// screen would look frozen. The page listens for the duration of one call.
+  final _notices = StreamController<String>.broadcast();
+  Stream<String> get notices => _notices.stream;
+
+  /// One repair at a time PER PEER (`epk`): concurrent actions for the same
+  /// device share its restart; actions for different devices repair
+  /// independently and keep their own labels.
+  final Map<String, Future<void>> _repairInFlightByPeer = {};
+
+  /// Pending waits (`_waitForDaemonState` and `_waitForOnline`) tracked so
+  /// [dispose] cancels their timers and subscriptions immediately.
+  final Set<_PendingWait> _pendingWaits = {};
+
   HomeViewModel(
     this._storage,
     this._prefs,
@@ -87,8 +127,12 @@ class HomeViewModel extends ViewModel<HomeState> {
     this._completion, {
     LocalBoxes? boxes,
     PendingAskNotifications? pendingAsk,
+    Duration reconnectGrace = kReconnectGrace,
+    Duration daemonReturnWait = kDaemonReturnWait,
   }) : _boxes = boxes ?? LocalBoxes(),
        _pendingAsk = pendingAsk,
+       _reconnectGrace = reconnectGrace,
+       _daemonReturnWait = daemonReturnWait,
        super(const HomeLoading()) {
     _homeGroupBy = _prefs.homeGroupBy;
     _relayConnected = _conn.status is StatusOnline;
@@ -1128,6 +1172,8 @@ class HomeViewModel extends ViewModel<HomeState> {
         await _waitForOnline(kTerminalOpenConnectTimeout);
       }
     }
+    await _ensureLinkForAction();
+    if (_disposed) throw const ActionFailure('cancelled');
     // After connecting, decide which room to dispatch to.
     // Plan/120 — if the target session room is offline but the supervisor's
     // device daemon is live, route to the device room instead. The device
@@ -1135,8 +1181,14 @@ class HomeViewModel extends ViewModel<HomeState> {
     // cwd (it creates the worktree there regardless of its own cwd).
     final targetLive = _conn.isRoomLive(epk, roomId);
     final deviceLive = _conn.isRoomLive(epk, kDeviceRoom);
-    final dispatchRoom = (!targetLive && deviceLive) ? kDeviceRoom : roomId;
-    _conn.switchRoom(dispatchRoom);
+    if (!targetLive && deviceLive) {
+      // Issue #144 — the daemon may hold its room and still not answer.
+      return _viaDeviceDaemon(
+        epk,
+        () => _actions.openTerminal(cwd: cwd, runPi: runPi, branch: branch),
+      );
+    }
+    _conn.switchRoom(roomId);
     return _actions.openTerminal(cwd: cwd, runPi: runPi, branch: branch);
   }
 
@@ -1173,57 +1225,223 @@ class HomeViewModel extends ViewModel<HomeState> {
         await _waitForOnline(kTerminalOpenConnectTimeout);
       }
     }
+    await _ensureLinkForAction();
+    if (_disposed) throw const ActionFailure('cancelled');
     // Revive always rides the device daemon: the target session's own room is
     // offline by definition. The daemon opens a visible terminal and resumes
     // the stored ID exactly or continues the latest session for older rooms.
-    // If the device room isn't live, the supervisor isn't running there → fail
-    // fast with an actionable message instead of waiting out the dispatch
-    // timeout.
-    final deviceLive = _conn.isRoomLive(epk, kDeviceRoom);
-    if (!deviceLive) {
-      final label =
-          _conn.activePeer?.nickname ??
-          _conn.activePeer?.sessionName ??
-          'the computer';
+    // Issue #144 — it also restarts a daemon that holds its room and does not
+    // answer, instead of waiting out the dispatch timeout and saying "timeout".
+    return _viaDeviceDaemon(
+      epk,
+      () => _actions.startSession(cwd: cwd, name: name),
+    );
+  }
+
+  /// Issue #154 — after routing, the link may have dropped again between the
+  /// view model's checks and the dispatch. `isRoomLive` is false while the
+  /// status is not online, so without this step a reconnecting app would be
+  /// told its computer is down. A few seconds of grace, then a message that
+  /// names the app's own link as the cause.
+  Future<void> _ensureLinkForAction() async {
+    if (_conn.status is StatusOnline) return;
+    try {
+      await _waitForOnline(_reconnectGrace);
+    } on ActionFailure catch (e) {
+      if (e.message == 'cancelled') rethrow;
+      throw const ActionFailure(
+        'Not connected to the relay. Check the connection and try again.',
+      );
+    }
+  }
+
+  String _peerLabel() =>
+      _conn.activePeer?.nickname ??
+      _conn.activePeer?.sessionName ??
+      'the computer';
+
+  /// Issue #144 — send [send] to the device daemon of [epk], healing what can
+  /// be healed on the way. The repair the Projects screen has had since
+  /// plan/168, now where the user actually is:
+  ///
+  /// - **No device room at all**: nothing holds it, so the supervisor is not
+  ///   running. Fail fast and say so.
+  /// - **Only the keeper's control-only mirror holds it**: the daemon is dark
+  ///   or dead. Restart it first, then send once.
+  /// - **The daemon holds its room and does not answer**: the "registered,
+  ///   alive, unanswered" state of the issue. Restart it, then ONE retry. A
+  ///   start or a terminal is not idempotent, so never more than one.
+  Future<T> _viaDeviceDaemon<T>(
+    String epk,
+    Future<T> Function() send,
+  ) async {
+    final label = _peerLabel();
+    if (!_conn.isRoomLive(epk, kDeviceRoom)) {
       throw ActionFailure(
         'Could not reach $label. Start the Cockpit or Pi on that computer '
         '(the supervisor must be running).',
       );
     }
     _conn.switchRoom(kDeviceRoom);
-    return _actions.startSession(cwd: cwd, name: name);
+    if (!_conn.isRoomRealLive(epk, kDeviceRoom)) {
+      await _repairDeviceDaemon(epk, label);
+    }
+    if (_disposed) throw const ActionFailure('cancelled');
+    try {
+      // Re-assert the device room in case another action switched rooms
+      // while the pre-send repair waited.
+      _conn.switchRoom(kDeviceRoom);
+      return await send();
+    } on ActionFailure catch (e) {
+      if (!e.timedOut || _disposed) rethrow;
+      await _repairDeviceDaemon(epk, label);
+      if (_disposed) throw const ActionFailure('cancelled');
+      _conn.switchRoom(kDeviceRoom);
+      return await send();
+    }
+  }
+
+  /// Restart the device daemon of [epk] and wait until it is back. At most one
+  /// repair per peer runs at a time. Throws [ActionFailure] with the cause
+  /// when the restart cannot be sent, is refused, or the daemon does not return.
+  Future<void> _repairDeviceDaemon(String epk, String label) {
+    final inFlight = _repairInFlightByPeer[epk];
+    if (inFlight != null) return inFlight;
+    final repair = _runDeviceDaemonRepair(
+      epk,
+      label,
+    ).whenComplete(() {
+      _repairInFlightByPeer.remove(epk);
+    });
+    _repairInFlightByPeer[epk] = repair;
+    return repair;
+  }
+
+  Future<void> _runDeviceDaemonRepair(String epk, String label) async {
+    if (_notices.isClosed) throw const ActionFailure('cancelled');
+    _notices.add(
+      'The device daemon on $label is not answering. Restarting it…',
+    );
+    final DaemonControlResult res;
+    try {
+      _conn.switchRoom(kDeviceRoom);
+      res = await _actions.restartDeviceDaemon();
+    } on ActionFailure catch (e) {
+      if (e.message == 'cancelled' || e.fromPeer) rethrow;
+      throw ActionFailure(
+        'The device daemon on $label is not answering, and the restart could '
+        'not be sent. Open Projects and tap Retry, or restart the supervisor.',
+      );
+    }
+    if (res is DaemonRestartResult && !res.restarted) {
+      final note = res.note?.trim();
+      throw ActionFailure(
+        (note != null && note.isNotEmpty)
+            ? note
+            : 'The device daemon on $label could not be restarted.',
+      );
+    }
+    if (_disposed) throw const ActionFailure('cancelled');
+    // The acked daemon exits "soon". Let the room go dark first, or the
+    // still-cached entry would end the wait below at once.
+    await _waitForDaemonGone(epk, kDaemonGoneWait);
+    if (_disposed) throw const ActionFailure('cancelled');
+    try {
+      await _waitForDaemonBack(epk, _daemonReturnWait);
+    } on ActionFailure catch (e) {
+      if (e.message == 'cancelled') rethrow;
+      throw ActionFailure(
+        'The device daemon on $label was restarted but did not come back. '
+        'Try again in a moment, or restart the supervisor.',
+      );
+    }
+  }
+
+  Future<void> _waitForDaemonBack(String epk, Duration timeout) =>
+      _waitForDaemonState(
+        epk,
+        timeout: timeout,
+        failOnTimeout: true,
+        ready: () => _conn.isRoomRealLive(epk, kDeviceRoom),
+      );
+
+  /// Resolves once the room is no longer held by a real daemon, or when
+  /// [timeout] passes: a room that was already dark stays dark, and one whose
+  /// daemon ignores the restart must not block the retry for long.
+  Future<void> _waitForDaemonGone(String epk, Duration timeout) =>
+      _waitForDaemonState(
+        epk,
+        timeout: timeout,
+        failOnTimeout: false,
+        ready: () => !_conn.isRoomRealLive(epk, kDeviceRoom),
+      );
+
+  /// Waits until [ready] describes the peer's device room, at most [timeout].
+  /// [failOnTimeout] decides whether the deadline is an error (the daemon
+  /// never came back) or simply the end of the wait (the room never went
+  /// dark). Tracked in [_pendingWaits] so that [dispose] can end it.
+  Future<void> _waitForDaemonState(
+    String epk, {
+    required Duration timeout,
+    required bool failOnTimeout,
+    required bool Function() ready,
+  }) async {
+    if (ready()) return;
+    final wait = _PendingWait();
+    _pendingWaits.add(wait);
+    wait.sub = _conn.roomsStream.listen((_) {
+      if (ready()) wait.complete();
+    });
+    wait.timer = Timer(timeout, () {
+      if (failOnTimeout) {
+        wait.fail(const ActionFailure('timeout', timedOut: true));
+      } else {
+        wait.complete();
+      }
+    });
+    try {
+      await wait.completer.future;
+    } finally {
+      wait.close();
+      _pendingWaits.remove(wait);
+    }
+  }
+
+  void _endPendingWaits(ActionFailure withError) {
+    for (final w in List<_PendingWait>.of(_pendingWaits)) {
+      w.close();
+      w.fail(withError);
+    }
+    _pendingWaits.clear();
   }
 
   /// Waits up to [timeout] for the connection to reach [StatusOnline].
   /// Throws [ActionFailure] on timeout or if the VM is disposed mid-wait.
   Future<void> _waitForOnline(Duration timeout) async {
-    final completer = Completer<void>();
-    late final StreamSubscription<ConnectionStatus> sub;
-    sub = _conn.statusStream.listen((s) {
-      if (s is StatusOnline) {
-        sub.cancel();
-        if (!completer.isCompleted) completer.complete();
-      }
+    if (_disposed) throw const ActionFailure('cancelled');
+    if (_conn.status is StatusOnline) return;
+    final wait = _PendingWait();
+    _pendingWaits.add(wait);
+    wait.sub = _conn.statusStream.listen((s) {
+      if (s is StatusOnline) wait.complete();
     });
-    try {
-      await completer.future.timeout(timeout);
-    } on TimeoutException {
-      sub.cancel();
+    wait.timer = Timer(timeout, () {
       final label =
           _conn.activePeer?.nickname ??
           _conn.activePeer?.sessionName ??
           'the computer';
-      throw ActionFailure(
-        'Could not reach $label. Make sure the relay is reachable and '
-        'pi-supervisord is installed (`/remote-pi install`).',
+      wait.fail(
+        ActionFailure(
+          'Could not reach $label. Make sure the relay is reachable and '
+          'pi-supervisord is installed (`/remote-pi install`).',
+        ),
       );
+    });
+    try {
+      await wait.completer.future;
     } finally {
-      if (_disposed && !completer.isCompleted) {
-        sub.cancel();
-        if (!completer.isCompleted) {
-          completer.completeError(const ActionFailure('cancelled'));
-        }
-      }
+      wait.close();
+      _pendingWaits.remove(wait);
     }
   }
 
@@ -1234,10 +1452,33 @@ class HomeViewModel extends ViewModel<HomeState> {
     _roomsSub?.cancel();
     _statusSub?.cancel();
     _sustainedOfflineTimer?.cancel();
+    _endPendingWaits(const ActionFailure('cancelled'));
+    _notices.close();
     _storage.removeListener(_onStorageChanged);
     _completion.removeListener(_reemitHomeList);
     _pendingAskSub?.cancel();
     _pendingAskSub = null;
     super.dispose();
+  }
+}
+
+/// Tracked async wait (subscription + timer) so [HomeViewModel.dispose]
+/// cancels every pending wait immediately with no lingering timer.
+class _PendingWait {
+  final completer = Completer<void>();
+  StreamSubscription<dynamic>? sub;
+  Timer? timer;
+
+  void complete() {
+    if (!completer.isCompleted) completer.complete();
+  }
+
+  void fail(ActionFailure error) {
+    if (!completer.isCompleted) completer.completeError(error);
+  }
+
+  void close() {
+    sub?.cancel();
+    timer?.cancel();
   }
 }
