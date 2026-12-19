@@ -238,7 +238,7 @@ export function registerInboxTools(pi: ExtensionAPI, deps: InboxToolDeps): void 
       if (action === "take") return take(deps, log, rest);
       return textResult(
         `Rejected: invalid mesh_inbox arguments. "action" is required and must be "peek" or "take"; ` +
-          `got ${JSON.stringify(action) ?? "(missing)"}.`,
+          `got ${action === undefined ? "(missing)" : JSON.stringify(action)}.`,
         { taken: false } satisfies TakeDetails,
       );
     },

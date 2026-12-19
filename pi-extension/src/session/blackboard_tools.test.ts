@@ -276,10 +276,16 @@ describe("blackboard: the one declared tool", () => {
 
   test("a missing or unknown action is refused before the board is touched", async () => {
     const h = harness("tool");
-    for (const params of [{}, { action: "delete" }, { action: "READ" }, { key: "k", text: "v" }]) {
-      const res = await h.call("blackboard", params);
+    for (const [params, got] of [
+      [{}, "(missing)"],
+      [{ action: "delete" }, '"delete"'],
+      [{ action: "READ" }, '"READ"'],
+      [{ key: "k", text: "v" }, "(missing)"],
+    ] as const) {
+      const res = await h.call("blackboard", { ...params });
       expect(res.details).toEqual({ ok: false, error: expect.any(String) });
       expect(res.text).toContain('"action" is required and must be one of read, put, claim, release, done, reopen, remove');
+      expect(res.text).toContain(`; got ${got}.`);
     }
     expect((await h.read()).text).toBe("Blackboard is empty (revision 0).");
   });

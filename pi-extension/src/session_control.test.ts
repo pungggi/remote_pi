@@ -106,7 +106,11 @@ describe("plan/161 $rp_control receiving side", () => {
   test("kill-switch off also refuses spawn_worktree — gate precedes the op switch (ai-review #107 r6)", async () => {
     main._setPiForTest({ stub: true });
     saveLocalConfig(cwd, { allow_remote_session_control: false });
-    const peer = await run({ op: "spawn_worktree", branch: "work/probe" });
+    // `base` is this test's temp dir, which is not inside a git work tree: if
+    // the kill switch ever fails to refuse, the spawn stops at "Not a git
+    // repository" instead of creating a real worktree and opening a terminal
+    // (which happened on 2026-12-19 when the suite ran inside a daemon).
+    const peer = await run({ op: "spawn_worktree", branch: "work/probe", base: cwd });
     const r = lastReply(peer);
     expect(r.body.rp_control_result.ok).toBe(false);
     expect(String(r.body.rp_control_result.error)).toContain("allow_remote_session_control");

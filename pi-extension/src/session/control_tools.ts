@@ -442,7 +442,8 @@ async function runPeerSession(
 ): Promise<LocalOutcome> {
   const spec = PEER_SESSION_ACTIONS[action];
   if (!spec) {
-    return { text: `Unknown peer_session action ${JSON.stringify(action) ?? "(missing)"}. Use compact, reset or shutdown.`, ok: false };
+    const got = action === undefined ? "(missing)" : JSON.stringify(action);
+    return { text: `Unknown peer_session action ${got}. Use compact, reset or shutdown.`, ok: false };
   }
   const peer = deps.getPeer();
   const t = _resolveTarget(peer, target);

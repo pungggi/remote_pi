@@ -80,7 +80,7 @@ both:
 
 Several Pi instances running side-by-side in different terminals can discover
 each other and exchange messages. Each instance is a peer in a named
-*session*. The LLM uses:
+*session*.
 
 The LLM uses these tools:
 

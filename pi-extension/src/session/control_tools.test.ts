@@ -589,10 +589,14 @@ describe("peer_session: compact / reset / shutdown in one declared tool", () => 
     const { pi, tools } = makeMockPi();
     const deps = echoDeps();
     registerSessionControlTools(pi, deps);
-    for (const params of [{ action: "explode" }, { action: "COMPACT" }, {}]) {
-      const r = await call(tools.get("peer_session")!, params);
+    for (const [params, got] of [
+      [{ action: "explode" }, '"explode"'],
+      [{ action: "COMPACT" }, '"COMPACT"'],
+      [{}, "(missing)"],
+    ] as const) {
+      const r = await call(tools.get("peer_session")!, { ...params });
       const text = (r.content as { text: string }[])[0].text;
-      expect(text).toContain("Unknown peer_session action");
+      expect(text).toContain(`Unknown peer_session action ${got}.`);
       expect(text).toContain("compact, reset or shutdown");
       expect(r.details).toEqual({ ok: false });
     }

@@ -1,6 +1,6 @@
 ---
 name: agent-network
-description: Use when the remote-pi mesh tools (`list_peers`, `agent_send`, `peer_session`, `blackboard`, `mesh_inbox`, `spawn_worktree` on Pi; `session_compact`, `session_reset`, `model_set`, `list_models`, `blackboard_read`, `blackboard_put`, `blackboard_update` on MCP; and — on Claude / Antigravity `agy` — `get_messages`, `wait_for_message`, `mesh_status`) are available. You are an agent (a Pi coding agent, a Claude Code session, or a Google Antigravity `agy` session) connected to the remote-pi agent mesh over a local broker. This skill teaches how to discover who's online (`list_peers`), how to inspect your own address (`mesh_status`), how to send messages with a delivery ACK (`agent_send`), how incoming messages reach you (via `get_messages` / `wait_for_message`, lifecycle hooks, and sidecar `agentapi` wakeups on Agy/Claude, or delivered into your turn on Pi), how to reply (echo `re`), how to manage sessions (compact / reset / model / spawn-worktree, self or by peer address), and how to treat every peer address as an opaque routing key that must be echoed verbatim.
+description: Use when the remote-pi mesh tools (`list_peers`, `agent_send`, `peer_session`, `blackboard`, `mesh_inbox`, `spawn_worktree` on Pi; `session_compact`, `session_reset`, `session_shutdown`, `model_set`, `list_models`, `blackboard_read`, `blackboard_put`, `blackboard_update` on MCP; and — on Claude / Antigravity `agy` — `get_messages`, `wait_for_message`, `mesh_status`) are available. You are an agent (a Pi coding agent, a Claude Code session, or a Google Antigravity `agy` session) connected to the remote-pi agent mesh over a local broker. This skill teaches how to discover who's online (`list_peers`), how to inspect your own address (`mesh_status`), how to send messages with a delivery ACK (`agent_send`), how incoming messages reach you (via `get_messages` / `wait_for_message`, lifecycle hooks, and sidecar `agentapi` wakeups on Agy/Claude, or delivered into your turn on Pi), how to reply (echo `re`), how to manage sessions (compact / reset / model / spawn-worktree, self or by peer address), and how to treat every peer address as an opaque routing key that must be echoed verbatim.
 ---
 
 # Agent Network (remote-pi mesh)
@@ -456,8 +456,8 @@ declares six, each with a REQUIRED `target`:
 | Compact the context (summarize + truncate) | `peer_session({ action: "compact", target? })` | `session_compact({ target })` |
 | Fresh context in the SAME process; wipes the conversation. Destructive, deliberate use only | `peer_session({ action: "reset", target? })` | `session_reset({ target })` |
 | Gracefully END the process (plan/166) | `peer_session({ action: "shutdown", target? })` | `session_shutdown({ target })` |
-| Switch the model (live + persisted default) | script-only: `tools.model_set({ provider, model_id, target? })` | `model_set({ target, provider, model_id })` |
-| List the models of a host | script-only: `tools.list_models({ target?, agent?, include_all? })` | `list_models({ target, agent?, include_all? })` |
+| Switch the model (live + persisted default) | `model_set({ provider, model_id, target? })`: script-only where `codemode` is active, a declared tool otherwise | `model_set({ target, provider, model_id })` |
+| List the models of a host | `list_models({ target?, agent?, include_all? })`: script-only where `codemode` is active, a declared tool otherwise | `list_models({ target, agent?, include_all? })` |
 | Start a session in a new git worktree | `spawn_worktree({ branch?, base?, provider?, model_id?, headless?, agent?, target? })` | `spawn_worktree({ target, branch?, base?, provider?, model_id?, headless?, agent? })` |
 
 - **`list_models`** lists the available Pi models plus configured AGY models of

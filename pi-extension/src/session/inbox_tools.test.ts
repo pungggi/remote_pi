@@ -275,9 +275,15 @@ describe("mesh_inbox: the one declared tool", () => {
   test("a missing or unknown action is refused before the inbox is touched", async () => {
     const h = harness();
     waiting(h, "m-1", "only");
-    for (const params of [{}, { action: "read" }, { action: "PEEK" }, { id: "m-1" }]) {
-      const { text, details } = await run(h, "mesh_inbox", params);
+    for (const [params, got] of [
+      [{}, "(missing)"],
+      [{ action: "read" }, '"read"'],
+      [{ action: "PEEK" }, '"PEEK"'],
+      [{ id: "m-1" }, "(missing)"],
+    ] as const) {
+      const { text, details } = await run(h, "mesh_inbox", { ...params });
       expect(text).toContain('"action" is required and must be "peek" or "take"');
+      expect(text).toContain(`; got ${got}.`);
       expect(details).toEqual({ taken: false });
     }
     expect(h.controller.waiting()?.count).toBe(1);

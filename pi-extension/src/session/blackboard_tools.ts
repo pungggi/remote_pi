@@ -429,7 +429,7 @@ export function registerBlackboardTools(pi: ExtensionAPI, deps: BlackboardToolDe
       if (!group) {
         return fail(
           `Rejected: invalid blackboard arguments. "action" is required and must be one of ` +
-          `${BLACKBOARD_TOOL_ACTIONS.join(", ")}; got ${JSON.stringify(action) ?? "(missing)"}.`,
+          `${BLACKBOARD_TOOL_ACTIONS.join(", ")}; got ${action === undefined ? "(missing)" : JSON.stringify(action)}.`,
         );
       }
       const accepted = ACTION_FIELDS[group];
