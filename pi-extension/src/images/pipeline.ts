@@ -466,14 +466,12 @@ export function registerShowImageTool(pi: ExtensionAPI, deps: ImagePipelineDeps)
       path: {
         type: "string",
         description:
-          "Path to an image file in the repo, relative to the session cwd (or absolute). " +
-          "Supported: JPEG, PNG, WebP, GIF. Hard cap 4 MiB.",
+          "Image path in the repo, relative to the session cwd (or absolute). " +
+          "JPEG, PNG, WebP or GIF; hard cap 4 MiB.",
       },
       caption: {
         type: "string",
-        description:
-          "Optional caption shown as a subtitle under the image bubble. " +
-          "The repo path is used as the full-screen viewer title.",
+        description: "Optional subtitle under the image; the path is the viewer title.",
       },
     },
     required: ["path"],
@@ -483,14 +481,11 @@ export function registerShowImageTool(pi: ExtensionAPI, deps: ImagePipelineDeps)
     name: "show_image",
     label: "Show image to user",
     description:
-      "Display an image file from the repo to the user on their paired mobile app " +
-      "(opens a full-screen viewer with pinch-zoom). Use when the user asks to " +
-      "see/show an image, or when you want to present a chart, screenshot, or " +
-      "diagram. The image bytes go directly to the app out-of-band; this tool " +
-      "returns only metadata (path, mime, dimensions, size) — never the image " +
-      "data — so it does not bloat the model context.",
+      "Show an image file from the repo to the user on their paired phone (full-screen viewer). " +
+      "Use it when the user asks to see an image, chart, screenshot or diagram. Returns metadata " +
+      "only (path, mime, dimensions, size); the bytes go to the app, never into the model context.",
     promptSnippet:
-      "show_image({path, caption?}): display an image file from disk to the user on their phone (full-screen viewer). Returns metadata only.",
+      "show_image({path, caption?}): show an image file (JPEG/PNG/WebP/GIF, up to 4 MiB) on the user's phone. Returns metadata only.",
     parameters: ShowImageParams,
     execute: async (_toolCallId, params) =>
       handleShowImage(params as { path: string; caption?: string }, deps),
@@ -960,33 +955,25 @@ export function registerShowFileTool(pi: ExtensionAPI, deps: ImagePipelineDeps):
       path: {
         type: "string",
         description:
-          "Path to a file in the repo, relative to the session cwd (or absolute). " +
-          "Markdown (.md/.markdown), plain text or code (.txt/.json/.yaml/.dart/.ts/.py/...), " +
-          "PDF (.pdf), HTML (.html/.htm), Mermaid (.mmd/.mermaid), bass TAB (.json with format " +
-          "bass-tab-v1 — auto-detected), or any binary file .jwlibrary/.zip/.apk/.docx/... — " +
-          "auto-detected as a save/share-only card. " +
-          "Size caps: 1 MiB for text/markdown/html/mermaid/tab, 20 MiB for PDF, 50 MiB for binaries.",
+          "File path in the repo, relative to the session cwd (or absolute). Size caps: " +
+          "1 MiB text/markdown/html/mermaid/tab, 20 MiB PDF, 50 MiB binaries.",
       },
       caption: {
         type: "string",
-        description:
-          "Optional subtitle shown under the bubble. The repo path is used as the viewer title.",
+        description: "Optional subtitle under the bubble; the path is the viewer title.",
       },
       kind: {
         type: "string",
         enum: ["markdown", "text", "pdf", "html", "mermaid", "tab", "file"],
         description:
-          "Override auto-detection and force this viewer kind. kind=tab presents a JSON file " +
-          "as a bass TAB sheet (bass-tab-v1 only; auto-detected without kind= anyway). Use kind=file for " +
-          "binary files (archives, .jwlibrary backups, office docs): no preview, the " +
-          "user gets a card with Save/Share to pull the raw bytes to their phone.",
+          "Force the viewer kind instead of detecting it from the extension: file for a binary " +
+          "(archives, .jwlibrary backups, office documents), tab for bass-tab-v1 JSON only.",
       },
       allowNetwork: {
         type: "boolean",
         description:
-          "HTML+JS only (kind=html). Default false: JavaScript runs but ALL network is blocked " +
-          "(remote <script>/<img>/css, fetch, XHR, websockets) — a safe sandbox. Set true to allow " +
-          "remote resources for trusted content. Ignored for non-html kinds.",
+          "HTML only. Default false: JavaScript runs but all network is blocked. true allows " +
+          "remote resources for trusted content. Ignored for other kinds.",
       },
     },
     required: ["path"],
@@ -996,27 +983,16 @@ export function registerShowFileTool(pi: ExtensionAPI, deps: ImagePipelineDeps):
     name: "show_file",
     label: "Show file to user",
     description:
-      "Display a document file from the repo to the user on their paired mobile app — " +
-      "Markdown, plain text/code, PDF, HTML (with JavaScript), a Mermaid diagram, or a bass " +
-      "TAB transcription (bass-tab-v1 JSON is auto-detected and rendered as a TAB sheet with " +
-      "pan/zoom), each opening " +
-      "a full-screen viewer. Binary files (.jwlibrary, .zip, .apk, office docs, ...) render a " +
-      "save/share-only card: kind is auto-detected from the extension, or force it with kind=file. " +
-      "Use when the user asks to see/read/open/send a file that is not an " +
-      "image (use show_image for images). To present a bass TAB transcription to the user, just " +
-      "show_file the .json — it renders as an interactive TAB sheet. Only METADATA is broadcast " +
-      "(kind, name, mime, size); " +
-      "the app downloads the bytes on demand when the user opens/saves/shares the file, so " +
-      "large files work. Returns only metadata (kind, path, mime, size) — never the content — " +
-      "so it does not bloat the model context. For HTML, JavaScript always runs; network is " +
-      "blocked unless you pass allowNetwork:true. Mermaid renders offline from a bundled renderer.",
+      "Show a document from the repo to the user on their paired phone (full-screen viewer). " +
+      "Kind by extension unless `kind` is given: markdown (.md), text or code " +
+      "(.txt/.json/.yaml/.ts/.py/...), PDF (.pdf), HTML (.html/.htm; JavaScript runs), Mermaid " +
+      "(.mmd/.mermaid; renders offline from a bundled renderer), bass TAB (bass-tab-v1 .json; an " +
+      "interactive TAB sheet), or file for any other binary (.jwlibrary/.zip/.apk/.docx...; a " +
+      "save/share-only card). Returns metadata only (kind, path, mime, size), never the content; " +
+      "the phone downloads the bytes on demand when the user opens, saves or shares it. " +
+      "Use show_image for images.",
     promptSnippet:
-      "show_file({path, caption?, kind?, allowNetwork?}): display a Markdown/text/PDF/HTML/Mermaid file " +
-      "or a bass TAB transcription (bass-tab-v1 JSON) from disk to the user on their phone (full-screen viewer; " +
-      "bytes download on demand). HTML runs JS; " +
-      "network blocked unless allowNetwork. Mermaid (.mmd) renders offline. TAB JSON renders as an interactive " +
-      "bass TAB sheet. Binary files (kind=file: " +
-      ".jwlibrary, .zip, .docx, ...) show a save/share card. Returns metadata only.",
+      "show_file({path, caption?, kind?, allowNetwork?}): show a Markdown/text/code, PDF, HTML, Mermaid or bass TAB file on the user's phone (full-screen viewer; bytes download on demand). HTML runs JS with the network blocked unless allowNetwork. Other binaries (kind=file) get a save/share card. Returns metadata only.",
     parameters: ShowFileParams,
     execute: async (_toolCallId, params) =>
       handleShowFile(params as {

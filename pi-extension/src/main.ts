@@ -5660,7 +5660,7 @@ function _deliverMeshMessageToAgent(
   joinedOwner?: MeshDeliveryController | null,
 ): void {
   // Plan/182 — a `seen` receipt answers one of our sends: the recipient's
-  // agent read it early with `mesh_inbox_take`. It is not a content reply.
+  // agent read it early with `mesh_inbox({ action: "take" })`. It is not a content reply.
   // Record it and stop, before delegation tracking (plan/180) and delivery:
   // a receipt never starts a turn and never settles a delegation.
   const seenId = seenReceiptId(env.body);
@@ -6451,7 +6451,7 @@ export async function _spawnWorktreeSession(opts: {
         message: data.started === false
           ? `Headless worker already running in ${wt.entry.path} (${wt.message}) — peer "${address}" in list_peers.`
           : `Spawned headless worker (no terminal): peer "${address}" appears in list_peers shortly. ` +
-            `Send it a task with agent_send; end it with session_shutdown. ` +
+            `Send it a task with agent_send; end it with peer_session({ action: "shutdown", target }). ` +
             `While alive the supervisor auto-restarts it on crash (resuming its session). (${wt.message})`,
       };
     } catch (e) {

@@ -108,6 +108,40 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
 
+### Changed
+
+- **Smaller tool surface for Pi sessions (pi-extension)**. The sixteen tools
+  the extension declared cost about 4,640 schema tokens on every request.
+  Eight declared tools now do the same work for about 3,070 (measured on Pi
+  1.10.0 with `pnpm exec tsx scripts/tool-surface-tokens.ts`).
+  - **Merged**: `peer_session({ action: "compact" | "reset" | "shutdown" })`
+    replaces `session_compact`, `session_reset` and `session_shutdown`;
+    `blackboard({ action: "read" | "put" | "claim" | "release" | "done" |
+    "reopen" | "remove" })` replaces `blackboard_read`, `blackboard_put` and
+    `blackboard_update`; `mesh_inbox({ action: "peek" | "take" })` replaces
+    `mesh_inbox_peek` and `mesh_inbox_take`. The five state changes became
+    top-level `action` values because `blackboard_update` already used a
+    field named `action`.
+  - **Script-only**: where the `codemode` tool is active, `list_models` and
+    `model_set` are reachable from the `codemode` tool only
+    (`await tools.list_models(...)`). A session without an active `codemode`
+    tool (daemon children start `pi -ne`) keeps declaring both, so no session
+    loses them; the extension re-registers them at `session_start`.
+  - **Old names stay for one release** as script-only aliases, for example
+    `tools.session_shutdown({ target })`, so existing prompts keep working.
+    The inbox notice and the `agent-network` skill name the new tools.
+  - **Removed**: `agent_request`, deprecated since plan/25 and called once in
+    30 days. `agent_send` plus the inbox of a later turn replaces it.
+  - **Shorter**: the descriptions of `show_file` and `show_image`. Their size
+    caps and kinds are unchanged.
+  - **Unchanged**: the wire protocol, the `$rp_control` ops, the MCP tool
+    names (Claude, AGY), `agent_send`, `spawn_worktree` and `list_peers`.
+  - **Pi version**: the saving needs Pi 0.99 or newer, where `exposure` was
+    introduced. An older Pi ignores the field and declares all eighteen
+    tools, old and new names.
+  - **Guard**: `src/tool_surface.test.ts` fails when the declared schema
+    passes 3,200 tokens.
+
 ## [0.10.18] - 2026-12-17
 
 Release of the extension only (`pi-extension`). The app keeps its own

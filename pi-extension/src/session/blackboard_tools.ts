@@ -194,8 +194,6 @@ export const BLACKBOARD_TOOL_METADATA = {
       `returns one full entry. Otherwise lists at most ${READ_MAX_ENTRIES} entries ` +
       `with ${READ_PREVIEW_CHARS}-character previews. Use \`sinceRevision\` to poll ` +
       "cheaply for changes after a known board revision.",
-    promptSnippet:
-      "blackboard_read({key?, sinceRevision?, state?, topic?}): reads one full entry (with key) or lists up to 30 shared project entries (160-char previews).",
     fields: {
       key: "Optional entry key. When given, returns that one full entry instead of a list.",
       sinceRevision:
@@ -213,8 +211,6 @@ export const BLACKBOARD_TOOL_METADATA = {
       "for optimistic concurrency; omit it for last-write-wins. Limits: " +
       `${MAX_ENTRIES_PER_BOARD} entries per board, ${MAX_TEXT_LENGTH} chars of text, ` +
       `${MAX_TOPIC_LENGTH} chars of topic. Never store credentials.`,
-    promptSnippet:
-      "blackboard_put({key, text, topic?, expectedVersion?}): creates or updates a shared project blackboard entry (one fact per entry; no credentials).",
     fields: {
       key: `Readable entry key (1-${MAX_KEY_LENGTH} chars: a-z, 0-9, ., _, -).`,
       text: `Entry text (1-${MAX_TEXT_LENGTH} chars). One fact or task per entry.`,
@@ -231,8 +227,6 @@ export const BLACKBOARD_TOOL_METADATA = {
       "assignee and state=claimed; refused if another address holds it), `release` " +
       "(state=open), `done` (state=done), `reopen` (state=open), or `remove` " +
       "(allowed to the author of the entry, and to anyone once done).",
-    promptSnippet:
-      "blackboard_update({key, action}): claim | release | done | reopen | remove a shared project blackboard entry.",
     fields: {
       key: "Key of the existing entry to update.",
       action:
@@ -331,15 +325,130 @@ export function createBlackboardToolHandlers(deps: BlackboardToolDeps): Blackboa
   };
 }
 
+/** State changes of the `blackboard` tool: the five actions the former `blackboard_update` took. */
+const STATE_ACTIONS = [
+  "claim", "release", "done", "reopen", "remove",
+] as const satisfies readonly BlackboardAction[];
+
+/** Every `action` the `blackboard` tool takes: `read`, `put`, then a state change. */
+export const BLACKBOARD_TOOL_ACTIONS = ["read", "put", ...STATE_ACTIONS] as const;
+export type BlackboardToolAction = (typeof BLACKBOARD_TOOL_ACTIONS)[number];
+
+type BlackboardActionGroup = "read" | "put" | "update";
+
+/** The fields each group accepts next to `action` itself. */
+const ACTION_FIELDS: Record<BlackboardActionGroup, readonly string[]> = {
+  read: ["key", "sinceRevision", "state", "topic"],
+  put: ["key", "text", "topic", "expectedVersion"],
+  update: ["key"],
+};
+
+type BlackboardDetails = ReadDetails | PutDetails | UpdateDetails;
+
+/** Which handler runs an `action`: `read`, `put`, or `update` for a state change. Null for any other value. */
+function actionGroup(action: unknown): BlackboardActionGroup | null {
+  if (action === "read" || action === "put") return action;
+  return typeof action === "string" && (STATE_ACTIONS as readonly string[]).includes(action)
+    ? "update"
+    : null;
+}
+
 /**
- * Plan/184 — Shared project blackboard tools for Pi sessions:
- *   - `blackboard_read`
- *   - `blackboard_put`
- *   - `blackboard_update`
+ * Plan/184 — Shared project blackboard tools for Pi sessions.
+ *
+ * One tool is declared to the model: `blackboard({ action, ... })` with `action`
+ * being `read`, `put`, or one of the five state changes. The three names it
+ * replaced (`blackboard_read`, `blackboard_put`, `blackboard_update`) stay
+ * registered as script-only aliases for one release (`exposure: "codemode"`,
+ * called as `tools.blackboard_read(...)`), so existing prompts keep working
+ * at no prompt cost. MCP peers keep the three separate tools
+ * (`mesh_server.ts`); both surfaces share the handlers below.
  */
 export function registerBlackboardTools(pi: ExtensionAPI, deps: BlackboardToolDeps): void {
   const meta = BLACKBOARD_TOOL_METADATA;
   const handlers = createBlackboardToolHandlers(deps);
+
+  // ── blackboard (the declared tool) ─────────────────────────────────────────
+  pi.registerTool<never, BlackboardDetails>({
+    name: "blackboard",
+    label: "Blackboard",
+    description:
+      "Shared project blackboard for notes and tasks: plain JSON, one board per repository, shared " +
+      "across its worktrees. `read` returns one full entry by `key`, or up to 30 entries as " +
+      "160-character previews. `put` creates an entry (version 1) or replaces its text " +
+      "(version + 1). `claim`, `release`, `done`, `reopen` and `remove` change an entry's state: " +
+      "`claim` makes you its assignee and is refused while another address holds it; `remove` is " +
+      "allowed to the author, and to anyone once the entry is done. At most 200 entries per board. " +
+      "Never store credentials.",
+    promptSnippet:
+      "blackboard({action: read|put|claim|release|done|reopen|remove, key?, text?, topic?, expectedVersion?, sinceRevision?, state?}): shared per-repo notes and tasks. put needs key + text; a state change needs key. One fact per entry; no credentials.",
+    parameters: jsonSchema({
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [...BLACKBOARD_TOOL_ACTIONS],
+          description:
+            "read: one entry by key, or a list. put: create or replace an entry (key + text). " +
+            "claim (you become its assignee), release or reopen (back to open), done, remove: change " +
+            "an entry's state (key).",
+        },
+        key: { type: "string", description: meta.put.fields.key },
+        text: { type: "string", description: meta.put.fields.text },
+        topic: {
+          type: "string",
+          description:
+            "put: optional label up to 64 chars (an empty string clears it). read: only entries with " +
+            "this exact topic.",
+        },
+        expectedVersion: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "put only. Refuses the write unless the entry's current version is this one.",
+        },
+        sinceRevision: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "read only. Only entries changed after this board revision (cheap polling).",
+        },
+        state: {
+          type: "string",
+          enum: ["open", "claimed", "done"],
+          description: "read only. Lists only entries in this state.",
+        },
+      },
+      required: ["action"],
+    }),
+    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      const { action, ...rest } = (params ?? {}) as { action?: unknown } & Record<string, unknown>;
+      const fail = (error: string) =>
+        textResult(error, { ok: false, error } satisfies ReadDetails & PutDetails & UpdateDetails);
+      const group = actionGroup(action);
+      if (!group) {
+        return fail(
+          `Rejected: invalid blackboard arguments. "action" is required and must be one of ` +
+          `${BLACKBOARD_TOOL_ACTIONS.join(", ")}; got ${JSON.stringify(action) ?? "(missing)"}.`,
+        );
+      }
+      const accepted = ACTION_FIELDS[group];
+      const foreign = findForeignKeys(rest, accepted);
+      if (foreign.length > 0) {
+        return fail(
+          `Rejected: invalid blackboard arguments for action "${action}". Accepted fields: ${accepted.join(", ")}. ` +
+          `Foreign fields detected: ${foreign.join(", ")}.`,
+        );
+      }
+      if (group === "put" && (rest["key"] === undefined || rest["text"] === undefined)) {
+        return fail(
+          "Rejected: invalid blackboard arguments. action \"put\" requires the fields \"key\" and \"text\".",
+        );
+      }
+      if (group === "update") return handlers.update({ key: rest["key"], action }, ctx);
+      return handlers[group](rest, ctx);
+    },
+  });
 
   const ReadParams = jsonSchema({
     type: "object",
@@ -405,30 +514,42 @@ export function registerBlackboardTools(pi: ExtensionAPI, deps: BlackboardToolDe
     required: ["key", "action"],
   });
 
+  // ── old names: script-only aliases of `blackboard` (one release) ───────────
+  // No promptSnippet on purpose: a session that still declares one of these
+  // (its transcript recorded the name before the merge) should not also
+  // spend a line of the system prompt on it.
   pi.registerTool<never, ReadDetails>({
     name: meta.read.name,
     label: meta.read.label,
-    description: meta.read.description,
-    promptSnippet: meta.read.promptSnippet,
+    description:
+      "Deprecated alias of blackboard({ action: \"read\" }). It reads one full entry by key, or " +
+      "lists up to 30 entries as 160-character previews; same fields, same result. " +
+      "Kept for one release so existing prompts keep working.",
     parameters: ReadParams,
+    exposure: "codemode",
     execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => handlers.read(params, ctx),
   });
 
   pi.registerTool<never, PutDetails>({
     name: meta.put.name,
     label: meta.put.label,
-    description: meta.put.description,
-    promptSnippet: meta.put.promptSnippet,
+    description:
+      "Deprecated alias of blackboard({ action: \"put\" }). It creates an entry or replaces its " +
+      "text; same fields, same result. Kept for one release so existing prompts keep working.",
     parameters: PutParams,
+    exposure: "codemode",
     execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => handlers.put(params, ctx),
   });
 
   pi.registerTool<never, UpdateDetails>({
     name: meta.update.name,
     label: meta.update.label,
-    description: meta.update.description,
-    promptSnippet: meta.update.promptSnippet,
+    description:
+      "Deprecated alias of blackboard({ action: <claim|release|done|reopen|remove>, key }). It " +
+      "changes an entry's state; same fields, same result. Kept for one release so existing " +
+      "prompts keep working.",
     parameters: UpdateParams,
+    exposure: "codemode",
     execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => handlers.update(params, ctx),
   });
 }

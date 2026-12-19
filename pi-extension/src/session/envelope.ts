@@ -71,7 +71,7 @@ export const SEEN_RECEIPT_KEY = "$rp_seen";
 /**
  * Plan/182 — the message id a `seen` receipt answers, or null when `body`
  * is not a receipt. The recipient's agent read that message early with
- * `mesh_inbox_take`.
+ * `mesh_inbox({ action: "take" })`.
  *
  * A receipt is an ordinary envelope with `{ $rp_seen: <message id> }` and
  * `re: null`. `re` stays unused so that a peer on an older build, which

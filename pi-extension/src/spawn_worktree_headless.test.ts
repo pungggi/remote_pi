@@ -75,7 +75,7 @@ describe("plan/167 _spawnWorktreeSession — headless branch", () => {
     expect(r.message).toContain("headless worker");
     expect(r.message).toContain(`${WT_PATH}@remote_pi_agents`);
     expect(r.message).toContain("agent_send");
-    expect(r.message).toContain("session_shutdown");
+    expect(r.message).toContain('peer_session({ action: "shutdown"');
     expect(r.path).toBe(WT_PATH);
     expect(r.branch).toBe(WT_BRANCH);
   });

@@ -13,9 +13,9 @@ export const INBOX_NOTICE_CUSTOM_TYPE = "remote-pi:inbox-notice";
 export const NOTICE_PREVIEW_CHARS = 100;
 /** Entry lines the inbox notice shows before it says "and N more". */
 export const NOTICE_MAX_LINES = 3;
-/** Preview length in `mesh_inbox_peek` output: enough to decide. */
+/** Preview length in the output of `mesh_inbox({ action: "peek" })`: enough to decide. */
 export const PEEK_PREVIEW_CHARS = 160;
-/** Entries `mesh_inbox_peek` prints with a preview. The rest are only counted. */
+/** Entries a `mesh_inbox` peek prints with a preview. The rest are only counted. */
 export const PEEK_MAX_ITEMS = 20;
 
 /** Read-only view of one waiting envelope. `preview` is empty when the caller did not ask for it. */
@@ -70,10 +70,10 @@ export function formatAge(ms: number): string {
 /** One sentence about receipts for own sends, or nothing. Starts with a space. */
 function receiptSentence(unseenReceipts: number): string {
   if (unseenReceipts === 1) {
-    return " Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).";
+    return " Seen by its recipient: 1 of your messages (mesh_inbox({ action: \"peek\" }) shows which).";
   }
   if (unseenReceipts > 1) {
-    return ` Seen by their recipients: ${unseenReceipts} of your messages (mesh_inbox_peek shows which).`;
+    return ` Seen by their recipients: ${unseenReceipts} of your messages (mesh_inbox({ action: \"peek\" }) shows which).`;
   }
   return "";
 }
@@ -81,10 +81,10 @@ function receiptSentence(unseenReceipts: number): string {
 /** One sentence about `steered` receipts for own urgent sends, or nothing. Starts with a space. */
 function steeredSentence(unseenSteered: number): string {
   if (unseenSteered === 1) {
-    return " Steered into its recipient: 1 of your urgent messages (mesh_inbox_peek shows which).";
+    return " Steered into its recipient: 1 of your urgent messages (mesh_inbox({ action: \"peek\" }) shows which).";
   }
   if (unseenSteered > 1) {
-    return ` Steered into their recipients: ${unseenSteered} of your urgent messages (mesh_inbox_peek shows which).`;
+    return ` Steered into their recipients: ${unseenSteered} of your urgent messages (mesh_inbox({ action: \"peek\" }) shows which).`;
   }
   return "";
 }
@@ -119,9 +119,9 @@ export function formatInboxNotice(
   if (hidden > 0) lines.push(`- … and ${hidden} more`);
 
   const tail = one
-    ? "Read it now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), or list it with mesh_inbox_peek(). " +
+    ? "Read it now with mesh_inbox({ action: \"take\", id }) (it sends the sender a seen receipt), or list it with mesh_inbox({ action: \"peek\" }). " +
       "Leave it and it is delivered when this turn ends."
-    : "Read one now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), or list them with mesh_inbox_peek(). " +
+    : "Read one now with mesh_inbox({ action: \"take\", id }) (it sends the sender a seen receipt), or list them with mesh_inbox({ action: \"peek\" }). " +
       "Leave them and they are delivered when this turn ends.";
   return [head, ...lines, tail + receiptSentence(unseenReceipts) + steeredSentence(unseenSteered)].join("\n");
 }
@@ -153,7 +153,7 @@ export function inboxNoticeMessage(
 }
 
 /**
- * Text of `mesh_inbox_peek`: waiting messages plus receipts for own sends.
+ * Text of a `mesh_inbox` peek: waiting messages plus receipts for own sends.
  * The first `PEEK_MAX_ITEMS` messages get a preview, the rest are counted, so
  * a full FIFO cannot flood the transcript with one tool result.
  */

@@ -49,15 +49,15 @@ describe("Steered receipts in SeenReceipts & formatting (plan/183)", () => {
     expect(receipts.listSteered()).toEqual([]);
   });
 
-  test("notice and mesh_inbox_peek show steered receipts next to seen receipts", async () => {
+  test("notice and a mesh_inbox peek show steered receipts next to seen receipts", async () => {
     const receipts = new SeenReceipts();
     receipts.record(ID_1, "/w@reader", 1_000);
     receipts.recordSteered(ID_2, "/w@worker", 2_000);
 
     expect(formatReceiptNotice(1, 1)).toBe(
       "[remote-pi inbox] No mesh message is waiting. " +
-        "Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which). " +
-        "Steered into its recipient: 1 of your urgent messages (mesh_inbox_peek shows which).",
+        "Seen by its recipient: 1 of your messages (mesh_inbox({ action: \"peek\" }) shows which). " +
+        "Steered into its recipient: 1 of your urgent messages (mesh_inbox({ action: \"peek\" }) shows which).",
     );
 
     const notice = formatInboxNotice(
@@ -69,7 +69,7 @@ describe("Steered receipts in SeenReceipts & formatting (plan/183)", () => {
       0,
       2,
     );
-    expect(notice).toContain("Steered into their recipients: 2 of your urgent messages (mesh_inbox_peek shows which).");
+    expect(notice).toContain("Steered into their recipients: 2 of your urgent messages (mesh_inbox({ action: \"peek\" }) shows which).");
 
     const peekText = formatPeek([], 0, receipts.list(62_000), receipts.listSteered(62_000));
     expect(peekText).toContain(`- ${ID_1} read by /w@reader`);
@@ -83,7 +83,7 @@ describe("Steered receipts in SeenReceipts & formatting (plan/183)", () => {
     const peer = { send: vi.fn(), name: () => "me", address: () => "/w@me" } as unknown as SessionPeer;
     registerInboxTools(pi, { getController: () => controller, getPeer: () => peer, receipts });
 
-    const res = await tools.get("mesh_inbox_peek")!.execute("tc", {} as never, undefined, undefined, {} as never);
+    const res = await tools.get("mesh_inbox")!.execute("tc", { action: "peek" } as never, undefined, undefined, {} as never);
     const text = (res.content[0] as { text: string }).text;
     expect(text).toContain("Steered receipts for your sends (oldest first):");
     expect(text).toContain(`- ${ID_2} steered into /w@worker`);

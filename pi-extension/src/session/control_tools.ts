@@ -4,15 +4,31 @@
  * Gives mesh agents (Pi) five capabilities that mirror the plan/28 app
  * action vocabulary, each with an optional `target`:
  *
- *   - `session_compact {target?}`   → plan/28 `session_compact` (ctx.compact)
- *   - `session_reset   {target?}`   → plan/28 `session_new` (fresh context,
- *                                     SAME process — "reset" per the
- *                                     2026-11-08 decision)
+ *   - `peer_session {action: compact|reset|shutdown, target?}`
+ *                                  → plan/28 `session_compact`, `session_new`
+ *                                    (fresh context, SAME process — "reset" per
+ *                                    the 2026-11-08 decision) and
+ *                                    `session_shutdown` (plan/166)
  *   - `model_set {provider, model_id, target?}` → plan/28 `model_set`
  *   - `list_models {target?}`       → plan/28 `list_models`
  *   - `spawn_worktree {branch?, base?, provider?, model_id?, target?}`
  *                                  → plan/108 `createWorktree` + `pi` in a
  *                                    visible terminal (auto-joins the mesh)
+ *
+ * Prompt surface: only `peer_session` and `spawn_worktree` are declared to
+ * the model. `model_set` and `list_models` (rarely called) and the three old
+ * names `session_compact` / `session_reset` / `session_shutdown` (kept for
+ * one release so existing prompts keep working) have `exposure: "codemode"`:
+ * a script calls them as `tools.<name>(...)`, and Pi does not spend prompt
+ * tokens on them (see scripts/tool-surface-tokens.ts).
+ *
+ * A script exists only where the `codemode` tool is active. Daemon sessions
+ * start Pi with `-ne` (no extensions, so no codemode) and a user may not
+ * have enabled it, so `list_models` and `model_set` are declared there as
+ * before: `scriptsCanCallTools()` is read at `session_start`, after Pi
+ * restored the tool loadout, and `registerSessionControlTools` runs again
+ * with `{ modelToolsScriptOnly: false }`. Declaring is the safe direction:
+ * it costs prompt tokens and never a capability.
  *
  * `target` omitted → LOCAL execution against the calling agent's own
  * session, through the exact `_dispatchSessionAction` the mobile app path
@@ -27,7 +43,7 @@
  * typebox in the thin entry's static graph.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolExposure } from "@earendil-works/pi-coding-agent";
 import type {
   AgentKind,
   ModelTier,
@@ -365,101 +381,183 @@ function _resolveTarget(
   return { target: t };
 }
 
-export function registerSessionControlTools(pi: ExtensionAPI, deps: SessionControlDeps): void {
+export type PeerSessionAction = "compact" | "reset" | "shutdown";
+
+/** What each `peer_session` action maps to: the `$rp_control` op for a remote target and the plan/28 message for a local dispatch. */
+export const PEER_SESSION_ACTIONS = {
+  compact: {
+    op: "session_compact",
+    local: (id: string): SessionActionMessage => ({ type: "session_compact", id }),
+  },
+  reset: {
+    op: "session_new",
+    local: (id: string): SessionActionMessage => ({ type: "session_new", id }),
+  },
+  shutdown: {
+    op: "session_shutdown",
+    local: (id: string): SessionActionMessage => ({ type: "session_shutdown", id, defer_if_busy: true }),
+  },
+} as const satisfies Record<
+  PeerSessionAction,
+  { op: RpControlOp; local: (id: string) => SessionActionMessage }
+>;
+
+/** The names the three actions had before `peer_session` merged them
+ *  (`session_compact`, `session_reset`, `session_shutdown`). Registered as
+ *  script-only aliases for one release, so a prompt that still names one
+ *  works where scripts can run, at no prompt cost. */
+export const PEER_SESSION_ALIASES = [
+  {
+    name: "session_compact",
+    label: "Session Compact",
+    action: "compact",
+    summary: "compacts (summarizes and truncates) the context",
+  },
+  {
+    name: "session_reset",
+    label: "Session Reset",
+    action: "reset",
+    summary: "gives a session a fresh context in the same process (wipes the conversation)",
+  },
+  {
+    name: "session_shutdown",
+    label: "Session Shutdown",
+    action: "shutdown",
+    summary: "ends a session's process once its current turn settles",
+  },
+] as const satisfies ReadonlyArray<{
+  name: string;
+  label: string;
+  action: PeerSessionAction;
+  summary: string;
+}>;
+
+/** Runs one `peer_session` action: a remote target gets a `$rp_control`
+ *  envelope, no target runs the plan/28 message through the app's own
+ *  dispatch. Never throws; a refused or failed call is a failed outcome. */
+async function runPeerSession(
+  deps: SessionControlDeps,
+  action: PeerSessionAction,
+  target: string | undefined,
+): Promise<LocalOutcome> {
+  const spec = PEER_SESSION_ACTIONS[action];
+  if (!spec) {
+    return { text: `Unknown peer_session action ${JSON.stringify(action) ?? "(missing)"}. Use compact, reset or shutdown.`, ok: false };
+  }
+  const peer = deps.getPeer();
+  const t = _resolveTarget(peer, target);
+  if (t && "error" in t) return { text: t.error, ok: false };
+  const out =
+    t && "target" in t
+      ? await _remoteControl(peer!, t.target, { op: spec.op })
+      : _formatLocalReply(await deps.dispatchLocal(spec.local(newControlId())));
+  return { text: out.text, ok: out.ok };
+}
+
+export interface SessionControlToolOptions {
+  /**
+   * Register `list_models` and `model_set` for codemode scripts only
+   * (`exposure: "codemode"`), so the model is not offered them. Default
+   * `true`. Pass `false` where no script can reach them (the session has no
+   * active `codemode` tool): they are then declared to the model as before.
+   */
+  modelToolsScriptOnly?: boolean;
+}
+
+/**
+ * Whether a codemode script can call tools in this session: the `codemode`
+ * tool is active. Pi restores the tool loadout (transcript, `defaultTools`,
+ * `--tools`) before it emits `session_start`, so the answer is final only
+ * there. False when the host does not report its active tools.
+ */
+export function scriptsCanCallTools(pi: ExtensionAPI): boolean {
+  try {
+    return pi.getActiveTools().includes("codemode");
+  } catch {
+    return false;
+  }
+}
+
+export function registerSessionControlTools(
+  pi: ExtensionAPI,
+  deps: SessionControlDeps,
+  options: SessionControlToolOptions = {},
+): void {
   const TargetParam = {
     type: "string",
     description: TARGET_DESC,
   } as const;
+  const modelToolExposure: ToolExposure | undefined = options.modelToolsScriptOnly === false
+    ? undefined
+    : "codemode";
 
-  // ── session_compact ────────────────────────────────────────────────────────
+  // ── peer_session (compact / reset / shutdown) ──────────────────────────────
   pi.registerTool<never, { ok: boolean }>({
-    name: "session_compact",
-    label: "Session Compact",
+    name: "peer_session",
+    label: "Peer Session",
     description:
-      "Compact (summarize + truncate) a session's context — your own when `target` is " +
-      "omitted, or another agent's by address. Useful when a session's context is nearly " +
-      "full or before handing it a large new task. The peer's extension executes the same " +
-      "code path the mobile app uses; effects stream back through normal channels.",
+      "Compact, reset or shut down a Pi session, your own or a peer's by `target`. `compact` " +
+      "summarizes and truncates the context; use it when a session is nearly full or before a " +
+      "large new task. `reset` gives a FRESH context in the SAME process (wipes the " +
+      "conversation, keeps the terminal); prefer it over spawn_worktree when the agent should " +
+      "continue in place. `shutdown` ends the process gracefully: the reply goes out first, the " +
+      "exit waits for the current turn to settle; uncommitted work stays in the worktree and the " +
+      "terminal remains. Use it on finished workers; prefer reset to keep the process alive. " +
+      "Resetting or shutting down YOUR OWN session mid-turn discards the conversation you are " +
+      "in: do it only at a deliberate boundary (a milestone, an idle worker).",
     promptSnippet:
-      "session_compact({target?}): compact context of self (no target) or a peer (address verbatim).",
+      "peer_session({action, target?}): compact (summarize the context), reset (fresh context, same process; destructive) or shutdown (end the process once its turn settles) on your own session (no target) or a peer's (address verbatim).",
     parameters: jsonSchema({
       type: "object",
-      properties: { target: TargetParam },
+      properties: {
+        action: {
+          type: "string",
+          enum: ["compact", "reset", "shutdown"],
+          description:
+            "compact: summarize the context. reset: fresh context, same process. " +
+            "shutdown: end the process once its current turn settles.",
+        },
+        target: TargetParam,
+      },
+      required: ["action"],
     }),
     execute: async (_id, params) => {
-      const { target } = params as { target?: string };
-      const peer = deps.getPeer();
-      const t = _resolveTarget(peer, target);
-      if (t && "error" in t) return { content: [{ type: "text", text: t.error }], details: { ok: false } };
-      const out = t && "target" in t
-        ? await _remoteControl(peer!, t.target, { op: "session_compact" })
-        : _formatLocalReply(await deps.dispatchLocal({ type: "session_compact", id: newControlId() }));
+      const { action, target } = params as { action: PeerSessionAction; target?: string };
+      const out = await runPeerSession(deps, action, target);
       return { content: [{ type: "text", text: out.text }], details: { ok: out.ok } };
     },
   });
 
-  // ── session_reset ──────────────────────────────────────────────────────────
-  pi.registerTool<never, { ok: boolean }>({
-    name: "session_reset",
-    label: "Session Reset",
-    description:
-      "Reset a session to a FRESH context in the SAME process (the mobile app's 'New " +
-      "session' action): wipes the conversation, keeps the terminal/process. `target` " +
-      "omitted = your own session; an address = another agent's. Prefer this over " +
-      "spawn_worktree when the agent should continue in place with a clean slate. " +
-      "Resetting YOUR OWN session mid-turn discards the conversation you are in — use " +
-      "it deliberately (e.g. at a milestone boundary, or on an idle worker).",
-    promptSnippet:
-      "session_reset({target?}): fresh context, same process, self or peer. Destructive to the conversation — deliberate use only.",
-    parameters: jsonSchema({
-      type: "object",
-      properties: { target: TargetParam },
-    }),
-    execute: async (_id, params) => {
-      const { target } = params as { target?: string };
-      const peer = deps.getPeer();
-      const t = _resolveTarget(peer, target);
-      if (t && "error" in t) return { content: [{ type: "text", text: t.error }], details: { ok: false } };
-      const out = t && "target" in t
-        ? await _remoteControl(peer!, t.target, { op: "session_new" })
-        : _formatLocalReply(await deps.dispatchLocal({ type: "session_new", id: newControlId() }));
-      return { content: [{ type: "text", text: out.text }], details: { ok: out.ok } };
-    },
+  // ── old names: script-only aliases of peer_session (one release) ───────────
+  const AliasParams = jsonSchema({
+    type: "object",
+    properties: { target: TargetParam },
   });
+  for (const alias of PEER_SESSION_ALIASES) {
+    pi.registerTool<never, { ok: boolean }>({
+      name: alias.name,
+      label: alias.label,
+      // Said in its own words, not only as an alias: a session whose transcript
+      // still declares this name sees no other text for it.
+      description:
+        `Deprecated alias of peer_session({ action: "${alias.action}", target }). It ${alias.summary} ` +
+        "on your own session (no target) or a peer's; same fields, same result. " +
+        "Kept for one release so existing prompts keep working.",
+      parameters: AliasParams,
+      exposure: "codemode",
+      execute: async (_id, params) => {
+        const { target } = params as { target?: string };
+        const out = await runPeerSession(deps, alias.action, target);
+        return { content: [{ type: "text", text: out.text }], details: { ok: out.ok } };
+      },
+    });
+  }
 
-  // ── session_shutdown ───────────────────────────────────────────────────────
-  pi.registerTool<never, { ok: boolean }>({
-    name: "session_shutdown",
-    label: "Session Shutdown",
-    description:
-      "Gracefully END a pi session's process — your own when `target` is omitted, " +
-      "or another agent's by address. Graceful: the reply goes out first, then the " +
-      "shutdown defers until the session's current turn settles — a busy session " +
-      "accepts it and exits when its turn finishes. Uncommitted work stays in the " +
-      "worktree; the visible terminal remains (exited pi). Use on workers that " +
-      "finished their task; prefer session_reset to keep the process alive.",
-    promptSnippet:
-      "session_shutdown({target?}): gracefully end a session's process — self or peer. Deferred until the current turn settles.",
-    parameters: jsonSchema({
-      type: "object",
-      properties: { target: TargetParam },
-    }),
-    execute: async (_id, params) => {
-      const { target } = params as { target?: string };
-      const peer = deps.getPeer();
-      const t = _resolveTarget(peer, target);
-      if (t && "error" in t) return { content: [{ type: "text", text: t.error }], details: { ok: false } };
-      const out = t && "target" in t
-        ? await _remoteControl(peer!, t.target, { op: "session_shutdown" })
-        : _formatLocalReply(await deps.dispatchLocal({ type: "session_shutdown", id: newControlId(), defer_if_busy: true }));
-      return { content: [{ type: "text", text: out.text }], details: { ok: out.ok } };
-    },
-  });
-
-  // ── model_set ──────────────────────────────────────────────────────────────
+  // ── model_set (script-only where scripts run: tools.model_set in codemode) ──
   pi.registerTool<never, { ok: boolean }>({
     name: "model_set",
     label: "Model Set",
+    exposure: modelToolExposure,
     description:
       "Switch the model of a session — your own when `target` is omitted, or another " +
       "agent's by address. Use list_models first to see what is available (each peer " +
@@ -500,10 +598,11 @@ export function registerSessionControlTools(pi: ExtensionAPI, deps: SessionContr
     },
   });
 
-  // ── list_models ────────────────────────────────────────────────────────────
+  // ── list_models (script-only where scripts run: tools.list_models in codemode) ──
   pi.registerTool<never, { ok: boolean }>({
     name: "list_models",
     label: "List Models",
+    exposure: modelToolExposure,
     description:
       "List the models available to a session — your own host when `target` is " +
       "omitted, or a REMOTE peer's host by address (peers on other machines may " +
@@ -588,7 +687,8 @@ export function registerSessionControlTools(pi: ExtensionAPI, deps: SessionContr
           type: "boolean",
           description:
             "Spawn an invisible transient worker (`pi --mode rpc` under the Piper supervisor) " +
-            "instead of a visible terminal. Requires the supervisor; end the worker with session_shutdown.",
+            "instead of a visible terminal. Requires the supervisor; end the worker with " +
+            "peer_session({ action: \"shutdown\", target }).",
         },
         agent: AGENT_PARAM,
         target: TargetParam,

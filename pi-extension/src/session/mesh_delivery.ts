@@ -180,7 +180,7 @@ export class MeshDeliveryController {
 
   /**
    * Plan/182 — read-only view of the FIFO, oldest first, for the inbox
-   * notice and `mesh_inbox_peek`. `null` when nothing waits, so the context
+   * notice and a `mesh_inbox` peek. `null` when nothing waits, so the context
    * hook can return without allocating. Only the first `limit` entries pay
    * for a preview: a flood must not be stringified on every model call.
    */

@@ -400,109 +400,12 @@ describe("list_peers tool", () => {
   });
 });
 
-describe("agent_request tool (deprecated, still functional)", () => {
-  test("legacy: calls SessionPeer.request → returns reply.body via details", async () => {
+describe("tool surface", () => {
+  test("registers agent_send and list_peers only: agent_request is gone", () => {
     const { pi, tools } = makeMockPi();
-    const peer = makeMockPeer();
-    registerAgentTools(pi, () => peer);
-    const tool = tools.get("agent_request")!;
-
-    const result = await tool.execute(
-      TOOL_CALL_ID,
-      { to: "backend", body: { q: "?" } },
-      undefined, undefined, {} as never,
-    );
-
-    expect(peer.request).toHaveBeenCalledWith("backend", { q: "?" }, 30_000);
-    expect(result.details).toEqual({ ok: true, text: "pong" });
-  });
-
-  test("custom timeout_ms is honored", async () => {
-    const { pi, tools } = makeMockPi();
-    const peer = makeMockPeer();
-    registerAgentTools(pi, () => peer);
-    const tool = tools.get("agent_request")!;
-
-    await tool.execute(
-      TOOL_CALL_ID,
-      { to: "backend", body: { q: "?" }, timeout_ms: 5_000 },
-      undefined, undefined, {} as never,
-    );
-    expect(peer.request).toHaveBeenCalledWith("backend", { q: "?" }, 5_000);
-  });
-
-  test("not in a session → structured error", async () => {
-    const { pi, tools } = makeMockPi();
-    registerAgentTools(pi, () => null);
-    const tool = tools.get("agent_request")!;
-
-    const result = await tool.execute(
-      TOOL_CALL_ID,
-      { to: "backend", body: "x" },
-      undefined, undefined, {} as never,
-    );
-    expect(result.details).toMatchObject({
-      error: expect.stringContaining("Not in a session"),
-    });
-  });
-
-  test("SessionPeer.request throws (timeout) → structured error", async () => {
-    const { pi, tools } = makeMockPi();
-    const peer = makeMockPeer({
-      request: vi.fn().mockRejectedValue(new Error("request to backend timed out after 5000ms")),
-    });
-    registerAgentTools(pi, () => peer);
-    const tool = tools.get("agent_request")!;
-
-    const result = await tool.execute(
-      TOOL_CALL_ID,
-      { to: "backend", body: { q: "?" }, timeout_ms: 5_000 },
-      undefined, undefined, {} as never,
-    );
-    expect(result.details).toMatchObject({
-      error: expect.stringContaining("timed out"),
-    });
-  });
-
-  test("MeshTransportError exposes the named reason in structured error and content", async () => {
-    const correlationId = "01976000-0000-7000-8000-000000000000";
-    const { pi, tools } = makeMockPi();
-    const peer = makeMockPeer({
-      request: vi.fn().mockRejectedValue(
-        new MeshTransportError("not_authorized", correlationId),
-      ),
-    });
-    registerAgentTools(pi, () => peer);
-    const tool = tools.get("agent_request")!;
-
-    const result = await tool.execute(
-      TOOL_CALL_ID,
-      { to: "backend", body: { q: "?" } },
-      undefined, undefined, {} as never,
-    );
-    const text = (result.content[0] as { type: "text"; text: string }).text;
-
-    expect(result.details).toEqual({
-      error: "transport_error: not_authorized",
-    });
-    expect(text).toContain("transport_error: not_authorized");
-  });
-
-  test("self-request refused early → request not called", async () => {
-    const { pi, tools } = makeMockPi();
-    const peer = makeMockPeer({ name: "orq" });
-    registerAgentTools(pi, () => peer);
-    const tool = tools.get("agent_request")!;
-
-    const result = await tool.execute(
-      TOOL_CALL_ID,
-      { to: "orq", body: { x: 1 } },
-      undefined, undefined, {} as never,
-    );
-
-    expect(peer.request).not.toHaveBeenCalled();
-    expect(result.details).toMatchObject({
-      error: expect.stringContaining("cannot agent_request to yourself"),
-    });
+    registerAgentTools(pi, () => makeMockPeer());
+    expect([...tools.keys()].sort()).toEqual(["agent_send", "list_peers"]);
+    expect(tools.get("agent_send")!.description).not.toContain("agent_request");
+    expect(tools.get("list_peers")!.description).not.toContain("agent_request");
   });
 });
