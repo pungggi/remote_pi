@@ -298,11 +298,11 @@ describe("interrupt with priority — extension integration (plan/183)", () => {
     };
     expect(ctxResult.messages.at(-1)?.content).toBe(
       "[remote-pi inbox] No mesh message is waiting. " +
-        "Steered into its recipient: 1 of your urgent messages (mesh_inbox_peek shows which).",
+        "Steered into its recipient: 1 of your urgent messages (mesh_inbox({ action: \"peek\" }) shows which).",
     );
 
     ext.meshNode = { send: vi.fn(), peer: () => ({ send: vi.fn() }) } as never;
-    const peekRes = await h.tool("mesh_inbox_peek").execute("tc", {}, undefined, undefined, {} as never) as {
+    const peekRes = await h.tool("mesh_inbox").execute("tc", { action: "peek" }, undefined, undefined, {} as never) as {
       content: Array<{ text: string }>;
     };
     expect(peekRes.content[0]?.text).toContain("Steered receipts for your sends (oldest first):");

@@ -16,7 +16,6 @@ import type { DelegationTracker } from "./delegations.js";
 
 export const NOT_IN_SESSION = "Not in a session. Run /remote-pi join first";
 const ACK_TIMEOUT_MS = 5_000;
-const LEGACY_REQUEST_TIMEOUT_MS = 30_000;
 const LIST_PEERS_TIMEOUT_MS = 2_000;
 
 interface SendInput {
@@ -24,12 +23,6 @@ interface SendInput {
   body: unknown;
   re?: string;
   interrupt?: boolean;
-}
-
-interface RequestInput {
-  to: string;
-  body: unknown;
-  timeout_ms?: number;
 }
 
 type SendStatus = "received" | "busy" | "denied" | "timeout" | "sent" | "refused";
@@ -59,10 +52,11 @@ interface SendDetails {
  *                        For unicast targets the broker auto-replies with
  *                        `received | busy | denied`. For broadcast/multicast
  *                        the tool is fire-and-forget (status `sent`).
- *   - `agent_request`  — **deprecated**. Still works (send + block on reply
- *                        via `re` correlation) but the LLM should migrate
- *                        to the event-driven send+inbox pattern. Each call
- *                        emits a one-shot warning to stderr.
+ *   - `list_peers`      — the current peer inventory, as opaque addresses.
+ *
+ * `agent_request` (send + block on the reply) was removed: deprecated since
+ * plan/25 and called once in 30 days. Nothing replaces it. Use `agent_send`
+ * and read the reply from the inbox of a later turn.
  *
  * Reply pattern (new world): when you receive a message you want to answer,
  * send back another envelope with `re=<original-id>`. The original sender
@@ -104,24 +98,6 @@ export function registerAgentTools(
     required: ["to", "body"],
   });
 
-  const RequestParams = jsonSchema({
-    type: "object",
-    properties: {
-      to: {
-        type: "string",
-        description: "Recipient agent name. Must be a single peer (not broadcast).",
-      },
-      body: {
-        description: "Free-form JSON payload to send.",
-      },
-      timeout_ms: {
-        type: "number",
-        description: "Optional override of the default 30s reply timeout. Per-request.",
-      },
-    },
-    required: ["to", "body"],
-  });
-
   pi.registerTool<never, SendDetails>({
     name: "agent_send",
     label: "Agent Send",
@@ -131,7 +107,7 @@ export function registerAgentTools(
       "is mid-turn still receives the message, so you never need to retry. It " +
       "is handed to the peer's inbox; a busy Pi peer reads it when its current " +
       "turn ends (plan/182 and later: it is told that messages wait and may " +
-      "read one early with `mesh_inbox_take`). Returns one of: `received` " +
+      "read one early with `mesh_inbox({ action: \"take\" })`). Returns one of: `received` " +
       "(handed to the peer's inbox; this does not mean it was read), `denied` (no " +
       "broker confirmed the address; cross-PC this is final only after a " +
       "short grace, and `details.answers` names who denied), `timeout` (no ACK in 5s — peer offline / transport error), " +
@@ -260,8 +236,8 @@ export function registerAgentTools(
     description:
       "Returns the current peer inventory in this session as ADDRESSES of the " +
       "form `<cwd>@<name>` (cross-PC peers prefixed `<pc>:`). An address is an " +
-      "opaque routing key — pass it to `agent_send`/`agent_request` VERBATIM, " +
-      "never build one by hand. Use BEFORE sending whenever you're unsure who's " +
+      "opaque routing key — pass it to `agent_send` (or as a tool `target`) " +
+      "VERBATIM, never build one by hand. Use BEFORE sending whenever you're unsure who's " +
       "available, or after a `peer_joined` / `peer_left` notification to refresh " +
       "your mental model. Resolves in milliseconds — a metadata query to the " +
       "broker, not a turn of another agent.",
@@ -304,70 +280,6 @@ export function registerAgentTools(
         return {
           content: [{ type: "text", text: `list_peers failed: ${msg}` }],
           details: { peers: [] },
-        };
-      }
-    },
-  });
-
-  pi.registerTool<never, unknown>({
-    name: "agent_request",
-    label: "Agent Request (deprecated)",
-    description:
-      "DEPRECATED — prefer `agent_send` + observing your inbox for the " +
-      "reply (correlated by `re=<your-send-id>`). This tool still works: " +
-      "it sends a message and synchronously blocks until the peer replies " +
-      "or the timeout fires. Default 30s. Will be removed in a future " +
-      "release; migrate to the event-driven pattern in the agent-network skill.",
-    promptSnippet:
-      "agent_request({to, body, timeout_ms?}): DEPRECATED synchronous request/reply (blocks current turn). Prefer agent_send + inbox observation.",
-    parameters: RequestParams,
-    execute: async (_toolCallId, params) => {
-      const peer = getSessionPeer();
-      if (!peer) {
-        return {
-          content: [{ type: "text", text: NOT_IN_SESSION }],
-          details: { error: NOT_IN_SESSION },
-        };
-      }
-      const { to, body, timeout_ms } = params as RequestInput;
-      if (to === peer.address() || to === peer.name()) {
-        const msg = `Refused: cannot agent_request to yourself ("${to}"). Just do the work directly.`;
-        return {
-          content: [{ type: "text", text: msg }],
-          details: { error: msg },
-        };
-      }
-      const timeout = typeof timeout_ms === "number" && timeout_ms > 0
-        ? timeout_ms
-        : LEGACY_REQUEST_TIMEOUT_MS;
-      const trackToken = delegations
-        ? delegations.beginSend({ to, body, source: "agent_request" })
-        : null;
-      try {
-        const reply = await peer.request(to, withoutInterruptKey(body), timeout);
-        if (trackToken && delegations) {
-          delegations.settleSend(trackToken, {
-            ok: true,
-            id: reply.re ?? reply.id,
-            status: "completed",
-            replyBody: reply.body,
-          });
-        }
-        const text = typeof reply.body === "string"
-          ? reply.body
-          : JSON.stringify(reply.body);
-        return {
-          content: [{ type: "text", text }],
-          details: reply.body,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (trackToken && delegations) {
-          delegations.settleSend(trackToken, { ok: false, status: "error", error: msg });
-        }
-        return {
-          content: [{ type: "text", text: `Request failed: ${msg}` }],
-          details: { error: msg },
         };
       }
     },

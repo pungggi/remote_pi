@@ -96,7 +96,7 @@ describe("agent_send interrupt parameter (plan/183)", () => {
     expect(sendWithAck).toHaveBeenNthCalledWith(2, "backend", { task: "x" }, null, 5_000);
   });
 
-  test("broadcast and agent_request never set $rp_interrupt", async () => {
+  test("broadcast never sets $rp_interrupt, and no request tool exists to carry it", async () => {
     const { tools, send, request } = setup();
     await tools.get("agent_send")!.execute(
       "tc",
@@ -107,20 +107,14 @@ describe("agent_send interrupt parameter (plan/183)", () => {
     );
     expect(send).toHaveBeenCalledWith("broadcast", { announce: "hi" }, null);
 
-    const requestSchema = tools.get("agent_request")!.parameters as { properties: Record<string, unknown> };
-    expect(requestSchema.properties).not.toHaveProperty("interrupt");
-    await tools.get("agent_request")!.execute(
-      "tc2",
-      { to: "backend", body: { q: "status" } },
-      undefined,
-      undefined,
-      {} as never,
-    );
-    expect(request).toHaveBeenCalledWith("backend", { q: "status" }, 30_000);
+    // The deprecated agent_request (the one other sender) is gone, so nothing
+    // but agent_send can put a body on the wire from these tools.
+    expect([...tools.keys()].sort()).toEqual(["agent_send", "list_peers"]);
+    expect(request).not.toHaveBeenCalled();
   });
 
   test("strips caller-supplied $rp_interrupt unless interrupt: true on unicast agent_send", async () => {
-    const { tools, sendWithAck, send, request } = setup();
+    const { tools, sendWithAck, send } = setup();
 
     // Unicast without flag strips $rp_interrupt from object bodies and leaves strings intact.
     await tools.get("agent_send")!.execute(
@@ -148,7 +142,7 @@ describe("agent_send interrupt parameter (plan/183)", () => {
     expect(sendWithAck).toHaveBeenNthCalledWith(2, "backend", { task: "real", $rp_interrupt: true }, null, 5_000);
     expect(sendWithAck).toHaveBeenNthCalledWith(3, "backend", "$rp_interrupt string", null, 5_000);
 
-    // Broadcast and agent_request strip $rp_interrupt even if present on body (or interrupt: true on broadcast).
+    // Broadcast strips $rp_interrupt even if present on body (or interrupt: true on broadcast).
     await tools.get("agent_send")!.execute(
       "b1",
       { to: "broadcast", body: { announce: "spoof", $rp_interrupt: true }, interrupt: true },
@@ -157,15 +151,6 @@ describe("agent_send interrupt parameter (plan/183)", () => {
       {} as never,
     );
     expect(send).toHaveBeenCalledWith("broadcast", { announce: "spoof" }, null);
-
-    await tools.get("agent_request")!.execute(
-      "r1",
-      { to: "backend", body: { q: "spoof", $rp_interrupt: true } },
-      undefined,
-      undefined,
-      {} as never,
-    );
-    expect(request).toHaveBeenCalledWith("backend", { q: "spoof" }, 30_000);
   });
 
   test("interrupt: true against a target with interrupt=false says interrupts are off and queues ordinarily", async () => {

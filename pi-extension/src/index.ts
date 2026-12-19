@@ -55,7 +55,11 @@ import {
   type InboxNoticeMessage,
 } from "./session/inbox_text.js";
 import { cliVersionLine, isVersionFlag } from "./version.js";
-import { registerSessionControlTools } from "./session/control_tools.js";
+import {
+  registerSessionControlTools,
+  scriptsCanCallTools,
+  type SessionControlDeps,
+} from "./session/control_tools.js";
 import { ensureGlobalDirs, skillsDir } from "./session/global_config.js";
 import { effectiveAutoStartRelay, loadLocalConfig, localConfigExists } from "./session/local_config.js";
 import { isPiSubagentChildProcess } from "./session/pi_subagent.js";
@@ -468,33 +472,47 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
 
   pi.on("resources_discover", () => ({ skillPaths: [skillsDir()] }));
 
-  // Plano 20: agent_send + agent_request tools so the LLM can drive the
-  // session network natively. Getter captures `ext.meshNode` live so the
-  // tool always sees the current state. The tool module is thin (plain JSON
-  // Schema literals + type-only imports — no typebox), so it stays static.
+  // Plano 20: agent_send + list_peers tools so the LLM can drive the session
+  // network natively (agent_request was removed: see session/tools.ts). Getter
+  // captures `ext.meshNode` live so the tool always sees the current state.
+  // The tool module is thin (plain JSON Schema literals + type-only imports
+  // — no typebox), so it stays static.
   // Plan/180: pass ext.delegations so outgoing sends are tracked in-memory
   // for the statusline indicator and Mesh Inspector dialog.
   registerAgentTools(pi, () => ext.meshNode?.peer() ?? null, ext.delegations);
-  // Plan/182 — early read for a busy agent: `mesh_inbox_peek` / `mesh_inbox_take`.
+  // Plan/182 — early read for a busy agent: `mesh_inbox` (peek / take).
   registerInboxTools(pi, {
     getController: () => ext.meshDelivery.find(pi),
     getPeer: () => ext.meshNode?.peer() ?? null,
     receipts: ext.seenReceipts,
   });
-  // Plan/184 — project blackboard: `blackboard_read` / `blackboard_put` / `blackboard_update`.
+  // Plan/184 — project blackboard: one `blackboard` tool (read / put / state change).
   registerBlackboardTools(pi, {
     getCwd: () => ext.lastCtx?.cwd ?? process.cwd(),
     getAddress: () => ext.meshNode?.peer()?.address() ?? null,
   });
 
-  // Plan/161 — session-control tools (compact / reset / model / spawn),
+  // Plan/161 — session-control tools (`peer_session` for compact / reset /
+  //  shutdown, script-only `model_set` / `list_models`, `spawn_worktree`),
   //  local (self) + remote (peer target via $rp_control envelopes).
   //  dispatchLocal/spawnWorktreeLocal trampoline into the lazy runtime so
   //  the thin entry's static graph stays light (plan/143).
-  registerSessionControlTools(pi, {
+  const sessionControlDeps: SessionControlDeps = {
     getPeer: () => ext.meshNode?.peer() ?? null,
     dispatchLocal: (msg) => getMain().then((m) => m._runSessionAction(msg)),
     spawnWorktreeLocal: (opts) => getMain().then((m) => m._spawnWorktreeSession(opts)),
+  };
+  registerSessionControlTools(pi, sessionControlDeps);
+  // `list_models` / `model_set` are registered for codemode scripts only. A
+  // session where no script can run (daemon children start `pi -ne`, and a
+  // user may not have enabled codemode) could not call them at all, so there
+  // they are declared as before. Pi restores the tool loadout before
+  // `session_start`; only then is it known whether `codemode` is active.
+  // Re-registering the same names replaces their definitions (Pi's supported
+  // way to change a tool's exposure).
+  pi.on("session_start", () => {
+    if (scriptsCanCallTools(pi)) return;
+    registerSessionControlTools(pi, sessionControlDeps, { modelToolsScriptOnly: false });
   });
 
   // Inject the two cross-cutting concerns the image pipeline needs from the

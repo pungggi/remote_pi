@@ -75,8 +75,8 @@ describe("formatInboxNotice", () => {
     expect(text).toBe(
       `[remote-pi inbox] 1 mesh message is waiting behind this turn (for 4 min), not delivered yet.\n` +
         `- /work/repo@worker (id=${ID}): "Can you check the build?"\n` +
-        "Read it now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), " +
-        "or list it with mesh_inbox_peek(). Leave it and it is delivered when this turn ends.",
+        "Read it now with mesh_inbox({ action: \"take\", id }) (it sends the sender a seen receipt), " +
+        "or list it with mesh_inbox({ action: \"peek\" }). Leave it and it is delivered when this turn ends.",
     );
   });
 
@@ -90,7 +90,7 @@ describe("formatInboxNotice", () => {
     );
     expect(text.split("\n")[1]).toBe(`- /work/repo@worker (id=${ID}): "Can you check the build?"`);
     expect(text.split("\n")[2]).toBe('- /work/repo@worker (id=id-b): "done" (reply)');
-    expect(text).toContain("or list them with mesh_inbox_peek(). Leave them and they are delivered when this turn ends.");
+    expect(text).toContain("or list them with mesh_inbox({ action: \"peek\" }). Leave them and they are delivered when this turn ends.");
     expect(text).not.toContain("Seen by");
   });
 
@@ -107,11 +107,11 @@ describe("formatInboxNotice", () => {
   test("adds a one-line summary of unread receipts, singular and plural", () => {
     const one = formatInboxNotice(snapshot([item()]), 1);
     expect(one.endsWith(
-      ". Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
+      ". Seen by its recipient: 1 of your messages (mesh_inbox({ action: \"peek\" }) shows which).",
     )).toBe(true);
     const three = formatInboxNotice(snapshot([item()]), 3);
     expect(three.endsWith(
-      ". Seen by their recipients: 3 of your messages (mesh_inbox_peek shows which).",
+      ". Seen by their recipients: 3 of your messages (mesh_inbox({ action: \"peek\" }) shows which).",
     )).toBe(true);
     expect(formatInboxNotice(snapshot([item()]), 0)).not.toContain("Seen by");
   });
@@ -120,10 +120,10 @@ describe("formatInboxNotice", () => {
 describe("formatReceiptNotice", () => {
   test("is one line for a sender whose inbox is empty", () => {
     expect(formatReceiptNotice(1)).toBe(
-      "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
+      "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox({ action: \"peek\" }) shows which).",
     );
     expect(formatReceiptNotice(2)).toBe(
-      "[remote-pi inbox] No mesh message is waiting. Seen by their recipients: 2 of your messages (mesh_inbox_peek shows which).",
+      "[remote-pi inbox] No mesh message is waiting. Seen by their recipients: 2 of your messages (mesh_inbox({ action: \"peek\" }) shows which).",
     );
   });
 

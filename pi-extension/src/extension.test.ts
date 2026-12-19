@@ -1434,8 +1434,8 @@ describe("agent-network mesh delivery", () => {
         "[remote-pi inbox] 2 mesh messages are waiting behind this turn (oldest for 3 min), not delivered yet.",
         `- /work/repo@worker (id=${N1}): "Can you check the build?"`,
         `- /work/repo@reviewer (id=${N2}): "done" (reply)`,
-        "Read one now with mesh_inbox_take({ id }) (it sends the sender a seen receipt), or list them with " +
-          "mesh_inbox_peek(). Leave them and they are delivered when this turn ends.",
+        "Read one now with mesh_inbox({ action: \"take\", id }) (it sends the sender a seen receipt), " +
+          "or list them with mesh_inbox({ action: \"peek\" }). Leave them and they are delivered when this turn ends.",
       ]);
 
       // Context only: nothing was appended to the transcript while busy.
@@ -1463,7 +1463,7 @@ describe("agent-network mesh delivery", () => {
       ext.seenReceipts.record(N1, "/work/repo/reviewer", Date.now());
       expect(notices(a)).toHaveLength(2);
       expect(lastNotice(a)).toBe(
-        "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox_peek shows which).",
+        "[remote-pi inbox] No mesh message is waiting. Seen by its recipient: 1 of your messages (mesh_inbox({ action: \"peek\" }) shows which).",
       );
       expect(ext.seenReceipts.unreadCount()).toBe(2);
       expect(notices(a)).toHaveLength(2);
@@ -9567,5 +9567,92 @@ describe("frame trace lifecycle & auto-listener drops (issue #144 review L2/L3)"
       expect(log).toContain("frame-drop reason=undecodable (not-json)");
       expect(log).toContain("frame-drop reason=policy");
     });
+  });
+});
+
+// ── tool surface wiring: model tools follow the session's ability to run scripts ──
+
+describe("tool surface wiring (session_start)", () => {
+  type RegTool = { name: string; exposure?: string };
+
+  /** A `pi` that keeps the last definition per tool name, like Pi does, and
+   *  collects every handler per event. `activeTools` null = a host that
+   *  cannot report its active tools. */
+  function surfacePi(activeTools: readonly string[] | null) {
+    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+    const tools = new Map<string, RegTool>();
+    const pi = {
+      on(e: string, h: (event: unknown, ctx: unknown) => unknown) {
+        handlers.set(e, [...(handlers.get(e) ?? []), h]);
+      },
+      events: { emit: () => undefined, on: () => () => undefined },
+      registerCommand: () => undefined,
+      registerTool: (t: RegTool) => { tools.set(t.name, t); },
+      registerShortcut: () => undefined,
+      registerFlag: () => undefined, getFlag: () => undefined,
+      registerMessageRenderer: () => undefined,
+      sendMessage: vi.fn(), sendUserMessage: () => undefined,
+      ...(activeTools === null ? {} : { getActiveTools: () => [...activeTools] }),
+    } as unknown as ExtensionAPI;
+    (extension as ExtensionFactory)(pi);
+    return {
+      tools,
+      exposureOf: (name: string) => tools.get(name)?.exposure ?? "direct",
+      async start() {
+        for (const h of handlers.get("session_start") ?? []) {
+          await h({ type: "session_start", reason: "startup" }, {} as never);
+        }
+      },
+    };
+  }
+
+  const EXPECTED_NAMES = [
+    "agent_send", "list_peers", "spawn_worktree", "show_file", "show_image",       // declared
+    "peer_session", "blackboard", "mesh_inbox",                                     // declared
+    "list_models", "model_set",                                                     // model tools
+    "session_compact", "session_reset", "session_shutdown",                         // aliases
+    "blackboard_read", "blackboard_put", "blackboard_update", "mesh_inbox_peek", "mesh_inbox_take",
+  ];
+
+  test("registered with the model tools and the aliases script-only", () => {
+    const h = surfacePi(["read", "bash", "edit", "write", "codemode"]);
+    expect([...h.tools.keys()].sort()).toEqual([...EXPECTED_NAMES].sort());
+    for (const name of ["list_models", "model_set", "session_shutdown", "blackboard_put", "mesh_inbox_take"]) {
+      expect(h.exposureOf(name), name).toBe("codemode");
+    }
+    for (const name of ["agent_send", "list_peers", "spawn_worktree", "show_file", "show_image", "peer_session", "blackboard", "mesh_inbox"]) {
+      expect(h.exposureOf(name), name).toBe("direct");
+    }
+  });
+
+  test("session_start with codemode active leaves the model tools script-only", async () => {
+    const h = surfacePi(["read", "bash", "edit", "write", "codemode"]);
+    await h.start();
+    expect(h.exposureOf("list_models")).toBe("codemode");
+    expect(h.exposureOf("model_set")).toBe("codemode");
+  });
+
+  test("session_start without codemode declares the model tools, and nothing else changes", async () => {
+    const h = surfacePi(["read", "bash", "edit", "write"]);
+    await h.start();
+    expect(h.exposureOf("list_models")).toBe("direct");
+    expect(h.exposureOf("model_set")).toBe("direct");
+    // The aliases stay script-only: a session without scripts never ran them,
+    // and declaring eight old names next to the merged tools would cost more
+    // than the merge saves.
+    for (const name of ["session_shutdown", "session_reset", "session_compact", "blackboard_read", "blackboard_put", "blackboard_update", "mesh_inbox_peek", "mesh_inbox_take"]) {
+      expect(h.exposureOf(name), name).toBe("codemode");
+    }
+    expect(h.exposureOf("peer_session")).toBe("direct");
+    // Re-registering replaces; it never adds a second tool of the same name.
+    expect([...h.tools.keys()].sort()).toEqual([...EXPECTED_NAMES].sort());
+  });
+
+  test("a host that cannot report its active tools gets the model tools declared", async () => {
+    const h = surfacePi(null);
+    expect(h.exposureOf("list_models")).toBe("codemode");
+    await h.start();
+    expect(h.exposureOf("list_models")).toBe("direct");
+    expect(h.exposureOf("model_set")).toBe("direct");
   });
 });

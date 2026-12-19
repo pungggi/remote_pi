@@ -80,16 +80,58 @@ both:
 
 Several Pi instances running side-by-side in different terminals can discover
 each other and exchange messages. Each instance is a peer in a named
-*session*. The LLM uses:
+*session*.
+
+The LLM uses these tools:
 
 - `list_peers` — discover current peer routing addresses
 - `agent_send` — unicast waits for the broker delivery ACK; broadcast is
   fire-and-forget
+- `mesh_inbox` — peek at the messages waiting behind the current turn, or read
+  one of them early
+- `peer_session` — compact, reset or shut down a session (yours or a peer's)
+- `blackboard` — shared notes and tasks for one repository
+- `spawn_worktree` — start a fresh Pi session in a new git worktree
+- `show_image`, `show_file` — show an image or a document on the paired phone
 
-The legacy Pi-only `agent_request` tool is deprecated because it blocks while
-waiting for another agent's content reply. Use `agent_send`, continue the
-current turn, and receive any later reply through the inbox/turn flow with
-`re` correlating it to the original message id.
+**Why so few:** every declared tool costs prompt tokens on every request.
+Eight declared tools replace the sixteen of earlier releases, which cuts
+their schema from about 4,640 to about 3,070 tokens (3,600 in a session that
+also declares the two model tools, see below). Three tools now do the work
+of eight:
+
+- `peer_session` replaces `session_compact`, `session_reset` and
+  `session_shutdown`
+- `blackboard` replaces `blackboard_read`, `blackboard_put` and
+  `blackboard_update`
+- `mesh_inbox` replaces `mesh_inbox_peek` and `mesh_inbox_take`
+
+**Script-only tools:** where the `codemode` tool is active, `list_models` and
+`model_set` are not declared. Call them from the `codemode` tool, for example
+`return await tools.list_models({ agent: "agy" })`. A session without an
+active `codemode` tool declares them as ordinary tools instead, so no session
+loses them. Daemon sessions are such a case: they start Pi with `-ne`.
+
+**Old names, for one release:** a `codemode` script may still call
+`tools.session_compact`, `tools.session_reset`, `tools.session_shutdown`,
+`tools.blackboard_read`, `tools.blackboard_put`, `tools.blackboard_update`,
+`tools.mesh_inbox_peek` and `tools.mesh_inbox_take`. They are aliases of the
+merged tools with the same fields, and they go away with the next release. A
+session without `codemode` cannot reach them: write prompts for daemon
+sessions with the new names.
+
+**Removed:** `agent_request`, deprecated since plan/25. It blocked the turn
+while waiting for another agent's reply. Use `agent_send`, continue the
+current turn, and receive the reply through the inbox with `re` correlating
+it to the original message id.
+
+**Pi version:** the smaller surface needs Pi 0.99 or newer, where the
+`exposure` field was introduced (the numbers above were measured on Pi
+1.10.0). On an older Pi the field is ignored and every tool stays declared,
+old and new names alike. MCP peers (Claude, AGY) keep their own tool names;
+the `agent-network` skill lists both.
+
+Measure the current cost with `pnpm exec tsx scripts/tool-surface-tokens.ts`.
 
 `show_image` (plan/114) is a display tool, not a networking one: the LLM
 calls it to push an image file from the repo to the paired mobile app, which
@@ -452,9 +494,8 @@ and routing only, so different PCs may list the same sibling under different
 aliases. The canonical 32-byte Ed25519 Pi public key is the PC's technical
 identity; never use an alias as proof of identity.
 
-`agent_request` remains available only as a deprecated legacy Pi tool. Prefer
-`agent_send`, then handle any later inbox/turn reply whose `re` matches the
-original message id.
+There is no synchronous request tool. Send with `agent_send`, then handle the
+later inbox/turn reply whose `re` matches the original message id.
 
 The wire format is a 5-field envelope `{ from, to, id, re, body }` serialized
 as one JSON line per message. The leader's broker writes an `audit.jsonl`
@@ -703,10 +744,12 @@ release; report a bug if it recurs).
 on both sides. If you self-host behind a VPN, your phone must also be on the
 VPN (Tailscale on iOS/Android works fine).
 
-**`agent_request` keeps timing out.** It is deprecated because it blocks the
-turn while waiting for another agent's content reply. Migrate to `agent_send`;
-a unicast waits only for the delivery ACK, and the receiver can reply later
-with `agent_send` including `re: "<original-id>"` for correlation.
+**An old prompt or skill names a tool that is not there** (`agent_request`,
+`session_shutdown`, `mesh_inbox_take`, `blackboard_put`, ...). The tool was
+merged or removed; see [What it does](#1-agent-network-local-broker-optional-cross-pc-relay).
+Use the new name: `agent_send` with `re` for a reply, `peer_session`,
+`mesh_inbox`, `blackboard`. From a `codemode` script the old names still work
+for one release, except `agent_request`, which is gone.
 
 **Multiple terminals in the same directory.** Supported. They share the same
 agent-network session (UDS broker) and the relay handles each Pi process

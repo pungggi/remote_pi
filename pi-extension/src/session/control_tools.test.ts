@@ -1,5 +1,9 @@
 import { describe, expect, test, vi } from "vitest";
-import { registerSessionControlTools, type SessionControlDeps } from "./control_tools.js";
+import {
+  registerSessionControlTools,
+  scriptsCanCallTools,
+  type SessionControlDeps,
+} from "./control_tools.js";
 import type { ServerMessage } from "../protocol/types.js";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
@@ -506,5 +510,191 @@ describe("plan/181 list_models tiers, UTC windows, and filtered AGY inclusion", 
       { $rp_control: { op: "list_models", agent: "agy", include_all: true } },
       expect.any(Number),
     );
+  });
+});
+
+describe("peer_session: compact / reset / shutdown in one declared tool", () => {
+  /** Answers a local dispatch the way the runtime does, with the action name echoed. */
+  function echoDeps(overrides: Partial<SessionControlDeps> = {}): SessionControlDeps {
+    return makeDeps({
+      dispatchLocal: vi.fn(async (msg: { type: string; id: string }) => ({
+        type: "action_ok", in_reply_to: msg.id, action: msg.type,
+      }) as ServerMessage),
+      ...overrides,
+    });
+  }
+
+  test("compact without target → dispatchLocal session_compact", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = echoDeps();
+    registerSessionControlTools(pi, deps);
+    const r = await call(tools.get("peer_session")!, { action: "compact" });
+    expect(deps.dispatchLocal).toHaveBeenCalledWith(expect.objectContaining({ type: "session_compact" }));
+    expect((r.content as { text: string }[])[0].text).toBe('OK: "session_compact" dispatched. Effects arrive through the normal channels.');
+    expect(r.details).toEqual({ ok: true });
+  });
+
+  test("reset without target → dispatches session_new (fresh context, same process)", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = echoDeps();
+    registerSessionControlTools(pi, deps);
+    const r = await call(tools.get("peer_session")!, { action: "reset" });
+    expect(deps.dispatchLocal).toHaveBeenCalledWith(expect.objectContaining({ type: "session_new" }));
+    expect(r.details).toEqual({ ok: true });
+  });
+
+  test("shutdown without target → dispatches session_shutdown with defer_if_busy (plan/166)", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = echoDeps();
+    registerSessionControlTools(pi, deps);
+    const r = await call(tools.get("peer_session")!, { action: "shutdown" });
+    expect(deps.dispatchLocal).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "session_shutdown", defer_if_busy: true }),
+    );
+    expect((r.content as { text: string }[])[0].text).toContain("Finish your turn");
+    expect(r.details).toEqual({ ok: true });
+  });
+
+  test("each action with a target sends its own $rp_control op", async () => {
+    const { pi, tools } = makeMockPi();
+    const peer = makeMockPeer();
+    const deps = echoDeps({ getPeer: () => peer });
+    registerSessionControlTools(pi, deps);
+    const ops: Record<string, string> = {
+      compact: "session_compact", reset: "session_new", shutdown: "session_shutdown",
+    };
+    for (const [action, op] of Object.entries(ops)) {
+      peer.request.mockClear();
+      const r = await call(tools.get("peer_session")!, { action, target: "pc2:C:\\proj@w1" });
+      expect(peer.request).toHaveBeenCalledWith("pc2:C:\\proj@w1", { $rp_control: { op } }, 30_000);
+      expect(r.details).toEqual({ ok: true });
+    }
+    expect(deps.dispatchLocal).not.toHaveBeenCalled();
+  });
+
+  test("a failed dispatch surfaces as FAILED with ok:false", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = makeDeps({
+      dispatchLocal: vi.fn().mockResolvedValue({
+        type: "action_error", in_reply_to: "x", action: "session_compact", error: "compact unavailable",
+      } as ServerMessage),
+    });
+    registerSessionControlTools(pi, deps);
+    const r = await call(tools.get("peer_session")!, { action: "compact" });
+    expect((r.content as { text: string }[])[0].text).toContain("FAILED");
+    expect(r.details).toEqual({ ok: false });
+  });
+
+  test("an unknown or missing action is refused before anything runs", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = echoDeps();
+    registerSessionControlTools(pi, deps);
+    for (const [params, got] of [
+      [{ action: "explode" }, '"explode"'],
+      [{ action: "COMPACT" }, '"COMPACT"'],
+      [{}, "(missing)"],
+    ] as const) {
+      const r = await call(tools.get("peer_session")!, { ...params });
+      const text = (r.content as { text: string }[])[0].text;
+      expect(text).toContain(`Unknown peer_session action ${got}.`);
+      expect(text).toContain("compact, reset or shutdown");
+      expect(r.details).toEqual({ ok: false });
+    }
+    expect(deps.dispatchLocal).not.toHaveBeenCalled();
+  });
+
+  test("a blank target is refused, never read as local (ai-review #107 r7)", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = echoDeps();
+    registerSessionControlTools(pi, deps);
+    const r = await call(tools.get("peer_session")!, { action: "shutdown", target: "  " });
+    expect((r.content as { text: string }[])[0].text).toContain("target must be a peer address");
+    expect(r.details).toEqual({ ok: false });
+    expect(deps.dispatchLocal).not.toHaveBeenCalled();
+  });
+
+  test("the old names stay as script-only aliases that give the same answer", async () => {
+    const aliases: Record<string, string> = {
+      session_compact: "compact", session_reset: "reset", session_shutdown: "shutdown",
+    };
+    for (const [alias, action] of Object.entries(aliases)) {
+      const local = makeMockPi();
+      registerSessionControlTools(local.pi, echoDeps());
+      const viaAlias = await call(local.tools.get(alias)!, {});
+      const viaTool = await call(local.tools.get("peer_session")!, { action });
+      expect(viaAlias.content).toEqual(viaTool.content);
+      expect(viaAlias.details).toEqual(viaTool.details);
+      expect(local.tools.get(alias)!.exposure).toBe("codemode");
+
+      const remote = makeMockPi();
+      const peer = makeMockPeer();
+      registerSessionControlTools(remote.pi, echoDeps({ getPeer: () => peer }));
+      await call(remote.tools.get(alias)!, { target: "pc2:C:\\proj@w1" });
+      const op = { compact: "session_compact", reset: "session_new", shutdown: "session_shutdown" }[action];
+      expect(peer.request).toHaveBeenCalledWith("pc2:C:\\proj@w1", { $rp_control: { op } }, 30_000);
+    }
+  });
+
+  test("exposure: peer_session and spawn_worktree are declared; the model tools and the aliases are script-only", () => {
+    const { pi, tools } = makeMockPi();
+    registerSessionControlTools(pi, makeDeps());
+    const exposureOf = (name: string) => tools.get(name)!.exposure ?? "direct";
+    expect(exposureOf("peer_session")).toBe("direct");
+    expect(exposureOf("spawn_worktree")).toBe("direct");
+    expect(exposureOf("list_models")).toBe("codemode");
+    expect(exposureOf("model_set")).toBe("codemode");
+    for (const alias of ["session_compact", "session_reset", "session_shutdown"]) {
+      expect(exposureOf(alias)).toBe("codemode");
+    }
+    expect([...tools.keys()].sort()).toEqual([
+      "list_models", "model_set", "peer_session", "session_compact", "session_reset",
+      "session_shutdown", "spawn_worktree",
+    ]);
+  });
+
+  test("the schema asks for exactly one of compact | reset | shutdown", () => {
+    const { pi, tools } = makeMockPi();
+    registerSessionControlTools(pi, makeDeps());
+    const schema = tools.get("peer_session")!.parameters as {
+      properties: { action: { type: string; enum: string[] }; target: { type: string } };
+      required: string[];
+    };
+    expect(schema.properties.action).toMatchObject({ type: "string", enum: ["compact", "reset", "shutdown"] });
+    expect(schema.properties.target.type).toBe("string");
+    expect(schema.required).toEqual(["action"]);
+  });
+});
+
+describe("model tools where no script can reach them", () => {
+  test("scriptsCanCallTools is true only when the codemode tool is active", () => {
+    const withCodemode = { getActiveTools: () => ["read", "bash", "codemode"] } as unknown as ExtensionAPI;
+    const withoutCodemode = { getActiveTools: () => ["read", "bash"] } as unknown as ExtensionAPI;
+    expect(scriptsCanCallTools(withCodemode)).toBe(true);
+    expect(scriptsCanCallTools(withoutCodemode)).toBe(false);
+    // An older host without getActiveTools: unknown means "no scripts", the
+    // direction that declares and so never costs a capability.
+    expect(scriptsCanCallTools({} as unknown as ExtensionAPI)).toBe(false);
+  });
+
+  test("modelToolsScriptOnly:false declares list_models and model_set; the aliases stay script-only", () => {
+    const { pi, tools } = makeMockPi();
+    registerSessionControlTools(pi, makeDeps(), { modelToolsScriptOnly: false });
+    expect(tools.get("list_models")!.exposure).toBeUndefined();
+    expect(tools.get("model_set")!.exposure).toBeUndefined();
+    expect(tools.get("session_shutdown")!.exposure).toBe("codemode");
+    expect(tools.get("peer_session")!.exposure).toBeUndefined();
+    expect(tools.size).toBe(7);
+  });
+
+  test("registering a second time replaces the definitions (the way Pi changes an exposure)", () => {
+    const { pi, tools } = makeMockPi();
+    const deps = makeDeps();
+    registerSessionControlTools(pi, deps);
+    expect(tools.get("list_models")!.exposure).toBe("codemode");
+    registerSessionControlTools(pi, deps, { modelToolsScriptOnly: false });
+    expect(tools.size).toBe(7);
+    expect(tools.get("list_models")!.exposure).toBeUndefined();
+    // The re-registered tool still runs.
+    expect(typeof tools.get("list_models")!.execute).toBe("function");
   });
 });

@@ -1,6 +1,6 @@
 ---
 name: agent-network
-description: Use when the remote-pi mesh tools (`list_peers`, `agent_send`, and — on Claude / Antigravity `agy` — `get_messages`, `wait_for_message`, `mesh_status`, plus the plan/161 session-control tools `session_compact`, `session_reset`, `model_set`, `list_models`, `spawn_worktree`) are available. You are an agent (a Pi coding agent, a Claude Code session, or a Google Antigravity `agy` session) connected to the remote-pi agent mesh over a local broker. This skill teaches how to discover who's online (`list_peers`), how to inspect your own address (`mesh_status`), how to send messages with a delivery ACK (`agent_send`), how incoming messages reach you (via `get_messages` / `wait_for_message`, lifecycle hooks, and sidecar `agentapi` wakeups on Agy/Claude, or delivered into your turn on Pi), how to reply (echo `re`), how to manage sessions (compact / reset / model / spawn-worktree, self or by peer address), and how to treat every peer address as an opaque routing key that must be echoed verbatim.
+description: Use when the remote-pi mesh tools (`list_peers`, `agent_send`, `peer_session`, `blackboard`, `mesh_inbox`, `spawn_worktree` on Pi; `session_compact`, `session_reset`, `session_shutdown`, `model_set`, `list_models`, `blackboard_read`, `blackboard_put`, `blackboard_update` on MCP; and — on Claude / Antigravity `agy` — `get_messages`, `wait_for_message`, `mesh_status`) are available. You are an agent (a Pi coding agent, a Claude Code session, or a Google Antigravity `agy` session) connected to the remote-pi agent mesh over a local broker. This skill teaches how to discover who's online (`list_peers`), how to inspect your own address (`mesh_status`), how to send messages with a delivery ACK (`agent_send`), how incoming messages reach you (via `get_messages` / `wait_for_message`, lifecycle hooks, and sidecar `agentapi` wakeups on Agy/Claude, or delivered into your turn on Pi), how to reply (echo `re`), how to manage sessions (compact / reset / model / spawn-worktree, self or by peer address), and how to treat every peer address as an opaque routing key that must be echoed verbatim.
 ---
 
 # Agent Network (remote-pi mesh)
@@ -13,14 +13,22 @@ send you messages, and you can send messages to them.
 Read this to the end before acting. The protocol is **event-driven**, not
 request/reply. Getting the receive model wrong leaves coordination broken.
 
-**Your tools:** `list_peers`, `agent_send`, the project blackboard set
-(`blackboard_read`, `blackboard_put`, `blackboard_update`), and the
-session-control set (`session_compact`, `session_reset`, `model_set`,
-`list_models`, `spawn_worktree`). On Antigravity (`agy`) and Claude (MCP), you
-also have `get_messages`, `wait_for_message`, and `mesh_status` (a Pi agent
-receives messages directly into its turn instead — see below). On MCP runtimes
-the session-control tools take a REQUIRED `target` address (you have no Pi
-session of your own).
+**Your tools on Pi:** `list_peers`, `agent_send`, `peer_session`,
+`blackboard`, `mesh_inbox`, `spawn_worktree`. Where the `codemode` tool is
+active, `list_models` and `model_set` are script-only: call them inside the
+`codemode` tool, as `await tools.list_models({ ... })` and
+`await tools.model_set({ ... })`. A Pi session without `codemode` (a Piper
+daemon) offers both as ordinary tools.
+
+**Your tools on MCP** (Antigravity `agy` and Claude): `list_peers`,
+`agent_send`, `get_messages`, `wait_for_message`, `mesh_status`, the blackboard
+set (`blackboard_read`, `blackboard_put`, `blackboard_update`), and the
+session-control set (`session_compact`, `session_reset`, `session_shutdown`,
+`model_set`, `list_models`, `spawn_worktree`). On MCP runtimes the
+session-control tools take a REQUIRED `target` address (you have no Pi session
+of your own).
+
+The [tables below](#tool-names-by-runtime) list each tool by runtime.
 
 ---
 
@@ -69,7 +77,7 @@ it.** How a message reaches you depends on your runtime:
 
 - **Pi:** the runtime queues each incoming message and delivers it as a turn
   input when the current turn ends (plan/150), or mid-turn with
-  `mesh_inbox_take` (plan/182). No polling, no `get_messages`. You'll see it
+  `mesh_inbox({ action: "take" })` (plan/182). No polling, no `get_messages`. You'll see it
   prefixed `[agent-network] message from "<peer>" (id=…, re=…)`.
 
 Either way: no busy sleep/poll-loop. Replies to your own sends arrive on a
@@ -157,7 +165,7 @@ inspect the status — it dictates what to do next.**
 
 **Target busy state and queue depth in `received` ACKs (plan/182 PR2):** a `received` ACK still means queued, never "read". When the target publishes presence, the ACK tells you whether it is mid-turn and how many messages are already waiting ahead of yours:
 
-- **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours. [busy=true busy_since=1734000000000 queue=2]` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox_take` (Pi) or `get_messages` (AGY).
+- **Busy target:** `Delivered to "<to>" — peer busy since 4 min, 2 queued ahead of yours. [busy=true busy_since=1734000000000 queue=2]` (or `nothing queued ahead of yours` when `queue` is `0`). Expect a later answer unless the peer reads early with `mesh_inbox({ action: "take" })` (Pi) or `get_messages` (AGY).
 - **Idle target:** `Delivered to "<to>" — peer idle, nothing queued ahead of yours. [busy=false queue=0]` (on MCP without the quotes). The peer can pick it up right away.
 - **Older target or broker (no presence fields):** the generic delivered text plus `(busy state unknown)`, with no bracket. This is never an error; treat it as unknown, not idle.
 - **Raw fields:** every ACK that carries presence ends with `[busy=… busy_since=… queue=… interrupt=…]`, listing only the fields present. `busy_since` is ms epoch; `interrupt` (`true` | `false`) says whether the target accepts priority interrupts (absent means unknown, never off).
@@ -194,7 +202,7 @@ carries no special delivery semantics.
 
 - **Pi peer**: the message waits in the peer's inbox until its current turn
   ends. From plan/182 on, a busy Pi peer sees an inbox notice on each further
-  model call and may read one message early with `mesh_inbox_take`. Taking a
+  model call and may read one message early with `mesh_inbox({ action: "take" })`. Taking a
   message sends you a `seen` receipt.
 - **AGY peer**: nudged at its next hook with the count, the senders, and a
   preview of up to three messages (plan/182), listing urgent (`interrupt: true`)
@@ -208,8 +216,8 @@ What to do when an answer is time-critical:
 - **State a deadline** in the message, for example "answer by 15:30,
   otherwise I decide alone".
 - **Keep your own turns short**, so replies do not wait behind your work.
-- **Keep shared state on the project blackboard** (`blackboard_read`, `blackboard_put`, `blackboard_update`), not in messages — see [Project blackboard](#project-blackboard).
-- **Check receipts instead of re-sending**: `mesh_inbox_peek` lists `seen`
+- **Keep shared state on the project blackboard** (`blackboard` on Pi; `blackboard_read`, `blackboard_put`, `blackboard_update` on MCP), not in messages — see [Project blackboard](#project-blackboard).
+- **Check receipts instead of re-sending**: `mesh_inbox({ action: "peek" })` (Pi) lists `seen`
   and `steered` receipts for your sends. A `seen` receipt means the peer read
   your message early; a `steered` receipt means your `interrupt: true` message
   was injected into a busy Pi peer's active run. No receipt does not mean it
@@ -227,7 +235,7 @@ When a correction cannot wait for a busy Pi peer's turn to end, pass
 - **On by default, with three guards:**
   1. **Explicit flag:** only `agent_send(..., { interrupt: true })` sets the
      wire key (`$rp_interrupt: true`). Never infer urgency from message text.
-     Idle targets, broadcasts, and `agent_request` ignore it.
+     Idle targets and broadcasts ignore it.
   2. **Per-run rate limit:** at most **3** steered messages per agent run
      (reset at `agent_start`). A 4th urgent message in the same run waits in
      the FIFO like an ordinary one and sends no receipt.
@@ -235,7 +243,7 @@ When a correction cannot wait for a busy Pi peer's turn to end, pass
      it for the running session (`REMOTE_PI_INTERRUPT=off` starts supervised
      daemons with interrupts off).
 - **`steered` receipt (`{ "$rp_steered": "<id>" }`):** sent back when the
-  steer call succeeded. Shown in `mesh_inbox_peek` and the inbox notice line
+  steer call succeeded. Shown in `mesh_inbox({ action: "peek" })` and the inbox notice line
   next to `seen` receipts. Informational only: never starts a turn or settles
   a delegation.
 - **MCP / AGY limits (plan/183 PR2):** MCP `agent_send` accepts the same
@@ -250,11 +258,11 @@ When a correction cannot wait for a busy Pi peer's turn to end, pass
 
 | Tool | Does | Costs |
 |---|---|---|
-| `mesh_inbox_peek()` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` and `steered` receipts for your sends. | Nothing: the messages stay queued. |
-| `mesh_inbox_take({ id? })` | Reads ONE waiting message now and removes it from the queue. Without `id`, the oldest. | The sender gets a `seen` receipt. The message is not delivered again. |
+| `mesh_inbox({ action: "peek" })` | Lists waiting messages (id, sender, age, preview) without reading them, plus `seen` and `steered` receipts for your sends. | Nothing: the messages stay queued. |
+| `mesh_inbox({ action: "take", id? })` | Reads ONE waiting message now and removes it from the queue. Without `id`, the oldest. | The sender gets a `seen` receipt. The message is not delivered again. |
 
 A `seen` or `steered` receipt means "read early" or "steered into active run",
-not "answered". It never starts a turn: `mesh_inbox_peek` lists it, and the
+not "answered". It never starts a turn: `mesh_inbox({ action: "peek" })` lists it, and the
 inbox notice carries one line about it until you peek or the turn in which it
 was shown ends.
 
@@ -265,19 +273,25 @@ was shown ends.
 Pi sessions and MCP peers (`agy` and Claude via `remote-pi-mesh`) working in
 the same repository (including across linked worktrees on this machine) share
 one plain-JSON blackboard under `~/.pi/piper/blackboard/` (outside git, one board
-per working directory). Both runtimes expose the same three tools with
-identical parameters and output, using the peer's `<cwd>@<name>` address as
+per working directory). Both runtimes expose the same three operations with
+identical fields and output, using the peer's `<cwd>@<name>` address as
 caller. Before joining the mesh, an unjoined session falls back to
 `<cwd>@<name>` from local config, so two unjoined sessions in one directory
 share that identity and a `#N` collision suffix assigned later on join can make
 earlier entries belong to another author. Nothing expires silently, and the
 file is touched only when a tool is called.
 
-| Tool | Does |
-|---|---|
-| `blackboard_read({ key?, sinceRevision?, state?, topic? })` | With `key`, reads one full entry. Otherwise lists up to 30 matching entries with 160-character previews. Pass `sinceRevision` to poll cheaply for changes after a known revision. |
-| `blackboard_put({ key, text, topic?, expectedVersion? })` | Creates an `open` entry (`version: 1`) or replaces its text (`version + 1`). Pass `expectedVersion` for optimistic concurrency; omit it for last-write-wins. |
-| `blackboard_update({ key, action })` | `claim` (sets you as `assignee`, `state: "claimed"`; refused if another address holds it), `release` (`open`), `done` (`done`), `reopen` (`open`), or `remove`. |
+Pi has one tool, `blackboard({ action, ... })`; MCP has the same three
+operations as separate tools. The fields are identical on both runtimes.
+
+| Operation | Pi: `blackboard({ action, ... })` | MCP tool | Does |
+|---|---|---|---|
+| Read | `{ action: "read", key?, sinceRevision?, state?, topic? }` | `blackboard_read({ key?, sinceRevision?, state?, topic? })` | With `key`, reads one full entry. Otherwise lists up to 30 matching entries with 160-character previews. Pass `sinceRevision` to poll cheaply for changes after a known revision. |
+| Put | `{ action: "put", key, text, topic?, expectedVersion? }` | `blackboard_put({ key, text, topic?, expectedVersion? })` | Creates an `open` entry (`version: 1`) or replaces its text (`version + 1`). Pass `expectedVersion` for optimistic concurrency; omit it for last-write-wins. |
+| Change state | `{ action: "claim" \| "release" \| "done" \| "reopen" \| "remove", key }` | `blackboard_update({ key, action })` | `claim` (sets you as `assignee`, `state: "claimed"`; refused if another address holds it), `release` (`open`), `done` (`done`), `reopen` (`open`), or `remove`. |
+
+A field that does not belong to the action is refused (for example `text` on a
+`read`), so check the action first when a call is rejected.
 
 Rules of use:
 
@@ -285,10 +299,11 @@ Rules of use:
   board, 4000 characters of text, 64 characters of `topic`).
 - **Readable keys**: choose descriptive keys up to 64 characters using `a-z`,
   `0-9`, `.`, `_`, and `-` (for example `auth.jwt-shape` or `pr1-review`).
-- **Claim before working on a task**: call `blackboard_update({ key, action: "claim" })`
-  before starting so peers see who owns it and duplicate work is refused.
-- **Mark done**: set `action: "done"` when finished (or `release` if you step
-  back).
+- **Claim before working on a task**: call `blackboard({ action: "claim", key })`
+  on Pi or `blackboard_update({ key, action: "claim" })` on MCP before
+  starting, so peers see who owns it and duplicate work is refused.
+- **Mark done**: use the `done` action when finished (or `release` if you
+  step back).
 - **Never remove another agent's open entry**: `remove` is allowed only to the
   entry's author while `open` or `claimed`, and to any agent once `done`.
 - **No credentials in the board**: the board is plain JSON on disk — never
@@ -432,17 +447,51 @@ cross-PC live e2e — following this order saves about an hour:
 
 ## Session control (plan/161): compact, reset, shutdown, model, spawn
 
-Six tools manage sessions — your own (omit `target`, Pi only) or another
-agent's (pass a `list_peers` address verbatim):
+Sessions are managed for your own (omit `target`, Pi only) or for another
+agent (pass a `list_peers` address verbatim). Pi declares four tools; MCP
+declares six, each with a REQUIRED `target`:
 
-| Tool | What it does |
-|---|---|
-| `session_compact {target?}` | Compacts the target's context (summarize + truncate). |
-| `session_reset {target?}` | Fresh context in the SAME process — wipes the conversation. Destructive; deliberate use only. |
-| `model_set {provider, model_id, target?}` | Switches the target's model (live + persisted default). `list_models` first — each peer has its OWN registry. |
-| `list_models {target?, agent?, include_all?}` | Lists available Pi models plus configured AGY models on the target host, annotated with strength tiers (`fast`/`mid`/`strong`/`frontier`), tags/notes, and UTC windows from `~/.pi/piper/models.json`. Unconfigured AGY models are filtered out unless `include_all:true`. |
-| `spawn_worktree {branch?, base?, provider?, model_id?, headless?, target?}` | Creates a git worktree and starts a fresh `pi` session there (visible terminal, optional `--model provider/model_id`). `headless:true` (plan/167) spawns an INVISIBLE transient worker under the Piper supervisor instead — same mesh behavior, no window. |
-| `session_shutdown {target?}` (plan/166) | Gracefully ENDS a session's process. The reply goes out first; the exit lands when the target's current turn settles (busy sessions accept it deferred). Uncommitted work stays in the worktree. For workers that finished their task; prefer `session_reset` to keep the process alive. |
+| Operation | Pi | MCP (`agy`, Claude) |
+|---|---|---|
+| Compact the context (summarize + truncate) | `peer_session({ action: "compact", target? })` | `session_compact({ target })` |
+| Fresh context in the SAME process; wipes the conversation. Destructive, deliberate use only | `peer_session({ action: "reset", target? })` | `session_reset({ target })` |
+| Gracefully END the process (plan/166) | `peer_session({ action: "shutdown", target? })` | `session_shutdown({ target })` |
+| Switch the model (live + persisted default) | `model_set({ provider, model_id, target? })`: script-only where `codemode` is active, a declared tool otherwise | `model_set({ target, provider, model_id })` |
+| List the models of a host | `list_models({ target?, agent?, include_all? })`: script-only where `codemode` is active, a declared tool otherwise | `list_models({ target, agent?, include_all? })` |
+| Start a session in a new git worktree | `spawn_worktree({ branch?, base?, provider?, model_id?, headless?, agent?, target? })` | `spawn_worktree({ target, branch?, base?, provider?, model_id?, headless?, agent? })` |
+
+- **`list_models`** lists the available Pi models plus configured AGY models of
+  the target host, annotated with strength tiers
+  (`fast`/`mid`/`strong`/`frontier`), tags/notes, and UTC windows from
+  `~/.pi/piper/models.json`. Unconfigured AGY models are filtered out unless
+  `include_all:true`. Run it before `model_set`: each peer has its OWN
+  registry.
+- **`shutdown`**: the reply goes out first; the exit lands when the target's
+  current turn settles (busy sessions accept it deferred). Uncommitted work
+  stays in the worktree. For workers that finished their task; prefer `reset`
+  to keep the process alive.
+- **`spawn_worktree`** starts a fresh `pi` session in the worktree (visible
+  terminal, optional `--model provider/model_id`). `headless:true` (plan/167)
+  spawns an INVISIBLE transient worker under the Piper supervisor instead:
+  same mesh behavior, no window.
+
+**Script-only on Pi.** Where the `codemode` tool is active, `list_models` and
+`model_set` are not offered as tools, to keep the prompt small. Call them from
+the `codemode` tool:
+
+```js
+// codemode: list the configured AGY models of this host
+return await tools.list_models({ agent: "agy" });
+```
+
+```js
+return await tools.model_set({ provider: "zai", model_id: "glm-5.4", target: "<address from list_peers>" });
+```
+
+Both resolve to the same text the tool returns on MCP. When the parameters of
+a script-only tool are unclear, `return await api("list_models")` prints its
+signature. A Pi session without the `codemode` tool (a Piper daemon) offers
+`list_models` and `model_set` as ordinary tools instead.
 
 Protocol notes:
 
@@ -456,12 +505,13 @@ Protocol notes:
   its task. The worktree config auto-connects it.
 - **`headless:true` workers run without a terminal** (plan/167): a transient
   `pi --mode rpc` child under the Piper supervisor. Same peer address
-  (`<worktree-path>@<agent_name>`), same `agent_send` / `session_shutdown`
-  workflow. While alive the supervisor auto-restarts it on crash and RESUMES
+  (`<worktree-path>@<agent_name>`), same `agent_send` / shutdown workflow
+  (`peer_session({ action: "shutdown", target })` on Pi, `session_shutdown`
+  on MCP). While alive the supervisor auto-restarts it on crash and RESUMES
   its session (a reused worktree continues its old conversation — unlike the
-  visible path, which starts fresh). `session_shutdown` is a clean exit: no
-  restart, no boot resurrection (transient ≠ pin). Needs the supervisor
-  running; without it you get an actionable error, not a silent terminal.
+  visible path, which starts fresh). A shutdown is a clean exit: no restart,
+  no boot resurrection (transient ≠ pin). Needs the supervisor running;
+  without it you get an actionable error, not a silent terminal.
 - **Resetting YOUR OWN session mid-turn wipes the conversation you are in.**
   Reset others freely; reset yourself only at a deliberate boundary.
 - **Shutting yourself down ends the process after your turn.** The tool
@@ -472,15 +522,30 @@ Protocol notes:
 
 ---
 
-## Legacy: `agent_request` (Pi only, deprecated)
+## Tool names by runtime
 
-On Pi you may see a tool called `agent_request` that takes a target + body and
-**blocks the entire turn** waiting for the peer's content reply. It still
-works but emits a deprecation warning. It blocks your turn (costs tokens and
-wall time), gives no ACK signal, and pairs badly with parallel multi-peer
-questions. **Migrate every `agent_request` to `agent_send`** + reading your
-inbox on a later turn. (Claude and Agy have no `agent_request` — use `agent_send`
-and optionally `wait_for_message`.)
+| Operation | Pi | MCP (`agy`, Claude) |
+|---|---|---|
+| Discover peers | `list_peers()` | `list_peers()` |
+| Send a message | `agent_send({ to, body, re?, interrupt? })` | same |
+| Read the inbox mid-turn | `mesh_inbox({ action: "peek" \| "take", id? })` | `get_messages()` / `wait_for_message(...)` |
+| Own address, role, unread count | the footer and the inbox notice | `mesh_status()` |
+| Blackboard | `blackboard({ action, ... })` | `blackboard_read` / `blackboard_put` / `blackboard_update` |
+| Compact, reset, shut down | `peer_session({ action, target? })` | `session_compact` / `session_reset` / `session_shutdown` |
+| Models | `tools.list_models(...)` / `tools.model_set(...)` in codemode | `list_models` / `model_set` |
+| Spawn a worktree session | `spawn_worktree(...)` | `spawn_worktree({ target, ... })` |
+
+There is no `agent_request` any more. It blocked the whole turn while waiting
+for a peer's content reply. Use `agent_send` and read the reply from your
+inbox on a later turn (`wait_for_message` on MCP).
+
+For one release, a Pi script may still call the names the merged tools
+replaced: `tools.session_compact`, `tools.session_reset`,
+`tools.session_shutdown`, `tools.blackboard_read`, `tools.blackboard_put`,
+`tools.blackboard_update`, `tools.mesh_inbox_peek` and `tools.mesh_inbox_take`.
+They are aliases with the same fields and results, and they go away with the
+next release: write new prompts against `peer_session`, `blackboard` and
+`mesh_inbox`.
 
 ---
 
@@ -500,8 +565,10 @@ and optionally `wait_for_message`.)
 5. **Broadcast/multicast**: status `sent`. Fire-and-forget.
 6. **Reply**: set `re` to their `id`, `to` to their `from` (the full address,
    prefix and all). `re` is correlation only.
-7. **Control sessions** (plan/161): compact / reset / model / spawn via the
-   five control tools; `target` omitted = yourself (Pi), address = that peer.
+7. **Control sessions** (plan/161): `peer_session({ action: "compact" |
+   "reset" | "shutdown" })`, `list_models` / `model_set` in codemode, and
+   `spawn_worktree`; `target` omitted = yourself (Pi), address = that peer.
+   MCP has the same operations as six tools.
 8. You never receive your own messages.
 
 Re-read when in doubt.

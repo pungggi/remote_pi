@@ -218,7 +218,9 @@ describe("plan/173 agent selector on $rp_control", () => {
 
   test("spawn_worktree refuses AGY headless before it touches git", async () => {
     main._setPiForTest({ stub: true });
-    const peer = await run({ op: "spawn_worktree", agent: "agy", headless: true });
+    // `base` is the temp dir (not inside a git work tree): a regressed refusal
+    // ends at "Not a git repository" and never spawns a real worktree session.
+    const peer = await run({ op: "spawn_worktree", agent: "agy", headless: true, base: cwd });
     const r = lastReply(peer);
     expect(r.body.rp_control_result.ok).toBe(false);
     expect(String(r.body.rp_control_result.error)).toMatch(/cannot start AGY headless/);

@@ -1,6 +1,6 @@
 /**
  * Plan/182 + Plan/183 — bounded, in-memory log of receipts for our own sends:
- *   - `seen` (`$rp_seen`): recipient read the message early with `mesh_inbox_take`.
+ *   - `seen` (`$rp_seen`): recipient read the message early with `mesh_inbox({ action: "take" })`.
  *   - `steered` (`$rp_steered`): busy recipient injected the urgent message
  *     into its active run via `deliverAs: "steer"`.
  *
@@ -10,7 +10,7 @@
  * several peers names each of them.
  *
  * `unread` drives the receipt line of the inbox notice. A receipt is retired
- * by `mesh_inbox_peek`, or at the end of a turn once a model call has shown
+ * by a `mesh_inbox` peek, or at the end of a turn once a model call has shown
  * it. One that arrived after the last model call of a turn was never shown
  * and stays unread, so the next turn gets to show it.
  */
@@ -196,7 +196,7 @@ export class SeenReceipts {
     return this.seenBucket.settleTurn() + this.steeredBucket.settleTurn();
   }
 
-  /** Marks every receipt read (`mesh_inbox_peek` lists them) and returns how many were unread. */
+  /** Marks every receipt read (a `mesh_inbox` peek lists them) and returns how many were unread. */
   markAllRead(): number {
     return this.seenBucket.markAllRead() + this.steeredBucket.markAllRead();
   }
