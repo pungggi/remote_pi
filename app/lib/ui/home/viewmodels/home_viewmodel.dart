@@ -434,7 +434,9 @@ class HomeViewModel extends ViewModel<HomeState> {
         return; // older row (e.g. backward history page) — cannot change max
       }
     } else {
-      return;
+      // Not a message row (not expected): rescan, so the cache cannot keep
+      // a timestamp whose row was replaced by something else.
+      _lastMsgByKey[cacheKey] = _boxes.lastMessageTs(epk, roomId);
     }
     if (_recomputeLastUse(cacheKey)) {
       _reemitHomeList();
@@ -475,8 +477,10 @@ class HomeViewModel extends ViewModel<HomeState> {
       final prevVersion = _lastUseVersion;
       _ensureLastUseWatch(epk, roomId);
       if (_lastUseVersion != prevVersion) _reemitHomeList();
-    } catch (_) {
-      /* best-effort — last-use falls back to open stamp or unknown */
+    } catch (e) {
+      // Best-effort: last use falls back to the open stamp or unknown.
+      // Logged, so a box that never opens is visible in the console.
+      debugPrint('last-use: opening msgs box failed for $cacheKey: $e');
     } finally {
       _openingMsgsKeys.remove(cacheKey);
     }
