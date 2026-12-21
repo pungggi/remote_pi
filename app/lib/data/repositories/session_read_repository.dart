@@ -9,6 +9,7 @@ import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
 import 'package:app/domain/contracts/repository.dart';
+import 'package:app/protocol/protocol.dart' show kDeviceRoom;
 
 class SessionReadRepository extends Repository {
   SessionReadRepository(this._boxes);
@@ -26,6 +27,13 @@ class SessionReadRepository extends Repository {
     if (seq < 0) return;
     await _boxes.msgsBox(epk, roomId); // ensure open so unreadCount sees it
     _boxes.markRead(epk, roomId, seq);
+  }
+
+  /// Plan/188 — record that the user attached to `(epk, roomId)` for
+  /// reading. Skips the supervisor's device room (`kDeviceRoom`).
+  void markOpened(String epk, String roomId) {
+    if (roomId == kDeviceRoom) return;
+    _boxes.markOpened(epk, roomId);
   }
 
   /// Reactive ordered message list for `(epk, roomId)`. Emits the current

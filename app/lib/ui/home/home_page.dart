@@ -1,6 +1,6 @@
 import 'package:app/data/actions/actions_repository.dart' show ActionFailure;
 import 'package:app/data/preferences/preferences.dart'
-    show HomeGroupBy, KeepAliveMode;
+    show HomeGroupBy, HomeSortBy, KeepAliveMode;
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart'
@@ -63,13 +63,32 @@ class HomePage extends StatelessWidget {
               // zero height when there's nothing to announce, so it's invisible
               // on iOS and when no newer version exists.
               const SliverToBoxAdapter(child: UpdateBanner()),
-              if (state is HomeList && vm.visibleItems.isNotEmpty)
+              // Plan/188 — gate filter/sort/group controls on the UNFILTERED
+              // list so hiding every bucket never hides the chips themselves.
+              if (state is HomeList && vm.allItems.isNotEmpty) ...[
+                SliverToBoxAdapter(
+                  child: HomeStatusFilterControl(
+                    selected: vm.statusFilter,
+                    counts: vm.statusCounts,
+                    onToggle: vm.toggleStatus,
+                  ),
+                ),
+                SliverToBoxAdapter(
+                  child: HomeSortControl(
+                    sortBy: vm.sortBy,
+                    direction: vm.sortDirection,
+                    onSortByChanged: vm.setSortBy,
+                    onDirectionChanged: vm.setSortDirection,
+                  ),
+                ),
                 SliverToBoxAdapter(
                   child: HomeGroupingControl(
                     value: vm.groupBy,
+                    enabled: vm.sortBy == HomeSortBy.name,
                     onChanged: vm.setGroupBy,
                   ),
                 ),
+              ],
               // Plan 116 — sustained-offline (> 60 s) reliability nudge.
               if (state is HomeList && state.showReliabilityBanner)
                 SliverToBoxAdapter(child: _ReliabilityBanner(vm: vm)),
@@ -328,22 +347,42 @@ class HomePage extends StatelessWidget {
     HomeViewModel vm,
     HomeList state,
   ) {
-    final visible = vm.visibleItems;
-    if (visible.isEmpty) {
+    final all = vm.allItems;
+    if (all.isEmpty) {
       return const SliverFillRemaining(
         hasScrollBody: false,
         child: _LonelyEmptyState(),
       );
     }
+    final visible = vm.visibleItems;
+    if (visible.isEmpty) {
+      return SliverFillRemaining(
+        hasScrollBody: false,
+        child: _FilteredEmptyState(onShowAll: vm.showAllStatuses),
+      );
+    }
 
-    // One combined list, sectioned by the selected provider/repository
-    // mode. Each section is [header, tile, tile, …]. Cross-device sections
-    // keep a device label on every tile so identical room names stay
-    // unambiguous.
+    // One combined list, either flat (lastUse sort) or sectioned by the
+    // selected provider/repository mode. Cross-device lists keep a device
+    // label on every tile so identical room names stay unambiguous.
     final showDeviceLabels =
         visible.map((item) => item.peer.remoteEpk).toSet().length > 1;
     final children = <Widget>[];
-    if (vm.groupBy == HomeGroupBy.provider) {
+    if (vm.sortBy == HomeSortBy.lastUse) {
+      // Plan/188 — flat list without group/model headers.
+      for (final item in visible) {
+        children.add(
+          _buildItemRowAt(
+            context,
+            vm,
+            state,
+            item,
+            showDeviceLabel: showDeviceLabels,
+            showLastUse: true,
+          ),
+        );
+      }
+    } else if (vm.groupBy == HomeGroupBy.provider) {
       // Plan/161 — provider ▸ model nesting: the provider header carries
       // the subscription usage ONCE (account-scoped), the model rows are
       // compact sub-labels.
@@ -417,6 +456,7 @@ class HomePage extends StatelessWidget {
     HomeList state,
     HomeItem it, {
     required bool showDeviceLabel,
+    bool showLastUse = false,
   }) {
     final colors = context.colors;
     final isLive = vm.isRoomOnline(it);
@@ -478,6 +518,8 @@ class HomePage extends StatelessWidget {
                 it.peer.remoteEpk,
                 it.room.roomId,
               ),
+              lastUseAt: vm.lastUseAt(it),
+              showLastUse: showLastUse,
               unread: vm.unreadCount(it.peer.remoteEpk, it.room.roomId),
               subtitlePhase: vm.subtitlePhaseFor(sessionKey),
               onCycleSubtitle: (delta) => vm.cycleSubtitle(sessionKey, delta),
@@ -1131,6 +1173,56 @@ class HomePage extends StatelessWidget {
         : peer.sessionName.isNotEmpty
         ? peer.sessionName
         : peer.remoteEpk.substring(0, 8);
+  }
+}
+
+/// Plan/188 — empty state shown when sessions exist but the active status
+/// filter hides every one of them. Offers a one-tap "Show all" reset.
+class _FilteredEmptyState extends StatelessWidget {
+  final VoidCallback onShowAll;
+
+  const _FilteredEmptyState({required this.onShowAll});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: kMaxContentWidth),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(LucideIcons.slidersHorizontal, color: colors.muted, size: 36),
+              const SizedBox(height: 12),
+              Text(
+                'No sessions match the active filters.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: kMonoFamily,
+                  color: colors.muted2,
+                  fontSize: 13,
+                ),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton(
+                onPressed: onShowAll,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: colors.accent,
+                  side: BorderSide(color: colors.border),
+                  textStyle: const TextStyle(
+                    fontFamily: kMonoFamily,
+                    fontSize: 12,
+                  ),
+                ),
+                child: const Text('Show all'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

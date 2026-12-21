@@ -31,6 +31,25 @@ enum KeepAliveMode {
 /// [Preferences._load].
 enum HomeGroupBy { provider, repository }
 
+/// Plan/188 — mutually exclusive Home session status buckets.
+///
+/// Defined here alongside [HomeGroupBy] so `data/` never imports `ui/`, and
+/// re-exported from `home_state.dart`.
+enum HomeStatusBucket { working, online, offline }
+
+/// Default Home status filter: every bucket visible (matches pre-188 Home).
+const Set<HomeStatusBucket> kDefaultHomeStatusFilter = {
+  HomeStatusBucket.working,
+  HomeStatusBucket.online,
+  HomeStatusBucket.offline,
+};
+
+/// Plan/188 — Home session list sort mode.
+enum HomeSortBy { name, lastUse }
+
+/// Plan/188 — sort order when [HomeSortBy.lastUse] is active.
+enum HomeSortDirection { newestFirst, oldestFirst }
+
 /// Plan 131 (upstream #114) — user font-size preference. Applied on top of
 /// the OS text scale by composing the ambient `TextScaler` (see
 /// `font_scale.dart`), so it multiplies — never replaces — the system
@@ -57,6 +76,9 @@ class Preferences extends ChangeNotifier {
   final FlutterSecureStorage _store;
   bool _hideToolCalls = false;
   HomeGroupBy _homeGroupBy = HomeGroupBy.provider;
+  Set<HomeStatusBucket> _homeStatusFilter = HomeStatusBucket.values.toSet();
+  HomeSortBy _homeSortBy = HomeSortBy.name;
+  HomeSortDirection _homeSortDirection = HomeSortDirection.newestFirst;
   String? _selectedPeerEpk;
   String? _relayUrl;
   // Plan 115 — LAN candidate URLs for the global relay, learned from the
@@ -94,6 +116,9 @@ class Preferences extends ChangeNotifier {
 
   static const _kHideToolCallsKey = 'prefs.hide_tool_calls';
   static const _kHomeGroupByKey = 'prefs.home_group_by';
+  static const _kHomeStatusFilterKey = 'prefs.home_status_filter';
+  static const _kHomeSortByKey = 'prefs.home_sort_by';
+  static const _kHomeSortDirectionKey = 'prefs.home_sort_direction';
   static const _kSelectedPeerEpkKey = 'prefs.selected_peer_epk';
   static const _kRelayUrlKey = 'prefs.relay_url';
   static const _kLanEndpointsKey = 'prefs.lan_endpoints';
@@ -185,6 +210,35 @@ class Preferences extends ChangeNotifier {
     );
     if (groupBy != _homeGroupBy) {
       _homeGroupBy = groupBy;
+      changed = true;
+    }
+
+    // Plan/188 — Home status filter chips. Absent/corrupt/all-unknown falls
+    // back to all buckets; explicit `[]` (user toggled all chips off) persists.
+    final statusFilterRaw = await _store.read(key: _kHomeStatusFilterKey);
+    final statusFilter = _parseHomeStatusFilter(statusFilterRaw);
+    if (!setEquals(statusFilter, _homeStatusFilter)) {
+      _homeStatusFilter = statusFilter;
+      changed = true;
+    }
+
+    final sortByRaw = await _store.read(key: _kHomeSortByKey);
+    final sortBy = HomeSortBy.values.firstWhere(
+      (value) => value.name == sortByRaw,
+      orElse: () => HomeSortBy.name,
+    );
+    if (sortBy != _homeSortBy) {
+      _homeSortBy = sortBy;
+      changed = true;
+    }
+
+    final sortDirRaw = await _store.read(key: _kHomeSortDirectionKey);
+    final sortDirection = HomeSortDirection.values.firstWhere(
+      (value) => value.name == sortDirRaw,
+      orElse: () => HomeSortDirection.newestFirst,
+    );
+    if (sortDirection != _homeSortDirection) {
+      _homeSortDirection = sortDirection;
       changed = true;
     }
 
@@ -295,6 +349,70 @@ class Preferences extends ChangeNotifier {
     _homeGroupBy = value;
     await _store.write(key: _kHomeGroupByKey, value: value.name);
     notifyListeners();
+  }
+
+  /// Plan/188 — enabled Home status filter buckets. Defaults to all three.
+  Set<HomeStatusBucket> get homeStatusFilter =>
+      Set.unmodifiable(_homeStatusFilter);
+
+  Future<void> setHomeStatusFilter(Set<HomeStatusBucket> value) async {
+    if (setEquals(value, _homeStatusFilter)) return;
+    // Canonical enum order keeps stored JSON deterministic across callers.
+    final ordered = [
+      for (final b in HomeStatusBucket.values)
+        if (value.contains(b)) b,
+    ];
+    _homeStatusFilter = ordered.toSet();
+    await _store.write(
+      key: _kHomeStatusFilterKey,
+      value: jsonEncode([for (final b in ordered) b.name]),
+    );
+    notifyListeners();
+  }
+
+  /// Plan/188 — Home session list sort mode (default [HomeSortBy.name]).
+  HomeSortBy get homeSortBy => _homeSortBy;
+
+  Future<void> setHomeSortBy(HomeSortBy value) async {
+    if (_homeSortBy == value) return;
+    _homeSortBy = value;
+    await _store.write(key: _kHomeSortByKey, value: value.name);
+    notifyListeners();
+  }
+
+  /// Plan/188 — Home session list sort direction for [HomeSortBy.lastUse]
+  /// (default [HomeSortDirection.newestFirst]).
+  HomeSortDirection get homeSortDirection => _homeSortDirection;
+
+  Future<void> setHomeSortDirection(HomeSortDirection value) async {
+    if (_homeSortDirection == value) return;
+    _homeSortDirection = value;
+    await _store.write(key: _kHomeSortDirectionKey, value: value.name);
+    notifyListeners();
+  }
+
+  static Set<HomeStatusBucket> _parseHomeStatusFilter(String? raw) {
+    if (raw == null || raw.isEmpty) return HomeStatusBucket.values.toSet();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return HomeStatusBucket.values.toSet();
+      // Empty list is intentional: user toggled every chip off.
+      if (decoded.isEmpty) return <HomeStatusBucket>{};
+      final parsed = <HomeStatusBucket>{};
+      for (final entry in decoded) {
+        if (entry is! String) continue;
+        for (final bucket in HomeStatusBucket.values) {
+          if (bucket.name == entry) {
+            parsed.add(bucket);
+            break;
+          }
+        }
+      }
+      // All entries unknown/garbage → fall back to default (all buckets).
+      return parsed.isEmpty ? HomeStatusBucket.values.toSet() : parsed;
+    } catch (_) {
+      return HomeStatusBucket.values.toSet();
+    }
   }
 
   Future<void> setSelectedPeerEpk(String? value) async {

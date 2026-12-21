@@ -219,6 +219,10 @@ class ChatViewModel extends ViewModel<ChatState> {
     // Bind the writer + watch the DB for this (peer, room).
     await _sync.activate(epk, roomId);
     if (_disposed) return;
+    // Plan/188 — single chokepoint shared by Home tap, tablet two-pane
+    // selection, notification deep links, and share-to-chat (unlike
+    // SyncService._onlineActivated, which also runs on cold start).
+    _read.markOpened(epk, roomId);
     // Plan/32f — now that the writer owns THIS session (activate reset the
     // turn state on a switch, or kept it when re-entering the same session),
     // seed the in-memory streaming/working from it. Doing this here instead of

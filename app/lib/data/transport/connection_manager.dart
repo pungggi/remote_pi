@@ -1552,6 +1552,18 @@ class ConnectionManager extends Service {
         false);
   }
 
+  /// Plan/188 — ungated twin of [isRoomLive] with [isRoomRealLive]'s keeper
+  /// rule: reports whether `(epk, roomId)` was held by a real (non-keeper)
+  /// session in the last relay snapshot / announce, even while the relay WS is
+  /// down. A flaky link must not move every session to `offline`; a cold start
+  /// with no snapshot still returns `false`.
+  bool isRoomLiveAsOfLastSnapshot(String epk, String roomId) {
+    final key = toStandardB64(epk);
+    if (!(_liveRoomIds[key]?.contains(roomId) ?? false)) return false;
+    return !(_roomsByPeer[key]?.any((r) => r.roomId == roomId && r.keeper) ??
+        false);
+  }
+
   /// Plan/32 — `true` when the relay's last room-meta broadcast for
   /// `(epk, roomId)` carried `working: true` (an in-flight agent turn).
   /// Unlike the DB session-index signal (which only covers the single

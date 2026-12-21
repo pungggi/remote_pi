@@ -524,5 +524,72 @@ void main() {
         expect(prefs.homeGroupBy, HomeGroupBy.provider);
       });
     });
+
+    group('home status filter and sort (plan/188)', () {
+      test('fresh store defaults match pre-188 Home', () async {
+        final prefs = Preferences(_FakeSecureStorage());
+        await prefs.load();
+        expect(prefs.homeStatusFilter, kDefaultHomeStatusFilter);
+        expect(prefs.homeSortBy, HomeSortBy.name);
+        expect(prefs.homeSortDirection, HomeSortDirection.newestFirst);
+      });
+
+      test('round-trips all three values including empty filter set', () async {
+        final store = _FakeSecureStorage();
+        final prefs = Preferences(store);
+        await prefs.load();
+
+        await prefs.setHomeStatusFilter({HomeStatusBucket.working});
+        await prefs.setHomeSortBy(HomeSortBy.lastUse);
+        await prefs.setHomeSortDirection(HomeSortDirection.oldestFirst);
+
+        final reloaded = Preferences(store);
+        await reloaded.load();
+        expect(reloaded.homeStatusFilter, {HomeStatusBucket.working});
+        expect(reloaded.homeSortBy, HomeSortBy.lastUse);
+        expect(reloaded.homeSortDirection, HomeSortDirection.oldestFirst);
+
+        // Explicit empty set (all chips off) survives restart.
+        await reloaded.setHomeStatusFilter({});
+        final reloadedEmpty = Preferences(store);
+        await reloadedEmpty.load();
+        expect(reloadedEmpty.homeStatusFilter, isEmpty);
+      });
+
+      test('unknown or corrupt stored values fall back to defaults', () async {
+        final store = _FakeSecureStorage();
+        await store.write(key: 'prefs.home_status_filter', value: '["bogus"]');
+        await store.write(key: 'prefs.home_sort_by', value: 'random');
+        await store.write(key: 'prefs.home_sort_direction', value: 'sideways');
+
+        final prefs = Preferences(store);
+        await prefs.load();
+        expect(prefs.homeStatusFilter, kDefaultHomeStatusFilter);
+        expect(prefs.homeSortBy, HomeSortBy.name);
+        expect(prefs.homeSortDirection, HomeSortDirection.newestFirst);
+
+        await store.write(key: 'prefs.home_status_filter', value: 'not-json');
+        final prefsCorrupt = Preferences(store);
+        await prefsCorrupt.load();
+        expect(prefsCorrupt.homeStatusFilter, kDefaultHomeStatusFilter);
+      });
+
+      test('setters notify listeners only on a real change', () async {
+        final prefs = Preferences(_FakeSecureStorage());
+        await prefs.load();
+        var calls = 0;
+        prefs.addListener(() => calls++);
+
+        await prefs.setHomeStatusFilter(kDefaultHomeStatusFilter);
+        await prefs.setHomeSortBy(HomeSortBy.name);
+        await prefs.setHomeSortDirection(HomeSortDirection.newestFirst);
+        expect(calls, 0);
+
+        await prefs.setHomeStatusFilter({HomeStatusBucket.offline});
+        await prefs.setHomeSortBy(HomeSortBy.lastUse);
+        await prefs.setHomeSortDirection(HomeSortDirection.oldestFirst);
+        expect(calls, 3);
+      });
+    });
   });
 }
