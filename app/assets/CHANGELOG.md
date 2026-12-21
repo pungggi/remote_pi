@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
-## [Unreleased]
+## [1.6.8] - 2026-12-22
 
 ### Added
 
@@ -40,7 +40,7 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 ### Fixed
 
 - **A cleaned-up offline session no longer stays or comes back as a second
-  tile** (plans 148 and 158 regression, app part; owner report 2026-12-21).
+  tile** (plans 148 and 158 regression, app part).
   Cleaning up a session under "Unknown provider" often did nothing visible,
   and sometimes a second tile appeared next to the live session.
   - **Keeper flag**: `RoomInfo.copyWith`, `==` and `hashCode` ignored
@@ -51,9 +51,10 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     mirror, so a cold start no longer restores it.
   - **No re-add**: deleting a cached room also drops it from the live set,
     so the next rooms snapshot cannot bring the tile straight back.
-  - **Needs the matching extension** for the other half of the fix: it
-    releases the keeper room before answering `forget_room_request`. With an
-    older extension, the tile can stay until the keeper's next sweep.
+  - **Needs remote-pi 0.10.19 or later on the computer** for the other half
+    of the fix: that release frees the keeper room before answering
+    `forget_room_request`. With an older extension, the tile can stay until
+    the keeper's next sweep.
 - **"Start session" and "Open terminal" survive a reconnect and heal a
   silent device daemon** (issues #154 and #144, app part).
   - **Wait instead of "offline"** (issue #154). The action channel follows
