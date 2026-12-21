@@ -14,64 +14,79 @@ class HomeGroupingControl extends StatelessWidget {
   final HomeGroupBy value;
   final ValueChanged<HomeGroupBy> onChanged;
 
+  /// Plan/188 — disabled while `SORT = Last use` (flat list), while staying
+  /// rendered so the layout does not jump.
+  final bool enabled;
+
   const HomeGroupingControl({
     super.key,
     required this.value,
     required this.onChanged,
+    this.enabled = true,
   });
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'GROUP BY',
-            style: TextStyle(
-              fontFamily: kMonoFamily,
-              fontSize: 11,
-              color: colors.muted,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 1.0,
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.45,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'GROUP BY',
+              style: TextStyle(
+                fontFamily: kMonoFamily,
+                fontSize: 11,
+                color: colors.muted,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 1.0,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: SegmentedButton<HomeGroupBy>(
-              segments: const [
-                ButtonSegment(value: HomeGroupBy.provider, label: Text('Provider')),
-                ButtonSegment(
-                  value: HomeGroupBy.repository,
-                  label: Text('Repo'),
-                ),
-              ],
-              selected: {value},
-              showSelectedIcon: false,
-              onSelectionChanged: (selection) => onChanged(selection.first),
-              style: ButtonStyle(
-                minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
-                backgroundColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.selected)
-                      ? colors.surface
-                      : colors.bg,
-                ),
-                foregroundColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.selected)
-                      ? colors.text
-                      : colors.muted,
-                ),
-                side: WidgetStatePropertyAll(BorderSide(color: colors.border)),
-                textStyle: const WidgetStatePropertyAll(
-                  TextStyle(fontFamily: kMonoFamily, fontSize: 12),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<HomeGroupBy>(
+                segments: const [
+                  ButtonSegment(
+                    value: HomeGroupBy.provider,
+                    label: Text('Provider'),
+                  ),
+                  ButtonSegment(
+                    value: HomeGroupBy.repository,
+                    label: Text('Repo'),
+                  ),
+                ],
+                selected: {value},
+                showSelectedIcon: false,
+                onSelectionChanged: enabled
+                    ? (selection) => onChanged(selection.first)
+                    : null,
+                style: ButtonStyle(
+                  minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+                  backgroundColor: WidgetStateProperty.resolveWith(
+                    (states) => states.contains(WidgetState.selected)
+                        ? colors.surface
+                        : colors.bg,
+                  ),
+                  foregroundColor: WidgetStateProperty.resolveWith(
+                    (states) => states.contains(WidgetState.selected)
+                        ? colors.text
+                        : colors.muted,
+                  ),
+                  side: WidgetStatePropertyAll(
+                    BorderSide(color: colors.border),
+                  ),
+                  textStyle: const WidgetStatePropertyAll(
+                    TextStyle(fontFamily: kMonoFamily, fontSize: 12),
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

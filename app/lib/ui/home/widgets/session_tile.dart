@@ -83,6 +83,14 @@ class SessionTile extends StatelessWidget {
   /// the session has no response yet.
   final DateTime? lastResponseAt;
 
+  /// Plan/188 — cached last-use timestamp (later of newest known message and
+  /// last opened in the app). Rendered when [showLastUse] is `true`.
+  final DateTime? lastUseAt;
+
+  /// Plan/188 — when `true` (`SORT = Last use`), renders the trailing relative
+  /// time or `'unknown'`.
+  final bool showLastUse;
+
   /// Plan/160 — position in the cyclable subtitle lines, remembered per
   /// session by the Home list (raw counter; the tile normalizes it
   /// against however many lines are currently available).
@@ -139,6 +147,8 @@ class SessionTile extends StatelessWidget {
     this.subtitlePhase = 0,
     this.onCycleSubtitle,
     this.lastResponseAt,
+    this.lastUseAt,
+    this.showLastUse = false,
   });
 
   @override
@@ -215,6 +225,22 @@ class SessionTile extends StatelessWidget {
                         phase: subtitlePhase,
                       ),
                     ),
+                    if (showLastUse) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        lastUseAt != null
+                            ? _relativeTimeFrom(lastUseAt!)
+                            : 'unknown',
+                        key: const ValueKey('session-tile-last-use'),
+                        style: TextStyle(
+                          fontFamily: kMonoFamily,
+                          fontSize: 11,
+                          color: colors.muted,
+                        ),
+                      ),
+                      if ((room?.keeper ?? false) || notifyOnDone)
+                        const SizedBox(width: 8),
+                    ],
                     if (room?.keeper ?? false) ...[
                       // Plan/140 C — durable-history mirror: the room is served
                       // from the transcript by the PC's keeper; no live agent.

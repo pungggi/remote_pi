@@ -1,7 +1,90 @@
-import 'package:app/data/preferences/preferences.dart' show HomeGroupBy;
+import 'package:app/data/preferences/preferences.dart'
+    show
+        HomeGroupBy,
+        HomeSortBy,
+        HomeSortDirection,
+        HomeStatusBucket,
+        kDefaultHomeStatusFilter;
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart';
-import 'package:flutter/foundation.dart' show listEquals, mapEquals;
+import 'package:flutter/foundation.dart' show listEquals, mapEquals, setEquals;
+
+export 'package:app/data/preferences/preferences.dart'
+    show
+        HomeSortBy,
+        HomeSortDirection,
+        HomeStatusBucket,
+        kDefaultHomeStatusFilter;
+
+/// Plan/188 — mutually exclusive classifier mapping a Home session tile to
+/// its status filter bucket, matching `SessionTile._statusColor` priority so a
+/// bucket never contradicts the tile colour:
+///
+/// - Keeper mirrors always count as `offline`.
+/// - During a relay outage (`relayConnected == false`), liveness comes from
+///   [lastKnownLive] instead of [isLive] so a flaky link never drops every
+///   session into `offline`. Cold start with no snapshot passes
+///   `lastKnownLive: false` → `offline`.
+/// - `waitingForInput`, `asking`, or `working` on an effective-live room (and
+///   any pending `asking` hint on a non-keeper room) maps to `working`.
+/// - Rooms with a provider error stay `online` when live and idle.
+HomeStatusBucket homeStatusBucketFor({
+  required bool isLive,
+  required bool lastKnownLive,
+  required bool keeper,
+  required bool working,
+  required bool waitingForInput,
+  required bool asking,
+  required bool relayConnected,
+}) {
+  if (keeper) return HomeStatusBucket.offline;
+  final effectiveLive = relayConnected ? isLive : lastKnownLive;
+  if (effectiveLive && (waitingForInput || asking || working)) {
+    return HomeStatusBucket.working;
+  }
+  if (asking) return HomeStatusBucket.working;
+  return effectiveLive ? HomeStatusBucket.online : HomeStatusBucket.offline;
+}
+
+/// Plan/188 — combines the two last-use stamps: the later of the newest known
+/// message timestamp and the last-opened timestamp wins; `null` when neither
+/// is known.
+int? combineLastUseMs({int? lastMessageMs, int? lastOpenedMs}) {
+  if (lastMessageMs == null) return lastOpenedMs;
+  if (lastOpenedMs == null) return lastMessageMs;
+  return lastMessageMs >= lastOpenedMs ? lastMessageMs : lastOpenedMs;
+}
+
+/// Plan/188 — sorts [items] into a flat list by [lastUseFor] timestamp.
+/// Unknown (`null`) sessions always sort LAST in both directions. Equal
+/// timestamps tie-break deterministically by display name, peer epk, room id.
+List<HomeItem> sortHomeItemsByLastUse(
+  Iterable<HomeItem> items,
+  DateTime? Function(HomeItem item) lastUseFor,
+  HomeSortDirection direction,
+) {
+  final list = items.toList();
+  list.sort((a, b) {
+    final ta = lastUseFor(a);
+    final tb = lastUseFor(b);
+    if (ta == null && tb != null) return 1;
+    if (ta != null && tb == null) return -1;
+    if (ta != null && tb != null) {
+      final cmp = direction == HomeSortDirection.newestFirst
+          ? tb.compareTo(ta)
+          : ta.compareTo(tb);
+      if (cmp != 0) return cmp;
+    }
+    final byName = a.displayName.toLowerCase().compareTo(
+      b.displayName.toLowerCase(),
+    );
+    if (byName != 0) return byName;
+    final byPeer = a.peer.remoteEpk.compareTo(b.peer.remoteEpk);
+    if (byPeer != 0) return byPeer;
+    return a.room.roomId.compareTo(b.room.roomId);
+  });
+  return list;
+}
 
 sealed class HomeState {
   const HomeState();
@@ -296,6 +379,19 @@ class HomeList extends HomeState {
   /// Selected organization for the session-list sections.
   final HomeGroupBy groupBy;
 
+  /// Plan/188 — enabled status filter buckets. Defaults to all three.
+  final Set<HomeStatusBucket> statusFilter;
+
+  /// Plan/188 — sort mode (`name` keeps today's grouped order).
+  final HomeSortBy sortBy;
+
+  /// Plan/188 — direction when [sortBy] is [HomeSortBy.lastUse].
+  final HomeSortDirection sortDirection;
+
+  /// Plan/188 — bumped by [HomeViewModel] whenever any cached last-use stamp
+  /// changes, so `emit` rebuilds Home even if room metadata is unchanged.
+  final int lastUseVersion;
+
   /// Plan/107b — on-demand git status snapshot per session, keyed
   /// `"${standardB64(epk)}|$roomId"`. Populated by [HomeViewModel] when
   /// the user lands on the session list (or pulls to refresh); each entry
@@ -319,6 +415,10 @@ class HomeList extends HomeState {
     this.statusByEpk = const {},
     this.roomsByPeer = const {},
     this.groupBy = HomeGroupBy.provider,
+    this.statusFilter = kDefaultHomeStatusFilter,
+    this.sortBy = HomeSortBy.name,
+    this.sortDirection = HomeSortDirection.newestFirst,
+    this.lastUseVersion = 0,
     this.gitByKey = const {},
     this.showReliabilityBanner = false,
     this.showInsecureTransportBanner = false,
@@ -329,6 +429,10 @@ class HomeList extends HomeState {
     Map<String, PresenceState>? statusByEpk,
     Map<String, List<RoomInfo>>? roomsByPeer,
     HomeGroupBy? groupBy,
+    Set<HomeStatusBucket>? statusFilter,
+    HomeSortBy? sortBy,
+    HomeSortDirection? sortDirection,
+    int? lastUseVersion,
     Map<String, GitStatus?>? gitByKey,
     bool? showReliabilityBanner,
     bool? showInsecureTransportBanner,
@@ -337,6 +441,10 @@ class HomeList extends HomeState {
     statusByEpk: statusByEpk ?? this.statusByEpk,
     roomsByPeer: roomsByPeer ?? this.roomsByPeer,
     groupBy: groupBy ?? this.groupBy,
+    statusFilter: statusFilter ?? this.statusFilter,
+    sortBy: sortBy ?? this.sortBy,
+    sortDirection: sortDirection ?? this.sortDirection,
+    lastUseVersion: lastUseVersion ?? this.lastUseVersion,
     gitByKey: gitByKey ?? this.gitByKey,
     showReliabilityBanner: showReliabilityBanner ?? this.showReliabilityBanner,
     showInsecureTransportBanner:
@@ -407,6 +515,10 @@ class HomeList extends HomeState {
       other.showReliabilityBanner == showReliabilityBanner &&
       other.showInsecureTransportBanner == showInsecureTransportBanner &&
       other.groupBy == groupBy &&
+      other.sortBy == sortBy &&
+      other.sortDirection == sortDirection &&
+      other.lastUseVersion == lastUseVersion &&
+      setEquals(other.statusFilter, statusFilter) &&
       listEquals(other.peers, peers) &&
       mapEquals(other.statusByEpk, statusByEpk) &&
       mapEquals(other.roomsByPeer, roomsByPeer) &&
@@ -417,6 +529,10 @@ class HomeList extends HomeState {
     showReliabilityBanner,
     showInsecureTransportBanner,
     groupBy,
+    sortBy,
+    sortDirection,
+    lastUseVersion,
+    Object.hashAllUnordered(statusFilter),
     Object.hashAll(peers),
     Object.hashAllUnordered(
       statusByEpk.entries.map((e) => '${e.key}:${e.value.runtimeType}'),

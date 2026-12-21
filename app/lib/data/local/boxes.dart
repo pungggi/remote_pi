@@ -15,6 +15,9 @@
 //   DURABLE  read_markers           key = <epk>:<roomId>   → int (Plan/149:
 //                                 last-read seq; unread = msgs box rows
 //                                 past it — NEVER a counter, plan/111=30 ev)
+//   DURABLE  last_opened            key = <epk>:<roomId>   → int (Plan/188:
+//                                 epoch-ms when the app last attached to the
+//                                 session for reading)
 //   DURABLE  delegation_queue       key = <entry id>         → Map (Plan/177:
 //                                 front desk's outbox toward offline
 //                                 orchestrators; text is IMMUTABLE, state
@@ -33,6 +36,7 @@ const String _kSessionsIndex = 'sessions_index';
 const String _kRuntime = 'runtime';
 const String _kNotifyPrefs = 'notify_prefs';
 const String _kReadMarkers = 'read_markers';
+const String _kLastOpened = 'last_opened';
 const String _kDelegationQueue = 'delegation_queue';
 const String _kManagerAudit = 'manager_audit';
 
@@ -73,6 +77,8 @@ class LocalBoxes {
     // Plan/149 — per-session last-read seq markers (durable; unread
     // survives restarts).
     await Hive.openBox<dynamic>(_kReadMarkers);
+    // Plan/188 — per-session last-opened epoch-ms stamps (durable).
+    await Hive.openBox<dynamic>(_kLastOpened);
     // Plan/177 — the front desk's durable delegation queue. Opened with the
     // always-on boxes so a queued delegation is readable before any UI.
     await Hive.openBox<dynamic>(_kDelegationQueue);
@@ -97,6 +103,45 @@ class LocalBoxes {
   /// counted on demand — never stored (plan/111 verdict: derived state
   /// drifts; the box rows are the SSOT).
   Box<dynamic> readMarkersBox() => Hive.box<dynamic>(_kReadMarkers);
+
+  /// Plan/188 — box name for per-session last-opened stamps.
+  static const String kLastOpened = _kLastOpened;
+
+  /// Plan/188 — whether [lastOpenedBox] is currently open. Guards callers in
+  /// Hive-less tests or after `Hive.close()` in teardown.
+  bool get isLastOpenedBoxOpen => Hive.isBoxOpen(_kLastOpened);
+
+  /// Plan/188 — per-session last-opened epoch-ms stamps. Key is
+  /// `<epk>:<roomId>` (same shape as [readMarkersBox]); value is `int` ms.
+  Box<dynamic> lastOpenedBox() => Hive.box<dynamic>(_kLastOpened);
+
+  /// Plan/188 — epoch-ms when `(epk, roomId)` was last opened for reading,
+  /// or `null` when unknown (never opened or box closed).
+  int? lastOpenedAt(String epk, String roomId) {
+    if (!isLastOpenedBoxOpen) return null;
+    final raw = lastOpenedBox().get(sessionKey(epk, roomId));
+    return raw is num ? raw.toInt() : null;
+  }
+
+  /// Plan/188 — record that `(epk, roomId)` was opened for reading. Never
+  /// moves an existing stamp backwards (mirrors [markRead]).
+  void markOpened(String epk, String roomId, [int? atMs]) {
+    if (!isLastOpenedBoxOpen) return;
+    final ts = atMs ?? DateTime.now().millisecondsSinceEpoch;
+    final key = sessionKey(epk, roomId);
+    final box = lastOpenedBox();
+    final current = box.get(key);
+    if (current is! num || ts > current.toInt()) {
+      box.put(key, ts);
+    }
+  }
+
+  /// Plan/188 — remove the open stamp for a deleted session so it leaves no
+  /// orphan entry.
+  void deleteLastOpened(String epk, String roomId) {
+    if (!isLastOpenedBoxOpen) return;
+    lastOpenedBox().delete(sessionKey(epk, roomId));
+  }
 
   /// Plan/177 — name of the durable delegation-queue box (the queue
   /// checks `Hive.isBoxOpen` against it before reading).
@@ -201,7 +246,17 @@ class LocalBoxes {
   /// yet or no response yet). Same `ts`/`seq` tie-break as
   /// [lastUserPrompt]: `ts` is chronology, `seq` breaks ties for replayed
   /// history pages.
-  int? lastAssistantTs(String epk, String roomId) {
+  int? lastAssistantTs(String epk, String roomId) =>
+      _lastMessageTsFor(epk, roomId, role: 'assistant');
+
+  /// Plan/188 — epoch-ms of the session's most recent message row of any
+  /// role, or `null` when unknown (box not open yet or no rows). Same
+  /// `ts`/`seq` tie-break as [lastAssistantTs]; reads map fields directly
+  /// without JSON parsing.
+  int? lastMessageTs(String epk, String roomId) =>
+      _lastMessageTsFor(epk, roomId);
+
+  int? _lastMessageTsFor(String epk, String roomId, {String? role}) {
     if (!isMsgsBoxOpen(epk, roomId)) return null;
     final box = openMsgsBox(epk, roomId);
     var bestTs = -1;
@@ -210,7 +265,7 @@ class LocalBoxes {
     for (final entry in box.toMap().entries) {
       final value = entry.value;
       if (value is! Map) continue;
-      if (value['role'] != 'assistant') continue;
+      if (role != null && value['role'] != role) continue;
       final ts = (value['ts'] as num?)?.toInt() ?? 0;
       final seq = entry.key is int ? entry.key as int : -1;
       if (ts > bestTs || (ts == bestTs && seq > bestSeq)) {

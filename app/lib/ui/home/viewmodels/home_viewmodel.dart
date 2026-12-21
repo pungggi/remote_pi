@@ -10,7 +10,7 @@ import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:app/protocol/protocol.dart';
 import 'package:flutter/foundation.dart';
-import 'package:hive_flutter/hive_flutter.dart' show BoxX;
+import 'package:hive_flutter/hive_flutter.dart' show BoxEvent, BoxX;
 import 'package:app/ui/core/viewmodel/viewmodel.dart';
 import 'package:app/ui/home/states/home_state.dart';
 import 'package:app/ui/home/viewmodels/session_cleanup_report.dart';
@@ -77,6 +77,22 @@ class HomeViewModel extends ViewModel<HomeState> {
   StreamSubscription<ConnectionStatus>? _statusSub;
   bool _relayConnected = false;
   HomeGroupBy _homeGroupBy = HomeGroupBy.provider;
+  Set<HomeStatusBucket> _homeStatusFilter = HomeStatusBucket.values.toSet();
+  HomeSortBy _homeSortBy = HomeSortBy.name;
+  HomeSortDirection _homeSortDirection = HomeSortDirection.newestFirst;
+
+  // Plan/188 — per-session last-use cache (keyed 'stdB64(epk)|roomId').
+  // Populated on box open and updated incrementally from box watch events so
+  // sorting or widget build() never scans a Hive box.
+  final Map<String, int?> _lastMsgByKey = {};
+  final Map<String, int?> _lastOpenedByKey = {};
+  final Map<String, int?> _lastUseByKey = {};
+  final Map<String, StreamSubscription<BoxEvent>> _msgsWatchSubs = {};
+  final Map<String, String> _sessionKeyToCacheKey = {};
+  final Map<String, String> _cacheKeyToSessionKey = {};
+  final Set<String> _openingMsgsKeys = {};
+  StreamSubscription<BoxEvent>? _lastOpenedSub;
+  int _lastUseVersion = 0;
 
   /// Security fix 2026-08 (H2) — Online over a non-confidential transport
   /// (`ws://` to a non-loopback host). Drives the persistent banner.
@@ -135,6 +151,9 @@ class HomeViewModel extends ViewModel<HomeState> {
        _daemonReturnWait = daemonReturnWait,
        super(const HomeLoading()) {
     _homeGroupBy = _prefs.homeGroupBy;
+    _homeStatusFilter = _prefs.homeStatusFilter.toSet();
+    _homeSortBy = _prefs.homeSortBy;
+    _homeSortDirection = _prefs.homeSortDirection;
     _relayConnected = _conn.status is StatusOnline;
     _load();
     _presenceSub = _conn.presenceStream.listen(_onPresence);
@@ -208,6 +227,18 @@ class HomeViewModel extends ViewModel<HomeState> {
     if (s.groupBy != _homeGroupBy) {
       s = s.copyWith(groupBy: _homeGroupBy);
     }
+    if (!setEquals(s.statusFilter, _homeStatusFilter)) {
+      s = s.copyWith(statusFilter: Set.unmodifiable(_homeStatusFilter));
+    }
+    if (s.sortBy != _homeSortBy) {
+      s = s.copyWith(sortBy: _homeSortBy);
+    }
+    if (s.sortDirection != _homeSortDirection) {
+      s = s.copyWith(sortDirection: _homeSortDirection);
+    }
+    if (s.lastUseVersion != _lastUseVersion) {
+      s = s.copyWith(lastUseVersion: _lastUseVersion);
+    }
     final want = _reliabilityBannerWanted && !_reliabilityDismissed;
     if (s.showReliabilityBanner != want) {
       s = s.copyWith(showReliabilityBanner: want);
@@ -233,6 +264,240 @@ class HomeViewModel extends ViewModel<HomeState> {
     _homeGroupBy = value;
     _reemitHomeList();
     await _prefs.setHomeGroupBy(value);
+  }
+
+  // ---- Plan/188 — status filter & last-use sort ---------------------------
+
+  Set<HomeStatusBucket> get statusFilter =>
+      Set.unmodifiable(_homeStatusFilter);
+
+  HomeSortBy get sortBy => _homeSortBy;
+
+  HomeSortDirection get sortDirection => _homeSortDirection;
+
+  /// Classify [item] into its mutually exclusive status bucket using the same
+  /// inputs as `SessionTile._statusColor`, falling back to the last-known live
+  /// set during a relay outage so a dropped socket keeps each session's bucket.
+  HomeStatusBucket bucketOf(HomeItem item) {
+    final epk = item.peer.remoteEpk;
+    final roomId = item.room.roomId;
+    final lastKnownLive = _conn.isRoomLiveAsOfLastSnapshot(epk, roomId);
+    final working = _relayConnected
+        ? isRoomWorking(epk, roomId)
+        : (lastKnownLive && item.room.working);
+    final waitingForInput = _relayConnected
+        ? isRoomWaitingForInput(epk, roomId)
+        : (lastKnownLive && item.room.waitingForInput);
+    return homeStatusBucketFor(
+      isLive: isRoomOnline(item),
+      lastKnownLive: lastKnownLive,
+      keeper: item.room.keeper,
+      working: working,
+      waitingForInput: waitingForInput,
+      asking: isRoomAsking(epk, roomId),
+      relayConnected: _relayConnected,
+    );
+  }
+
+  /// Counts per bucket across ALL unfiltered items, so hidden buckets still
+  /// display accurate counts on their chips.
+  Map<HomeStatusBucket, int> get statusCounts {
+    final counts = <HomeStatusBucket, int>{
+      for (final b in HomeStatusBucket.values) b: 0,
+    };
+    for (final item in allItems) {
+      final bucket = bucketOf(item);
+      counts[bucket] = (counts[bucket] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  /// Toggle one status filter chip independently and persist the choice.
+  Future<void> toggleStatus(HomeStatusBucket bucket) async {
+    final next = _homeStatusFilter.toSet();
+    if (!next.remove(bucket)) next.add(bucket);
+    _homeStatusFilter = next;
+    _reemitHomeList();
+    await _prefs.setHomeStatusFilter(next);
+  }
+
+  /// Re-enable every status filter chip and persist the choice.
+  Future<void> showAllStatuses() async {
+    final all = HomeStatusBucket.values.toSet();
+    if (setEquals(_homeStatusFilter, all)) return;
+    _homeStatusFilter = all;
+    _reemitHomeList();
+    await _prefs.setHomeStatusFilter(all);
+  }
+
+  /// Change and persist the Home sort mode (`name` or `lastUse`).
+  Future<void> setSortBy(HomeSortBy value) async {
+    if (_homeSortBy == value) return;
+    _homeSortBy = value;
+    _reemitHomeList();
+    await _prefs.setHomeSortBy(value);
+  }
+
+  /// Change and persist the sort direction used in `lastUse` mode.
+  Future<void> setSortDirection(HomeSortDirection value) async {
+    if (_homeSortDirection == value) return;
+    _homeSortDirection = value;
+    _reemitHomeList();
+    await _prefs.setHomeSortDirection(value);
+  }
+
+  /// Cached last-use timestamp (later of last known message and last opened),
+  /// or `null` when unknown. Pure O(1) map lookup — never scans a Hive box.
+  DateTime? lastUseAt(HomeItem item) {
+    final ms =
+        _lastUseByKey[_itemCacheKey(item.peer.remoteEpk, item.room.roomId)];
+    return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
+  static String _itemCacheKey(String epk, String roomId) =>
+      '${toStandardB64(epk)}|$roomId';
+
+  void _ensureLastOpenedSubscription() {
+    if (_lastOpenedSub != null || !_boxes.isLastOpenedBoxOpen) return;
+    _lastOpenedSub = _boxes.lastOpenedBox().watch().listen(_onLastOpenedEvent);
+  }
+
+  void _onLastOpenedEvent(BoxEvent event) {
+    if (_disposed) return;
+    final keyObj = event.key;
+    if (keyObj is! String) return;
+    final cacheKey = _sessionKeyToCacheKey[keyObj];
+    if (cacheKey == null) return;
+    final nextOpened = event.deleted
+        ? null
+        : (event.value is num ? (event.value as num).toInt() : null);
+    _lastOpenedByKey[cacheKey] = nextOpened;
+    if (_recomputeLastUse(cacheKey)) {
+      _reemitHomeList();
+    }
+  }
+
+  bool _recomputeLastUse(String cacheKey) {
+    final next = combineLastUseMs(
+      lastMessageMs: _lastMsgByKey[cacheKey],
+      lastOpenedMs: _lastOpenedByKey[cacheKey],
+    );
+    if (_lastUseByKey.containsKey(cacheKey) && _lastUseByKey[cacheKey] == next) {
+      return false;
+    }
+    _lastUseByKey[cacheKey] = next;
+    _lastUseVersion++;
+    return true;
+  }
+
+  void _ensureLastUseWatch(String epk, String roomId) {
+    if (_disposed || !LocalBoxes.isInitialized || roomId == kDeviceRoom) return;
+    _ensureLastOpenedSubscription();
+    final cacheKey = _itemCacheKey(epk, roomId);
+    final sessKey = LocalBoxes.sessionKey(epk, roomId);
+    _sessionKeyToCacheKey[sessKey] = cacheKey;
+    _cacheKeyToSessionKey[cacheKey] = sessKey;
+    final openedMs = _boxes.lastOpenedAt(epk, roomId);
+    _lastOpenedByKey[cacheKey] = openedMs;
+    if (_msgsWatchSubs.containsKey(cacheKey)) {
+      _recomputeLastUse(cacheKey);
+      return;
+    }
+    if (_boxes.isMsgsBoxOpen(epk, roomId)) {
+      _lastMsgByKey[cacheKey] = _boxes.lastMessageTs(epk, roomId);
+      _recomputeLastUse(cacheKey);
+      _msgsWatchSubs[cacheKey] = _boxes
+          .openMsgsBox(epk, roomId)
+          .watch()
+          .listen((event) => _onMsgsBoxEvent(epk, roomId, cacheKey, event));
+    } else {
+      _recomputeLastUse(cacheKey);
+    }
+  }
+
+  void _onMsgsBoxEvent(
+    String epk,
+    String roomId,
+    String cacheKey,
+    BoxEvent event,
+  ) {
+    if (_disposed) return;
+    if (event.deleted) {
+      _lastMsgByKey[cacheKey] = _boxes.lastMessageTs(epk, roomId);
+    } else if (event.value is Map) {
+      final raw = event.value as Map;
+      final ts = (raw['ts'] as num?)?.toInt() ?? 0;
+      final current = _lastMsgByKey[cacheKey];
+      if (current == null || ts >= current) {
+        _lastMsgByKey[cacheKey] = ts;
+      } else {
+        return; // older row (e.g. backward history page) — cannot change max
+      }
+    } else {
+      return;
+    }
+    if (_recomputeLastUse(cacheKey)) {
+      _reemitHomeList();
+    }
+  }
+
+  void _syncLastUseWatches(
+    List<PeerRecord> peers,
+    Map<String, List<RoomInfo>> roomsByPeer,
+  ) {
+    if (_disposed || !LocalBoxes.isInitialized) return;
+    final activeKeys = <String>{};
+    for (final p in peers) {
+      final rooms = roomsByPeer[toStandardB64(p.remoteEpk)] ?? const <RoomInfo>[];
+      for (final r in rooms) {
+        if (r.roomId == kDeviceRoom) continue;
+        final cacheKey = _itemCacheKey(p.remoteEpk, r.roomId);
+        activeKeys.add(cacheKey);
+        _ensureLastUseWatch(p.remoteEpk, r.roomId);
+        if (!_boxes.isMsgsBoxOpen(p.remoteEpk, r.roomId)) {
+          unawaited(_openMsgsBoxForLastUse(p.remoteEpk, r.roomId, cacheKey));
+        }
+      }
+    }
+    _pruneLastUseWatches(activeKeys);
+  }
+
+  Future<void> _openMsgsBoxForLastUse(
+    String epk,
+    String roomId,
+    String cacheKey,
+  ) async {
+    if (_disposed || !LocalBoxes.isInitialized) return;
+    if (!_openingMsgsKeys.add(cacheKey)) return;
+    try {
+      await _boxes.msgsBox(epk, roomId);
+      if (_disposed) return;
+      final prevVersion = _lastUseVersion;
+      _ensureLastUseWatch(epk, roomId);
+      if (_lastUseVersion != prevVersion) _reemitHomeList();
+    } catch (_) {
+      /* best-effort — last-use falls back to open stamp or unknown */
+    } finally {
+      _openingMsgsKeys.remove(cacheKey);
+    }
+  }
+
+  void _pruneLastUseWatches(Set<String> activeKeys) {
+    final removed = _cacheKeyToSessionKey.keys
+        .where((k) => !activeKeys.contains(k))
+        .toList();
+    for (final key in removed) {
+      _dropLastUseWatch(key);
+    }
+  }
+
+  void _dropLastUseWatch(String cacheKey) {
+    _msgsWatchSubs.remove(cacheKey)?.cancel();
+    final sessKey = _cacheKeyToSessionKey.remove(cacheKey);
+    if (sessKey != null) _sessionKeyToCacheKey.remove(sessKey);
+    _lastMsgByKey.remove(cacheKey);
+    _lastOpenedByKey.remove(cacheKey);
+    _lastUseByKey.remove(cacheKey);
   }
 
   /// Plan 116 — user dismissed the banner; don't nag again until the
@@ -352,7 +617,10 @@ class HomeViewModel extends ViewModel<HomeState> {
     }
     unawaited(
       _boxes.msgsBox(epk, roomId).then((_) {
-        if (!_disposed) _reemitHomeList();
+        if (!_disposed) {
+          _ensureLastUseWatch(epk, roomId);
+          _reemitHomeList();
+        }
       }),
     );
     return markers;
@@ -399,6 +667,7 @@ class HomeViewModel extends ViewModel<HomeState> {
     // subscribe also covers rooms (plan 17 — replay block in
     // ConnectionManager sends both presence and rooms subscribes).
     _conn.subscribeToPeers(peers.map((p) => p.remoteEpk).toList());
+    _syncLastUseWatches(peers, _conn.roomsSnapshot);
     _emitHome(
       HomeList(
         peers: peers,
@@ -421,6 +690,7 @@ class HomeViewModel extends ViewModel<HomeState> {
   void _onRooms(Map<String, List<RoomInfo>> snapshot) {
     final s = state;
     if (s is! HomeList) return;
+    _syncLastUseWatches(s.peers, snapshot);
     _emitHome(s.copyWith(roomsByPeer: snapshot));
   }
 
@@ -527,15 +797,28 @@ class HomeViewModel extends ViewModel<HomeState> {
   bool _roomOnline(String epk, RoomInfo room) =>
       !room.keeper && _relayConnected && _conn.isRoomLive(epk, room.roomId);
 
-  /// One combined session list: live, cached/offline, and keeper mirrors.
+  /// Unfiltered session list: live, cached/offline, and keeper mirrors.
   /// Keeper mirrors sort last so real sessions stay prominent.
-  List<HomeItem> get visibleItems {
+  List<HomeItem> get allItems {
     final s = state;
     if (s is! HomeList) return const [];
     return s.items(normalizeEpk: normalizeEpkForLookup)..sort((a, b) {
       if (a.room.keeper == b.room.keeper) return 0;
       return a.room.keeper ? 1 : -1;
     });
+  }
+
+  /// Session list after applying [statusFilter] and [sortBy]/[sortDirection].
+  /// Default settings (all buckets enabled, sort by name) match [allItems].
+  List<HomeItem> get visibleItems {
+    final filtered = [
+      for (final item in allItems)
+        if (_homeStatusFilter.contains(bucketOf(item))) item,
+    ];
+    if (_homeSortBy == HomeSortBy.lastUse) {
+      return sortHomeItemsByLastUse(filtered, lastUseAt, _homeSortDirection);
+    }
+    return filtered;
   }
 
   /// The active grouped projection for the Home session list. Includes the
@@ -615,8 +898,13 @@ class HomeViewModel extends ViewModel<HomeState> {
 
   /// Long-press menu — delete a cached room locally. Caller should
   /// gate on `!isRoomLive` (only offline rooms can be removed).
-  Future<void> deleteRoom(String epk, String roomId) =>
-      _conn.deleteCachedRoom(epk, roomId);
+  Future<void> deleteRoom(String epk, String roomId) async {
+    await _conn.deleteCachedRoom(epk, roomId);
+    _dropLastUseWatch(_itemCacheKey(epk, roomId));
+    if (LocalBoxes.isInitialized && _boxes.isLastOpenedBoxOpen) {
+      _boxes.deleteLastOpened(epk, roomId);
+    }
+  }
 
   // ---- Plan/148 — offline worktree cleanup ---------------------------------
 
@@ -1458,6 +1746,18 @@ class HomeViewModel extends ViewModel<HomeState> {
     _completion.removeListener(_reemitHomeList);
     _pendingAskSub?.cancel();
     _pendingAskSub = null;
+    _lastOpenedSub?.cancel();
+    _lastOpenedSub = null;
+    for (final sub in _msgsWatchSubs.values) {
+      sub.cancel();
+    }
+    _msgsWatchSubs.clear();
+    _sessionKeyToCacheKey.clear();
+    _cacheKeyToSessionKey.clear();
+    _openingMsgsKeys.clear();
+    _lastMsgByKey.clear();
+    _lastOpenedByKey.clear();
+    _lastUseByKey.clear();
     super.dispose();
   }
 }

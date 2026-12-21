@@ -12,6 +12,15 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ### Added
 
+- **Home status filter and sort by last use (plan/188)**: Home now has
+  combinable `SHOW` chips (`Working`, `Online`, `Offline`) with counts over
+  all sessions, plus a `SORT` toggle (`Name` / `Last use` with newest/oldest
+  direction). Sorting by `Last use` shows a flat list with each session's
+  last-use time (later of newest known message and last opened, or `unknown`
+  sorted last) and keeps the grouping control visible but disabled. Filter
+  and sort choices persist across restarts, and relay outages keep each
+  session's last-known bucket.
+
 - **Bass TAB sheets (plan/179)**: a transcription pushed as
   `bass-tab-v1` JSON used to open as raw text, which nobody can read on a
   phone. It now opens as a full-screen, interactive TAB sheet.
