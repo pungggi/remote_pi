@@ -142,6 +142,29 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   - **Guard**: `src/tool_surface.test.ts` fails when the declared schema
     passes 3,200 tokens.
 
+### Fixed
+
+- **Cleaning up an offline session removes it for good (plans 148 and 158
+  regression, pi-extension + app)**. On the phone, "Clean up" often left
+  the tile in place, and a session listed under "Unknown provider" could
+  come back as a second tile next to the live one.
+  - **Extension**: `forget_room_request` pruned `rooms.json` and replied at
+    once, while the room-keeper released its socket only on the next sweep
+    (up to 60 s). Until then the relay kept announcing the mirror, and the
+    phone re-added the tile it had just deleted. The keeper now releases
+    the room before the reply is sent.
+  - **Still answers on a failed release**: if releasing throws or rejects,
+    the reply goes out unchanged and the next keeper sweep finishes the job.
+  - **App**: `RoomInfo.copyWith`, `==` and `hashCode` ignored `keeper`. A
+    room-meta update or a local rename on a keeper mirror turned it into a
+    plain cached room, which `RoomEnded` then kept as a duplicate next to
+    the live session. The flag now survives every copy and comparison.
+  - **App**: `RoomEnded` persists the removal of a keeper mirror, so a cold
+    start no longer restores it. `deleteCachedRoom` also drops the room
+    from the live set, so the next rooms snapshot cannot re-add it.
+  - **Compatibility**: no wire change. An older extension still cleans up
+    when its next keeper sweep runs; an older app keeps the old behaviour.
+
 ## [0.10.18] - 2026-12-17
 
 Release of the extension only (`pi-extension`). The app keeps its own

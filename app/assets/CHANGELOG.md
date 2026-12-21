@@ -30,6 +30,21 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ### Fixed
 
+- **A cleaned-up offline session no longer stays or comes back as a second
+  tile** (plans 148 and 158 regression, app part; owner report 2026-12-21).
+  Cleaning up a session under "Unknown provider" often did nothing visible,
+  and sometimes a second tile appeared next to the live session.
+  - **Keeper flag**: `RoomInfo.copyWith`, `==` and `hashCode` ignored
+    `keeper`. A room-meta update or a rename on a keeper mirror (the
+    sessions listed under "Unknown provider") turned it into a plain cached
+    room. `RoomEnded` then kept it as a duplicate next to the live session.
+  - **No resurrection**: `RoomEnded` now persists the removal of a keeper
+    mirror, so a cold start no longer restores it.
+  - **No re-add**: deleting a cached room also drops it from the live set,
+    so the next rooms snapshot cannot bring the tile straight back.
+  - **Needs the matching extension** for the other half of the fix: it
+    releases the keeper room before answering `forget_room_request`. With an
+    older extension, the tile can stay until the keeper's next sweep.
 - **"Start session" and "Open terminal" survive a reconnect and heal a
   silent device daemon** (issues #154 and #144, app part).
   - **Wait instead of "offline"** (issue #154). The action channel follows
