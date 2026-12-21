@@ -34,12 +34,18 @@
  */
 import { existsSync, readdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import type { ClientMessage } from "../protocol/types.js";
+import type { ClientMessage, ServerMessage } from "../protocol/types.js";
 import type { ActionReplySender } from "./handlers.js";
 import { forgetRoom, readRoomsRegistry } from "../session/rooms_registry.js";
 import { encodeCwd, sessionsRoot } from "../session/file_index.js";
 
 type ForgetRoomRequestMsg = Extract<ClientMessage, { type: "forget_room_request" }>;
+
+export interface ForgetRoomDeps {
+  /** Ask the supervisor's room-keeper to drop the forgotten room right away
+   *  instead of waiting up to 60 s for the next sweep. */
+  releaseRoom?: (roomId: string) => Promise<boolean>;
+}
 
 /** Deletes the room's transcript files. Returns what happened, for the reply. */
 export function deleteRoomHistory(
@@ -103,7 +109,11 @@ export function deleteRoomHistory(
  * when the registry write itself throws — everything else is reported via
  * fields + note. History runs first so every crash window is recoverable.
  */
-export function handleForgetRoom(sender: ActionReplySender, msg: ForgetRoomRequestMsg): void {
+export function handleForgetRoom(
+  sender: ActionReplySender,
+  msg: ForgetRoomRequestMsg,
+  deps: ForgetRoomDeps = {},
+): void {
   // Read BEFORE pruning: the entry carries the cwd (transcript folder) and
   // the Pi sessionId (exact file match).
   const entry = readRoomsRegistry().get(msg.room_id);
@@ -143,7 +153,7 @@ export function handleForgetRoom(sender: ActionReplySender, msg: ForgetRoomReque
     return;
   }
 
-  sender.send({
+  const reply: Extract<ServerMessage, { type: "forget_room_result" }> = {
     type: "forget_room_result",
     in_reply_to: msg.id,
     ok: true,
@@ -153,5 +163,34 @@ export function handleForgetRoom(sender: ActionReplySender, msg: ForgetRoomReque
     registry_removed: registryRemoved,
     ...(historyRemoved !== undefined ? { history_removed: historyRemoved } : {}),
     ...(historyNote !== undefined ? { history_note: historyNote } : {}),
-  });
+  };
+
+  if (!deps.releaseRoom) {
+    sender.send(reply);
+    return;
+  }
+
+  // Release the keeper connection before replying so the phone's subsequent
+  // local delete and rooms_check do not race a socket waiting for sweep().
+  let releasing: Promise<boolean>;
+  try {
+    releasing = deps.releaseRoom(msg.room_id);
+  } catch (err) {
+    // Registry entry is already pruned; the next keeper sweep releases it.
+    console.warn(
+      `[remote-pi] event=forget_room_release_failed room=${msg.room_id} error=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
+    );
+    sender.send(reply);
+    return;
+  }
+  void releasing.then(
+    () => sender.send(reply),
+    (err) => {
+      // Registry entry is already pruned; the next keeper sweep releases it.
+      console.warn(
+        `[remote-pi] event=forget_room_release_failed room=${msg.room_id} error=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
+      );
+      sender.send(reply);
+    },
+  );
 }

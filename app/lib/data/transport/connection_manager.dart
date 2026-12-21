@@ -1154,6 +1154,12 @@ class ConnectionManager extends Service {
         // genuine new rising edge (not a no-op against a stale observation).
         _waitingForInputSeen.remove('$key:$roomId');
         if (removed || wasKeeperMirror) roomsDirty = true;
+        if (wasKeeperMirror) {
+          // Persist keeper removal so a cold start cannot restore the
+          // released mirror as a keeper=false offline tile.
+          // ignore: unawaited_futures
+          _persistRoomsForPeer(key);
+        }
       case RouteError(:final peer, :final room):
         // Plan/137 — the relay NACKed an envelope addressed to (peer,
         // room): no live connection there right now. Fan the event out
@@ -1727,6 +1733,11 @@ class ConnectionManager extends Service {
     if (list != null) {
       list.removeWhere((r) => r.roomId == roomId);
       if (list.isEmpty) _roomsByPeer.remove(key);
+    }
+    final live = _liveRoomIds[key];
+    if (live != null) {
+      live.remove(roomId);
+      if (live.isEmpty) _liveRoomIds.remove(key);
     }
     final cached = await _storage.loadRooms(epk);
     final pruned = cached.where((c) => c.roomId != roomId).toList();

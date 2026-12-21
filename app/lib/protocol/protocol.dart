@@ -558,6 +558,7 @@ class RoomInfo {
     Object? git = _kRoomInfoUnset,
     Object? contextUsage = _kRoomInfoUnset,
     Object? planUsage = _kRoomInfoUnset,
+    bool? keeper,
     Object? ghRef = _kRoomInfoUnset,
     Object? ghSuggestion = _kRoomInfoUnset,
     Object? stats = _kRoomInfoUnset,
@@ -583,6 +584,7 @@ class RoomInfo {
     planUsage: identical(planUsage, _kRoomInfoUnset)
         ? this.planUsage
         : planUsage as PlanUsage?,
+    keeper: keeper ?? this.keeper,
     ghRef: identical(ghRef, _kRoomInfoUnset) ? this.ghRef : ghRef as GhRef?,
     ghSuggestion: identical(ghSuggestion, _kRoomInfoUnset)
         ? this.ghSuggestion
@@ -608,6 +610,7 @@ class RoomInfo {
       other.git == git &&
       other.contextUsage == contextUsage &&
       other.planUsage == planUsage &&
+      other.keeper == keeper &&
       other.ghRef == ghRef &&
       other.ghSuggestion == ghSuggestion &&
       other.stats == stats;
@@ -627,6 +630,7 @@ class RoomInfo {
     git,
     contextUsage,
     planUsage,
+    keeper,
     ghRef,
     ghSuggestion,
     stats,

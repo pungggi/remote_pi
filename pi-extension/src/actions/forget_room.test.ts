@@ -165,4 +165,59 @@ describe("handleForgetRoom (plan/158)", () => {
     expect(reply.ok).toBe(true);
     expect(reply.registry_removed).toBe(false);
   });
+
+  it("releases the keeper room before replying forget_room_result", async () => {
+    isolateHome();
+    const p = roomsRegistryPath();
+    upsertRoom({ cwd: "C:\\proj", roomId: "keptDel", lastSeenAt: 1 }, p);
+    const events: string[] = [];
+    const sender: ActionReplySender = {
+      send: () => {
+        events.push("reply");
+      },
+    };
+    let resolveRelease!: (dropped: boolean) => void;
+    const releaseRoom = (roomId: string) => {
+      events.push(`release:${roomId}`);
+      return new Promise<boolean>((resolve) => {
+        resolveRelease = resolve;
+      });
+    };
+
+    handleForgetRoom(
+      sender,
+      { type: "forget_room_request", id: "r5", room_id: "keptDel" },
+      { releaseRoom },
+    );
+
+    expect(events).toEqual(["release:keptDel"]);
+    resolveRelease(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(events).toEqual(["release:keptDel", "reply"]);
+  });
+
+  it("still replies ok:true when releaseRoom rejects (next sweep cleans up)", async () => {
+    isolateHome();
+    const p = roomsRegistryPath();
+    upsertRoom({ cwd: "C:\\proj", roomId: "keptErr", lastSeenAt: 1 }, p);
+    const sender = recorder();
+    let releaseCalled = false;
+
+    handleForgetRoom(
+      sender,
+      { type: "forget_room_request", id: "r6", room_id: "keptErr" },
+      {
+        releaseRoom: async () => {
+          releaseCalled = true;
+          throw new Error("supervisor offline");
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(releaseCalled).toBe(true);
+    const reply = sender.sent[0] as Extract<ServerMessage, { type: "forget_room_result" }>;
+    expect(reply.ok).toBe(true);
+    expect(reply.registry_removed).toBe(true);
+  });
 });

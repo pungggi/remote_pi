@@ -7057,7 +7057,7 @@ export function _routeClientMessageFrom(
     // and optionally delete the transcripts. Device-daemon served, like the
     // other offline-session actions.
     case "forget_room_request":
-      handleForgetRoom(sender, msg);
+      handleForgetRoom(sender, msg, { releaseRoom: _claimRoomFromKeeper });
       break;
     // Plan/121 — list git projects discovered under the configured roots
     // (device daemon serves this so the phone can show a Projects list with
