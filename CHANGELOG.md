@@ -108,6 +108,28 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     `denied`.
 - **Relay: deterministic `rooms` snapshot ordering** (plan/164). `rooms_of` returned `HashMap::into_values()`, so the snapshot serialized in a different order on every call: the per-conn byte-identical dedup could never suppress `rooms_check` replies, the phone app saw every reply as "changed", and the resulting re-poll loop pushed ~60 full snapshots/s onto the same WebSocket that carries `agent_chunk` — starving response streaming. Snapshots are now sorted by `room_id`; regression test covers multi-room suppression (single-room tests could never catch the ordering bug). The firehose 10s window log now also attributes rooms traffic (`rooms_poll_top`, `rooms_sent_conn_top`, `rooms_sent_target_top`). Measured: 623 replies/10s → 3.
 
+### Fixed
+
+- **A cleaned-up offline session no longer stays or comes back as a second
+  tile** (plans 148 and 158 regression, app part). `RoomInfo.copyWith`, `==`
+  and `hashCode` ignored `keeper`. A room-meta update or a local rename on a
+  keeper mirror (the sessions listed under "Unknown provider") turned it into
+  a plain cached room, which `RoomEnded` then kept as a duplicate next to the
+  live session.
+  - **No resurrection**: `RoomEnded` now persists the removal of a keeper
+    mirror, so a cold start no longer restores it.
+  - **No re-add**: `deleteCachedRoom` also drops the room from the live set,
+    so the next rooms snapshot cannot add it straight back.
+  - **Needs remote-pi 0.10.19 or later on the computer** for the other half
+    of the fix: the keeper releases the room before answering
+    `forget_room_request`. With an older extension the tile can stay until
+    the keeper's next sweep.
+
+## [0.10.19] - 2026-12-22
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
 ### Changed
 
 - **Smaller tool surface for Pi sessions (pi-extension)**. The sixteen tools
@@ -144,26 +166,21 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
-- **Cleaning up an offline session removes it for good (plans 148 and 158
-  regression, pi-extension + app)**. On the phone, "Clean up" often left
-  the tile in place, and a session listed under "Unknown provider" could
-  come back as a second tile next to the live one.
-  - **Extension**: `forget_room_request` pruned `rooms.json` and replied at
-    once, while the room-keeper released its socket only on the next sweep
-    (up to 60 s). Until then the relay kept announcing the mirror, and the
-    phone re-added the tile it had just deleted. The keeper now releases
-    the room before the reply is sent.
+- **Cleaning up an offline session releases the room before the phone hears
+  back (plans 148 and 158 regression, pi-extension part)**. On the phone,
+  "Clean up" often left the tile in place.
+  - **Before**: `forget_room_request` pruned `rooms.json` and replied within
+    milliseconds, while the room-keeper released its socket only on its next
+    sweep (up to 60 s). Until then the relay kept announcing the mirror, and
+    the phone re-added the tile it had just deleted.
+  - **Now**: `handleForgetRoom` takes a `releaseRoom` step, and `main.ts`
+    passes the keeper claim, so the keeper releases the room before the
+    reply is sent.
   - **Still answers on a failed release**: if releasing throws or rejects,
     the reply goes out unchanged and the next keeper sweep finishes the job.
-  - **App**: `RoomInfo.copyWith`, `==` and `hashCode` ignored `keeper`. A
-    room-meta update or a local rename on a keeper mirror turned it into a
-    plain cached room, which `RoomEnded` then kept as a duplicate next to
-    the live session. The flag now survives every copy and comparison.
-  - **App**: `RoomEnded` persists the removal of a keeper mirror, so a cold
-    start no longer restores it. `deleteCachedRoom` also drops the room
-    from the live set, so the next rooms snapshot cannot re-add it.
-  - **Compatibility**: no wire change. An older extension still cleans up
-    when its next keeper sweep runs; an older app keeps the old behaviour.
+    Both paths log with `console.warn`.
+  - **Compatibility**: no wire change. The app half of the fix ships with the
+    app. An older app keeps the old behaviour until its next release.
 
 ## [0.10.18] - 2026-12-17
 
