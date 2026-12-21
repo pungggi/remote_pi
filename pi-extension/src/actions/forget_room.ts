@@ -175,15 +175,21 @@ export function handleForgetRoom(
   let releasing: Promise<boolean>;
   try {
     releasing = deps.releaseRoom(msg.room_id);
-  } catch {
+  } catch (err) {
     // Registry entry is already pruned; the next keeper sweep releases it.
+    console.warn(
+      `[remote-pi] event=forget_room_release_failed room=${msg.room_id} error=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
+    );
     sender.send(reply);
     return;
   }
   void releasing.then(
     () => sender.send(reply),
-    () => {
+    (err) => {
       // Registry entry is already pruned; the next keeper sweep releases it.
+      console.warn(
+        `[remote-pi] event=forget_room_release_failed room=${msg.room_id} error=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
+      );
       sender.send(reply);
     },
   );
