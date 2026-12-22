@@ -9656,3 +9656,211 @@ describe("tool surface wiring (session_start)", () => {
     expect(h.exposureOf("model_set")).toBe("direct");
   });
 });
+
+// ── Plan/190 — interactive Pi dialogs reach the remote client ────────────────
+//
+// The harness below is a faithful replica of how Pi hands dialogs to
+// extensions (@earendil-works/pi-coding-agent 1.11.0,
+// dist/core/extensions/runner.js): `wrapUIPromptContext` (:366-374) builds ONE
+// object that every extension sees as `ctx.ui`, and `withUIPrompt`
+// (:376-401) emits `ui_prompt_start` / `ui_prompt_end` from a microtask with
+// `kind` + `title` only. The mode's own dialogs sit behind it: the TUI closes
+// on `opts.signal` (interactive-mode.js:2337-2390), the RPC adapter waits for
+// an `extension_ui_response` that the Piper supervisor never sends.
+
+type FakeDialogWaiter = { kind: string; answer: (value: unknown) => void };
+
+function fakePiHost(
+  h: ReturnType<typeof captureEventHarness>,
+  mode: "tui" | "rpc",
+): {
+  ctx: Record<string, unknown>;
+  ui: Record<string, (...args: unknown[]) => unknown> & { notify: () => void };
+  calls: Array<{ kind: string; args: unknown[] }>;
+  /** The dialogs the desktop user can still answer, oldest first. */
+  waiting: FakeDialogWaiter[];
+} {
+  const calls: Array<{ kind: string; args: unknown[] }> = [];
+  const waiting: FakeDialogWaiter[] = [];
+  const ctx: Record<string, unknown> = {
+    mode,
+    hasUI: true,
+    cwd: "/tmp/remote-pi-190",
+    isIdle: () => true,
+    abort: () => undefined,
+  };
+  const emit = (event: AnyEvent) => {
+    void h.handler(event.type)(event, ctx);
+  };
+  let depth = 0;
+  let active: { kind: string; title?: string } | undefined;
+  const withPrompt = <T>(kind: string, title: string | undefined, run: () => Promise<T>): Promise<T> => {
+    const outer = depth++ === 0;
+    if (outer) {
+      active = { kind, title };
+      queueMicrotask(() => emit({ type: "ui_prompt_start", reason: "ui_prompt", kind, ...(title ? { title } : {}) }));
+    }
+    const finish = () => {
+      if (--depth > 0) return;
+      depth = 0;
+      const prompt = active ?? { kind, title };
+      active = undefined;
+      queueMicrotask(() => emit({
+        type: "ui_prompt_end", reason: "ui_prompt", kind: prompt.kind,
+        ...(prompt.title ? { title: prompt.title } : {}),
+      }));
+    };
+    try {
+      return run().finally(finish);
+    } catch (err) {
+      finish();
+      throw err;
+    }
+  };
+  /** The mode's own dialog. An abort signal closes it with `cancelValue`
+   *  (TUI + RPC alike). In TUI mode a human can answer through `waiting`;
+   *  in RPC mode nobody ever does. */
+  const localDialog = <T>(kind: string, cancelValue: T, opts?: { signal?: AbortSignal }): Promise<T> =>
+    new Promise<T>((resolve) => {
+      if (opts?.signal?.aborted) {
+        resolve(cancelValue);
+        return;
+      }
+      const onAbort = () => resolve(cancelValue);
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      waiting.push({
+        kind,
+        answer: (value) => {
+          opts?.signal?.removeEventListener("abort", onAbort);
+          resolve(value as T);
+        },
+      });
+    });
+  const local = {
+    select: (title: string, _options: string[], opts?: { signal?: AbortSignal }) => localDialog<string | undefined>("select", undefined, opts),
+    confirm: (_title: string, _message: string, opts?: { signal?: AbortSignal }) => localDialog<boolean>("confirm", false, opts),
+    input: (_title: string, _placeholder?: string, opts?: { signal?: AbortSignal }) => localDialog<string | undefined>("input", undefined, opts),
+    editor: () => localDialog<string | undefined>("editor", undefined),
+    notify: () => undefined,
+  };
+  const wrap = (kind: string, title: (args: unknown[]) => string | undefined, run: (args: unknown[]) => Promise<unknown>) =>
+    (...args: unknown[]) => {
+      calls.push({ kind, args });
+      return withPrompt(kind, title(args), () => run(args));
+    };
+  const ui = {
+    ...local,
+    select: wrap("select", (a) => a[0] as string, (a) => local.select(a[0] as string, a[1] as string[], a[2] as { signal?: AbortSignal } | undefined)),
+    confirm: wrap("confirm", (a) => a[0] as string, (a) => local.confirm(a[0] as string, a[1] as string, a[2] as { signal?: AbortSignal } | undefined)),
+    input: wrap("input", (a) => a[0] as string, (a) => local.input(a[0] as string, a[1] as string | undefined, a[2] as { signal?: AbortSignal } | undefined)),
+    editor: wrap("editor", (a) => a[0] as string, (a) => local.editor()),
+    custom: wrap("custom", () => undefined, () => localDialog<undefined>("custom", undefined)),
+  };
+  ctx.ui = ui;
+  return { ctx, ui, calls, waiting };
+}
+
+/** Frames the Pi sent to one owner after `from`, decoded. */
+function ownerFramesAfter(peer: string, from: number): Array<{ peer: string; inner: { type: string; [k: string]: unknown } }> {
+  return relayRef.current!.send.mock.calls.slice(from)
+    .map((c) => c[0] as string)
+    .map(decodeSentCt)
+    .filter((d) => d.peer === peer);
+}
+
+const flushMicrotasks = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+describe("plan/190: interactive Pi dialogs reach the remote client", () => {
+  const APP_PEER_ID = "owner190__12345678";
+
+  beforeEach(async () => {
+    _resetInnerSigStateForTest();
+    vi.clearAllMocks();
+    _knownPeers.length = 0;
+    _addedPeers.length = 0;
+    _removedPeers.length = 0;
+    _consumeCalls.length = 0;
+    _tokenStatus = "ok";
+    relayRef.current = null;
+    relayInstances.length = 0;
+    _defaultConnectImpl = async () => undefined;
+    const qr = await import("./pairing/qr.js");
+    (qr.qrSession.consumeToken as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      (token: string) => { _consumeCalls.push(token); return _tokenStatus; },
+    );
+    const stop = captureHandler("remote-pi stop");
+    await stop("", makeMockCtx());
+  });
+
+  /** Bring up the session of the photo: relay on, one owner attached, the
+   *  harness `pi` bound so `ctx.ui` is the runner-wrapped object. */
+  async function pairedSession(mode: "tui" | "rpc"): Promise<ReturnType<typeof fakePiHost>> {
+    const h = captureEventHarness();
+    const host = fakePiHost(h, mode);
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+    host.ctx.ui = host.ui;
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+    return host;
+  }
+
+  test("plan/190 photo path: a foreign ctx.ui.confirm in before_agent_start, after a compaction, reaches the paired app and its answer resolves the call", async () => {
+    const h = captureEventHarness();
+    const host = fakePiHost(h, "tui");
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+
+    // The session of the photo: session start, compaction, then the turn.
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+    h.handler("session_before_compact")({ type: "session_before_compact" }, host.ctx);
+    h.handler("session_compact")(
+      { type: "session_compact", compactionEntry: { summary: "s", tokensBefore: 292_504 } },
+      host.ctx,
+    );
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    // pi-multimodal-proxy extensions/vision-proxy.ts:3443, inside its
+    // before_agent_start handler (:3202).
+    const answer = host.ui.confirm(
+      "Save downloaded video?",
+      '"Mistral 5 Nano is HERE and It Runs on Your 12GB+ GPUs"\n\n22.2 MB — save to your Downloads folder?',
+    ) as Promise<boolean>;
+    await flushMicrotasks();
+
+    const requests = ownerFramesAfter(APP_PEER_ID, sendsBefore)
+      .filter((d) => d.inner.type === "extension_ui_request" && d.inner["method"] !== "notify");
+    expect(requests).toHaveLength(1);
+    const request = requests[0]!.inner;
+    expect(request).toEqual({
+      type: "extension_ui_request",
+      id: expect.stringMatching(/^rpui-/),
+      method: "confirm",
+      title: "Save downloaded video?",
+      message: '"Mistral 5 Nano is HERE and It Runs on Your 12GB+ GPUs"\n\n22.2 MB — save to your Downloads folder?',
+    });
+
+    // The phone answers No.
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "extension_ui_response", id: request["id"] as string, confirmed: false,
+    }));
+    await expect(answer).resolves.toBe(false);
+
+    // The desktop dialog is closed through its own signal and the phone
+    // sheet gets its terminal notify.
+    expect(host.waiting).toHaveLength(0);
+    const dismiss = ownerFramesAfter(APP_PEER_ID, sendsBefore)
+      .filter((d) => d.inner.type === "extension_ui_request" && d.inner["method"] === "notify");
+    expect(dismiss.some((d) => d.inner["id"] === request["id"])).toBe(true);
+    expect(_getRoomMetaForTest()?.waiting_for_input).toBe(false);
+  });
+});
