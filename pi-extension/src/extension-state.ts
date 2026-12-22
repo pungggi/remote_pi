@@ -41,7 +41,7 @@ import { SeenReceipts } from "./session/receipts.js";
 import { createOriginState, type OriginState } from "./session/message_origins.js";
 import { interruptDefaultEnabled } from "./session/interrupt_policy.js";
 import type { Ed25519Keypair } from "./pairing/crypto.js";
-import type { JournaledFrame, QueuedMessageItem, ThinkingLevel, WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
+import type { JournaledFrame, QueuedMessageItem, ThinkingLevel, WireGhRef, WireGitStatus, WireImage, WireSessionStats } from "./protocol/types.js";
 import type { PlanUsage } from "./plan-usage.js";
 
 // ── Shared light constants (plan/143: live here so BOTH the thin entry and
@@ -101,13 +101,29 @@ export type BufferMsg = {
   durationMs?: number;
 };
 
-export type PendingSteer = { id: string; text: string };
+/** An app steer not yet taken out of the SDK's queue. `imageOnly` marks a
+ *  steer sent without a caption (plan/189): its text cannot identify it, so
+ *  the SDK's row is matched by its image block instead. */
+export type PendingSteer = { id: string; text: string; imageOnly?: boolean };
 
 /** Plan/127 — a follow-up user_message held until the running turn ends.
  *  Echoed to owners immediately (a committed follow-up bubble); its turn is
  *  started by `_maybeDrainFollowUp` on turn_end, which sets currentTurnId to
- *  its id so the streaming chunks attribute correctly. */
-export type PendingFollowUp = { id: string; text: string };
+ *  its id so the streaming chunks attribute correctly.
+ *  Plan/189 — `images` rides along, so an attached image follows the same path. */
+export type PendingFollowUp = { id: string; text: string; images?: WireImage[] };
+
+/** Plan/189 — an app message the extension accepted (echoed) but could not
+ *  hand to the SDK yet, because the SDK refuses prompts while a manual
+ *  compaction runs and reports that rejection only to its host. Flushed by
+ *  `_retryRefusedHandOffs` as soon as the SDK takes prompts again. */
+export type HeldUserMessage = {
+  id: string;
+  text: string;
+  images?: WireImage[];
+  /** Delivered as a steer (into a running turn) instead of a fresh turn. */
+  shouldSteer: boolean;
+};
 
 export type AndroidQueuedItem = QueuedMessageItem & { editable: true };
 
@@ -292,6 +308,13 @@ export interface ExtensionState {
   lastConsumedSteerText: string | null;
   queuedItems: AndroidQueuedItem[];
   pendingFollowUps: PendingFollowUp[];
+  /** Plan/189 — accepted app messages waiting for the SDK to take prompts
+   *  again (see `HeldUserMessage`), plus their retry poll. `heldFlushPollMs`
+   *  is test-shrinkable and preserved across resets. */
+  heldUserMessages: HeldUserMessage[];
+  heldFlushTimer: ReturnType<typeof setTimeout> | null;
+  heldFlushAttempts: number;
+  heldFlushPollMs: number;
   /** Plan/178 — the app id behind each persisted user row. */
   messageOrigins: OriginState;
 
@@ -404,6 +427,10 @@ export const ext: ExtensionState = {
   lastConsumedSteerText: null,
   queuedItems: [],
   pendingFollowUps: [],
+  heldUserMessages: [],
+  heldFlushTimer: null,
+  heldFlushAttempts: 0,
+  heldFlushPollMs: 250,
   messageOrigins: createOriginState(),
 
   // pi api + bridges
@@ -453,6 +480,8 @@ export function resetExtensionState(): void {
   if (ext.initialConnectRetryTimer !== null) clearTimeout(ext.initialConnectRetryTimer);
   // Plan/156 — same orphaned-timer rule for the plan-usage refresh.
   if (ext.planUsageTimer !== null) clearInterval(ext.planUsageTimer);
+  // Plan/189 — a held message belongs to the session being reset.
+  if (ext.heldFlushTimer !== null) clearTimeout(ext.heldFlushTimer);
   // Plan/180 — clear headless/supervisor sync timers and observers.
   if (ext.headlessRefreshTimer !== null) clearInterval(ext.headlessRefreshTimer);
   if (ext.supervisorDebounceTimer !== null) clearTimeout(ext.supervisorDebounceTimer);
@@ -537,6 +566,11 @@ export function resetExtensionState(): void {
     lastConsumedSteerText: null,
     queuedItems: [],
     pendingFollowUps: [],
+    heldUserMessages: [],
+    heldFlushTimer: null,
+    heldFlushAttempts: 0,
+    // Preserved across resets, like presenceResubscribeMs (tests shrink it).
+    heldFlushPollMs: ext.heldFlushPollMs,
     messageOrigins: createOriginState(),
     pi: null,
     extensionUiBridge: null,
