@@ -16,8 +16,10 @@ import 'dart:typed_data';
 
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
+import 'package:app/data/local/records/parked_attachment_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
 import 'package:app/data/local/records/session_index_record.dart';
+import 'package:app/data/share/shared_text_inbox.dart';
 import 'package:app/data/sync/sync_events.dart';
 import 'package:app/data/transport/channel.dart';
 import 'package:app/data/transport/connection_manager.dart';
@@ -213,6 +215,12 @@ class SyncService extends Service {
   /// [pendingSendTimeout].
   final Duration parkedSendDelay;
 
+  /// Plan/189 review, F5 — where text the Pi returned on Stop goes back to:
+  /// the composer. The inbox a shared text uses (plan/104). The composer
+  /// takes it when it is empty and adds it on a new line when it has text.
+  /// Null in tests that do not look at it.
+  final SharedTextInbox? composerText;
+
   /// Plan/128 step 6 — optional on-device retention cap (rows/session).
   /// Default off (null): the box grows without bound (history is durable +
   /// append-only). When set (>0), each history merge trims the OLDEST rows
@@ -249,11 +257,16 @@ class SyncService extends Service {
   final Map<String, _AttachmentSend> _attachmentSends = {};
 
   /// Plan/189 — parked attachment sends (the Pi has not accepted them), per
-  /// session key, oldest first. In memory like the composer draft: they
-  /// survive a session switch and backgrounding. After an app restart the
-  /// ones whose optimistic row is still pending in the box are parked again
-  /// by [_reapPendingRow].
+  /// session key, oldest first. They survive a session switch and
+  /// backgrounding in this map, and an app kill in the durable
+  /// `parked_attachments` box: every park is written there and [activate]
+  /// reads them back. A send that was on the wire when the app died is still
+  /// parked again from its pending row by [_reapPendingRow] (first image).
   final Map<String, List<_AttachmentSend>> _parkedAttachments = {};
+
+  /// Plan/189 — the order given to the last park written to the durable box.
+  /// Rises with the clock and never repeats inside a process.
+  int _parkOrder = 0;
   Timer? _turnEndSendTimer;
   final StreamController<List<PendingAttachment>> _pendingAttachmentsController =
       StreamController<List<PendingAttachment>>.broadcast();
@@ -264,6 +277,11 @@ class SyncService extends Service {
   /// Plan/189 — the reason shown when the user stopped the turn an
   /// attachment was queued for.
   static const String _turnStoppedDetail = 'The turn was stopped.';
+
+  /// Plan/189 — the reason shown for an attachment the Pi took back when the
+  /// user stopped: it was queued behind the turn and never started.
+  static const String _stoppedBeforeRunDetail =
+      'Stopped before it ran. Send it again when you are ready.';
 
   // ── Plan/145 — delivery ledger (active room) ─────────────────────────────
   //
@@ -615,6 +633,7 @@ class SyncService extends Service {
     this.ledgerTailReportEvery = _defaultLedgerTailReportEvery,
     this.agentFileChunkTimeout = _agentFileChunkTimeout,
     this.agentFileBusyDelay = _agentFileBusyDelay,
+    this.composerText,
   }) {
     _connSub = _conn.statusStream.listen(_onStatus);
     _roomsSub = _conn.roomsStream.listen((_) {
@@ -759,10 +778,25 @@ class SyncService extends Service {
     _activeRoomId = room;
     await _loadIndex();
     _writeRuntime();
-    // Plan/189 — the composer now shows this session's parked attachments,
-    // and anything that only waited for a connection leaves if there is one.
+    // Plan/189 — the composer now shows this session's parked attachments
+    // (those this process does not hold in memory come from the durable
+    // box), and anything that only waited for a connection leaves if there
+    // is one.
+    _restoreParked(epk, room);
     _emitPendingAttachments();
-    unawaited(_sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}));
+    _sendParkedWhenReady();
+  }
+
+  /// Plan/189 — the moments when parked attachments may have become sendable
+  /// without a trigger of their own: a session became active, or the relay
+  /// came back. What only waited for a connection leaves now. What waited for
+  /// the end of a turn leaves too when the room is idle: its turn may have
+  /// ended while another chat was active, and nothing fires for it later.
+  void _sendParkedWhenReady() {
+    unawaited(
+      _sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}),
+    );
+    if (!_roomIsBusy) _scheduleTurnEndSends();
   }
 
   /// Clears the in-memory streaming buffer + whole-turn working flag
@@ -1043,6 +1077,7 @@ class SyncService extends Service {
     );
     list.removeWhere((s) => s.id == parked.id);
     list.add(parked);
+    _persistParked(parked);
     _emitPendingAttachments();
     // An extension that cannot follow up with an attachment refuses it at
     // once. If the turn already ended meanwhile, no turn end will trigger
@@ -1052,9 +1087,61 @@ class SyncService extends Service {
     }
   }
 
+  /// Plan/189 (M7) — write a park to the durable box, in the composer's
+  /// order. A park the OS kill would have lost is on disk from here on.
+  void _persistParked(_AttachmentSend parked) {
+    final status = parked.status;
+    if (status == null) return;
+    final now = DateTime.now().microsecondsSinceEpoch;
+    _parkOrder = _parkOrder < now ? now : _parkOrder + 1;
+    _boxes.putParkedAttachment(
+      ParkedAttachmentRecord(
+        epk: parked.epk,
+        room: parked.room,
+        id: parked.id,
+        text: parked.text,
+        images: parked.images,
+        behavior: parked.behavior,
+        status: status,
+        detail: parked.detail,
+        order: _parkOrder,
+      ),
+    );
+  }
+
+  void _forgetPersistedParked(String id) =>
+      _boxes.forgetParkedAttachment(id);
+
+  /// Plan/189 (M7) — read this session's parked attachments back from the
+  /// durable box, as they were when the app died. The memory of this process
+  /// is the newer one: it wins for an id it already holds.
+  void _restoreParked(String epk, String room) {
+    final list = _parkedAttachments.putIfAbsent(
+      LocalBoxes.sessionKey(epk, room),
+      () => <_AttachmentSend>[],
+    );
+    for (final record in _boxes.parkedAttachments(epk, room)) {
+      if (_parkOrder < record.order) _parkOrder = record.order;
+      if (list.any((s) => s.id == record.id)) continue;
+      list.add(
+        _AttachmentSend(
+          epk: record.epk,
+          room: record.room,
+          id: record.id,
+          text: record.text,
+          images: record.images,
+          behavior: record.behavior,
+          status: record.status,
+          detail: record.detail,
+        ),
+      );
+    }
+  }
+
   /// The Pi has this message (its echo or its history named the id):
   /// whatever became of an earlier attempt, nothing stays parked for it.
   void _discardParked(String id) {
+    _forgetPersistedParked(id);
     var removed = false;
     for (final list in _parkedAttachments.values) {
       final before = list.length;
@@ -1135,10 +1222,17 @@ class SyncService extends Service {
   }
 
   /// One parked attachment of the active session leaves, now.
-  Future<void> _sendParked(_AttachmentSend parked) async {
-    final list = _parkedAttachments[parked.sessionKey];
-    if (list == null) return;
-    list.removeWhere((s) => s.id == parked.id);
+  Future<void> _sendParked(_AttachmentSend snapshot) async {
+    // Callers hold a snapshot taken before an await: the user may have
+    // discarded the row since, and a second trigger (a reconnect flap, a retry
+    // tap) may already have it on the wire. Only a row that is parked right
+    // now leaves, and only once.
+    final list = _parkedAttachments[snapshot.sessionKey];
+    if (list == null || _attachmentSends.containsKey(snapshot.id)) return;
+    final index = list.indexWhere((s) => s.id == snapshot.id);
+    if (index < 0) return;
+    final parked = list.removeAt(index);
+    _forgetPersistedParked(parked.id);
     _emitPendingAttachments();
     // The mode is decided again, now. A turn that ended while it waited
     // makes it a normal message. What an older extension refused as a
@@ -1148,6 +1242,50 @@ class SyncService extends Service {
         ? null
         : (_roomIsBusy ? parked.behavior : null);
     await _sendAttachment(parked, behavior);
+  }
+
+  /// Plan/189 — the Pi's Stop took back what it had echoed as queued. None of it ran, so none of it stays in the transcript as if sent. An
+  /// attachment goes back to the composer whole. So does text (review, F5:
+  /// the user's text is never lost).
+  void _onQueuedReturned(List<QueuedReturnedItem> items) {
+    final epk = _activeEpk;
+    if (epk == null) return;
+    final room = _activeRoomId;
+    final returnedText = <String>[];
+    for (final item in items) {
+      _pendingSendTimers.remove(item.messageId)?.cancel();
+      _attachmentSends.remove(item.messageId);
+      // ignore: discarded_futures
+      _reapPendingRow(item.messageId, parkAttachmentRow: false);
+      if (item.images.isEmpty) {
+        if (item.text.trim().isNotEmpty) returnedText.add(item.text);
+        continue;
+      }
+      _park(
+        _AttachmentSend(
+          epk: epk,
+          room: room,
+          id: item.messageId,
+          text: item.text,
+          images: [
+            for (final image in item.images)
+              MessageImage(data: image.data, mime: image.mime),
+          ],
+          behavior: UserMessageStreamingBehavior.followUp,
+          status: null,
+        ),
+        PendingAttachmentStatus.notDelivered,
+        detail: _stoppedBeforeRunDetail,
+      );
+    }
+    _giveBackToComposer(returnedText);
+  }
+
+  /// Review F5 — the returned text goes back where the user sends it again
+  /// with one tap. One deposit for all of it: the inbox holds one text.
+  void _giveBackToComposer(List<String> texts) {
+    if (texts.isEmpty) return;
+    composerText?.deposit(texts.join('\n'));
   }
 
   /// Plan/189 — the user stopped the turn. What was queued for after it is
@@ -1592,6 +1730,7 @@ class SyncService extends Service {
     if (_parkedAttachments.remove(LocalBoxes.sessionKey(epk, room)) != null) {
       _emitPendingAttachments();
     }
+    _boxes.forgetParkedAttachments(epk, room);
     // Plan/111 — reset truncation state on session clear.
     if (_truncated) {
       _truncated = false;
@@ -1647,9 +1786,7 @@ class SyncService extends Service {
   Future<void> _onlineActivated() async {
     // Plan/189 — the relay is back: what only waited for a connection leaves
     // now, without waiting for the history sync.
-    unawaited(
-      _sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}),
-    );
+    _sendParkedWhenReady();
     final peer = _conn.activePeer;
     if (peer != null && _activeEpk == null) {
       await activate(peer.remoteEpk, _conn.activeRoomId);
@@ -1890,6 +2027,9 @@ class SyncService extends Service {
       case SteerConsumed(:final id):
         _clearSteeringLabel(id);
 
+      case QueuedReturned(:final items):
+        _onQueuedReturned(items);
+
       case UserInput(
         :final id,
         :final text,
@@ -1927,7 +2067,12 @@ class SyncService extends Service {
           id,
           (seq, existing) => existing != null
               // `copyWith(ts: null)` keeps the stored ts — the fallback above.
-              ? existing.copyWith(pending: false, ts: acceptedAt)
+              // Review F6 — a row that was confirmed already keeps its time:
+              // the echo of a repeated id is not a new acceptance.
+              ? existing.copyWith(
+                  pending: false,
+                  ts: existing.pending ? acceptedAt : null,
+                )
               : MessageRecord(
                   id: id,
                   seq: seq,

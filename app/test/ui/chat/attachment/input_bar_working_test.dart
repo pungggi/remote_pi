@@ -7,6 +7,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:app/data/actions/actions_repository.dart';
 import 'package:app/data/images/image_picker_service.dart';
@@ -331,6 +332,62 @@ void main() {
       await tester.pump();
       expect(retried, isNull);
       expect(discarded, 'p1');
+    },
+  );
+
+  testWidgets(
+    'L1: the thumbnail of a parked attachment decodes its image once and keeps the bytes across rebuilds',
+    (tester) async {
+      Uint8List thumbnailBytes() {
+        final image = tester.widget<Image>(
+          find.descendant(
+            of: find.byKey(const Key('pending-attachment')),
+            matching: find.byType(Image),
+          ),
+        );
+        return (image.image as MemoryImage).bytes;
+      }
+
+      final parked = _parked(PendingAttachmentStatus.notDelivered);
+      await pumpBar(tester, pendingAttachments: [parked]);
+      await tester.pump();
+      final first = thumbnailBytes();
+
+      // The composer rebuilds on every keystroke and on every streamed
+      // chunk. The image did not change, so nothing is decoded again.
+      await pumpBar(tester, streaming: true, pendingAttachments: [parked]);
+      await tester.pump();
+      expect(identical(thumbnailBytes(), first), isTrue);
+
+      // A new reason re-parks it as a new value with the same image.
+      await pumpBar(
+        tester,
+        pendingAttachments: [
+          _parked(PendingAttachmentStatus.queuedUntilTurnEnd, detail: 'x'),
+        ],
+      );
+      await tester.pump();
+      expect(identical(thumbnailBytes(), first), isTrue);
+
+      // Another image is decoded.
+      await pumpBar(
+        tester,
+        pendingAttachments: [
+          PendingAttachment(
+            id: 'p2',
+            text: '',
+            images: const [
+              MessageImage(
+                data: 'aVBob25lIGltYWdl', // not an image, but valid base64
+                mime: 'image/jpeg',
+              ),
+            ],
+            status: PendingAttachmentStatus.notDelivered,
+          ),
+        ],
+      );
+      await tester.pump();
+      expect(identical(thumbnailBytes(), first), isFalse);
     },
   );
 }

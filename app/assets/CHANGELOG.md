@@ -22,9 +22,16 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     is back, or as the first message after the turn when the computer's
     extension cannot follow up with it. When the Pi does not confirm or
     refuses it, the row says why and offers "send again" and "discard".
+    "Send again" runs the message once, also when the first confirmation
+    was lost.
+  - **Kept when the app is closed**: a pending attachment and its images
+    are still in the composer when the app is killed and opened again.
   - **Stop**: a queued attachment stays in the composer when the turn is
     stopped, like the Pi terminal returns queued messages to its editor.
-  - **Compatibility**: nothing changes on the wire. A follow-up with an
+    An attachment or a text the computer had already taken comes back too,
+    like a text you share into the chat. Nothing runs behind your back.
+  - **Compatibility**: the extension sends one new message when you press
+    Stop (`queued_returned`). An older app ignores it. A follow-up with an
     image needs remote-pi with plan/189. With an older one it is sent as the
     first message after the turn instead.
 

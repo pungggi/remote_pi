@@ -124,6 +124,12 @@ export type HeldUserMessage = {
   images?: WireImage[];
   /** Delivered as a steer (into a running turn) instead of a fresh turn. */
   shouldSteer: boolean;
+  /** The phone asked for a follow-up. Whether that is still possible is
+   *  decided when the message leaves the hold (M4a): a turn that started
+   *  meanwhile gets it as a follow-up behind it, an idle SDK as a turn. */
+  followUp?: boolean;
+  /** Plan/109 one-shot model override that rides with a fresh-turn message. */
+  model?: { provider: string; id: string };
 };
 
 export type AndroidQueuedItem = QueuedMessageItem & { editable: true };
@@ -321,6 +327,11 @@ export interface ExtensionState {
   heldFlushPollMs: number;
   /** Plan/178 — the app id behind each persisted user row. */
   messageOrigins: OriginState;
+  /** Plan/189 (M6) — the message ids this process accepted, oldest first,
+   *  with the steer flag their echo carried. A send that repeats one is
+   *  confirmed again and not handed to the SDK a second time. Kept across a
+   *  session switch on purpose; bounded (see `_HANDLED_MESSAGE_MAX`). */
+  handledMessageIds: Map<string, boolean>;
 
   // pi api + bridges
   pi: ExtensionAPI | null;
@@ -441,6 +452,7 @@ export const ext: ExtensionState = {
   heldFlushAttempts: 0,
   heldFlushPollMs: 250,
   messageOrigins: createOriginState(),
+  handledMessageIds: new Map(),
 
   // pi api + bridges
   pi: null,
@@ -586,6 +598,7 @@ export function resetExtensionState(): void {
     // Preserved across resets, like presenceResubscribeMs (tests shrink it).
     heldFlushPollMs: ext.heldFlushPollMs,
     messageOrigins: createOriginState(),
+  handledMessageIds: new Map(),
     pi: null,
     extensionUiBridge: null,
     uiMirror: null,

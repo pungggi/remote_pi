@@ -2100,6 +2100,9 @@ sealed class ServerMessage {
       'user_input' || 'user_message' => UserInput.fromJson(json),
       'queued_message_state' => QueuedMessageState.fromJson(json),
       'steer_consumed' => SteerConsumed.fromJson(json),
+      // Plan/189 — a Stop returned the follow-ups / held messages that were
+      // echoed as queued but never started.
+      'queued_returned' => QueuedReturned.fromJson(json),
       'agent_message' => AgentMessage.fromJson(json),
       // Plan/114 — image the agent pushes to the user from a file in the repo
       // (show_image tool). Inline base64; rendered as a tappable assistant-side
@@ -2474,6 +2477,47 @@ class SteerConsumed extends ServerMessage {
 
   factory SteerConsumed.fromJson(Map<String, dynamic> j) =>
       SteerConsumed(id: j['id'] as String);
+}
+
+/// Plan/189 — one message a Stop took back: it was echoed as queued and did
+/// not run. [images] is what the phone sent, so an attachment can return to
+/// the composer whole.
+class QueuedReturnedItem {
+  final String messageId;
+  final String text;
+  final List<WireImage> images;
+  const QueuedReturnedItem({
+    required this.messageId,
+    required this.text,
+    required this.images,
+  });
+
+  factory QueuedReturnedItem.fromJson(Map<String, dynamic> j) =>
+      QueuedReturnedItem(
+        messageId: j['id'] as String,
+        text: (j['text'] as String?) ?? '',
+        images: [
+          for (final raw in (j['images'] as List?) ?? const [])
+            if (raw is Map) WireImage.fromJson(raw.cast<String, dynamic>()),
+        ],
+      );
+}
+
+/// Plan/189 — a Stop returned the messages the Pi had accepted (echoed) but
+/// not started: follow-ups behind the stopped turn, messages held for a
+/// compaction. Additive: an app without this type ignores the frame. No `id`
+/// getter on purpose: the channel's replay filter keys on one.
+class QueuedReturned extends ServerMessage {
+  final List<QueuedReturnedItem> items;
+  QueuedReturned({required this.items});
+
+  factory QueuedReturned.fromJson(Map<String, dynamic> j) => QueuedReturned(
+    items: [
+      for (final raw in (j['items'] as List?) ?? const [])
+        if (raw is Map)
+          QueuedReturnedItem.fromJson(raw.cast<String, dynamic>()),
+    ],
+  );
 }
 
 class UserInput extends ServerMessage {

@@ -231,6 +231,8 @@ import {
   type ReceivedImageDetails,
   type BufferMsg,
   type PendingSteer,
+  type PendingFollowUp,
+  type HeldUserMessage,
   type AndroidQueuedItem,
   type MeshEnvelope,
 } from "./extension-state.js";
@@ -1311,11 +1313,55 @@ function _republishRoomMeta(): void {
 }
 
 
-function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
+/** Plan/189 (M6) — how many accepted message ids are remembered. The same
+ *  bound as the transport's replay LRU (`SEEN_IDS_PER_PEER`), whose job for
+ *  `user_message` this set took over. A send that comes again follows its
+ *  first send by seconds or minutes (a lost echo, then the user's tap), and
+ *  the set is NOT cleared on a session switch: what one session accepted must
+ *  never run in the next, and a late replay must not run twice. */
+const _HANDLED_MESSAGE_MAX = 2048;
+
+/** Plan/189 (M6) — note an accepted message id with the steer flag its echo
+ *  carried, newest last. The oldest ids go when the set grows past its bound. */
+function _rememberHandledMessage(
+  msg: ClientUserMessage,
+  forceSteer: boolean,
+): void {
+  const ids = ext.handledMessageIds;
+  ids.delete(msg.id);
+  ids.set(msg.id, forceSteer || msg.streaming_behavior === "steer");
+  while (ids.size > _HANDLED_MESSAGE_MAX) {
+    const oldest = ids.keys().next();
+    if (oldest.done) break;
+    ids.delete(oldest.value);
+  }
+}
+
+function _echoUserMessage(
+  msg: ClientUserMessage,
+  forceSteer = false,
+  repeat = false,
+): void {
   // Plan/178 — this is the one place every accepted app message passes
   // through, with its id. Note it, so that the row the SDK persists for it
   // can be given that id when history is served.
+  //
+  // Plan/189 (M6) — not for a repeat: the id was noted when it was accepted.
+  // A second entry for it could link the id to a later user row that happens
+  // to have the same text.
+  if (repeat) {
+    _broadcastUserMessage(msg, forceSteer);
+    return;
+  }
   trackOrigin(ext.messageOrigins, msg.id, msg.text);
+  // Plan/189 (M6) — accepted. A send that repeats this id is confirmed again
+  // and never handed to the SDK a second time.
+  _rememberHandledMessage(msg, forceSteer);
+  _broadcastUserMessage(msg, forceSteer);
+}
+
+/** The echo frame itself: what every owner renders for the message. */
+function _broadcastUserMessage(msg: ClientUserMessage, forceSteer: boolean): void {
   // Plan/127 — echo the inbound streaming_behavior (steer | followUp) so
   // every owner renders the matching bubble. `forceSteer` (queued-message
   // drain) coerces to steer for back-compat.
@@ -1334,11 +1380,16 @@ function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
   });
 }
 
+/** Review F3 — hands a held message over to its wake, once. `peek` asks
+ *  whether it is still waiting (a Stop takes it out of the hold). */
+type MessageTake = (() => boolean) & { peek: () => boolean };
+
 async function _deliverImageUserMessage(
   sender: PlainPeerChannel | null,
   msg: ClientUserMessage,
   shouldSteer: boolean,
   echo = true,
+  take?: MessageTake,
 ): Promise<void> {
   const previewDelivery: ReceivedImagePreviewDelivery =
     shouldSteer || ext.currentTurnId !== null || ext.myRoomMeta?.working === true
@@ -1360,6 +1411,9 @@ async function _deliverImageUserMessage(
     });
   }
 
+  // Review F3 — a Stop inside that await returned this message to the app.
+  // It does not wake the agent after the abort.
+  if (take && !take()) return;
   const previousTurnId = ext.currentTurnId;
   const seededTurnId = !shouldSteer || ext.currentTurnId === null;
   if (seededTurnId) ext.currentTurnId = msg.id;
@@ -1371,6 +1425,8 @@ async function _deliverImageUserMessage(
   );
   if (!wake.ok) {
     if (seededTurnId) ext.currentTurnId = previousTurnId;
+    // Review F2 — nothing ran: the id must not swallow a retry.
+    ext.handledMessageIds.delete(msg.id);
     const error: ServerMessage = {
       type: "error",
       code: "internal_error",
@@ -1414,6 +1470,8 @@ function _handOffUserMessage(
   const wake = _wakeAgent(msg.text, `app user_message id=${msg.id}`, "steer");
   if (!wake.ok) {
     if (seededTurnId) ext.currentTurnId = previousTurnId;
+    // Review F2 — nothing ran: the id must not swallow a retry.
+    ext.handledMessageIds.delete(msg.id);
     const error: ServerMessage = {
       type: "error",
       code: "internal_error",
@@ -1482,6 +1540,77 @@ function _armHeldFlush(): void {
   ext.heldFlushTimer.unref?.();
 }
 
+/** Plan/189 — accept a message now and keep it for the SDK. `echo` is false
+ *  for a message that was echoed already (a hand-over that found the SDK busy
+ *  again). A one-shot model override rides along until the message is sent. */
+function _holdUserMessage(
+  msg: ClientUserMessage,
+  shouldSteer: boolean,
+  echo: boolean,
+  followUp = false,
+): void {
+  ext.heldUserMessages.push({
+    id: msg.id,
+    text: msg.text,
+    ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
+    ...(msg.model && !shouldSteer ? { model: msg.model } : {}),
+    shouldSteer,
+    ...(followUp ? { followUp: true } : {}),
+  });
+  if (echo) _echoUserMessage(msg, shouldSteer);
+  _armHeldFlush();
+}
+
+/** Review F2 — messages the phone was told are accepted will not run after
+ *  all: the relay stopped, another session started, or the handoff was
+ *  refused. Forget their ids. The next send under such an id must run, not
+ *  be confirmed as delivered. Ids of messages that did run stay. */
+function _forgetHandledMessages(items: readonly { id: string }[]): void {
+  for (const item of items) ext.handledMessageIds.delete(item.id);
+}
+
+/** Tell the sender, or every owner when the message was held (no channel). */
+function _replyError(sender: PlainPeerChannel | null, error: ServerMessage): void {
+  if (sender) sender.send(error);
+  else _broadcastToActive(error);
+}
+
+/** Plan/189 — messages the phone was told are accepted (they were echoed) but
+ *  that have not reached the SDK: queued follow-ups and messages held for a
+ *  compaction. Taken out of the queues as one unit, so a Stop can return them
+ *  instead of letting them start a turn behind the user's back. */
+type EchoedUnstarted = { followUps: PendingFollowUp[]; held: HeldUserMessage[] };
+
+function _takeEchoedUnstarted(): EchoedUnstarted {
+  const taken = { followUps: ext.pendingFollowUps, held: ext.heldUserMessages };
+  ext.pendingFollowUps = [];
+  _forgetHeldUserMessages();
+  return taken;
+}
+
+/** The abort did not happen: nothing was stopped, so nothing is returned. */
+function _restoreEchoedUnstarted(taken: EchoedUnstarted): void {
+  ext.pendingFollowUps = [...taken.followUps, ...ext.pendingFollowUps];
+  ext.heldUserMessages = [...taken.held, ...ext.heldUserMessages];
+  if (ext.heldUserMessages.length > 0) _armHeldFlush();
+}
+
+/** Tell every owner which echoed messages did not run, with their content:
+ *  the app takes the bubble out of the transcript and puts an attachment back
+ *  in the composer. Older apps ignore the unknown frame type. */
+function _announceReturnedMessages(taken: EchoedUnstarted): void {
+  const items = [...taken.followUps, ...taken.held].map((item) => ({
+    id: item.id,
+    text: item.text,
+    ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+  }));
+  if (items.length === 0) return;
+  // Plan/189 (M6) — none of these ran, and the app gives them back to the
+  // user, who may send one again under its own id. That is a new send.
+  _forgetHandledMessages(items);
+  _broadcastToActive({ type: "queued_returned", reason: "stopped", items });
+}
+
 function _forgetHeldUserMessages(): void {
   if (ext.heldFlushTimer !== null) clearTimeout(ext.heldFlushTimer);
   ext.heldFlushTimer = null;
@@ -1489,25 +1618,110 @@ function _forgetHeldUserMessages(): void {
   ext.heldUserMessages = [];
 }
 
+/** Plan/189 (M4) — true while held messages are handed over one after
+ *  another. The loop takes what arrives meanwhile, so a second trigger in
+ *  that time has nothing to do. */
+let _heldFlushRunning = false;
+
 /** Hand the SDK everything it refused earlier, then run the queue drains.
  *  Runs on the retry poll and at every lifecycle point where the SDK may have
- *  become ready again (turn_end, agent_end, session_compact and its failure). */
+ *  become ready again (turn_end, agent_end, session_compact and its failure).
+ *  Held messages leave one after another, in their order (see
+ *  [_flushHeldUserMessages]). */
 function _retryRefusedHandOffs(): void {
+  if (_heldFlushRunning) return;
   if (!_sdkAcceptsPrompts()) {
     _armHeldFlush();
     return;
   }
   ext.heldFlushAttempts = 0;
-  const held = ext.heldUserMessages;
-  ext.heldUserMessages = [];
-  for (const item of held) {
+  // Nothing held: the queue drains run now, as they always did.
+  if (ext.heldUserMessages.length === 0) {
+    _maybeDrainQueuedItem();
+    _maybeDrainFollowUp();
+    return;
+  }
+  _heldFlushRunning = true;
+  void _flushHeldUserMessages()
+    .catch((error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`[remote-pi] handing over held messages failed: ${detail}`);
+    })
+    .finally(() => {
+      _heldFlushRunning = false;
+      // What could not leave yet, because the SDK refuses again, waits for
+      // the poll.
+      if (ext.heldUserMessages.length > 0) _armHeldFlush();
+    });
+}
+
+/** Plan/189 (M4) — hand the held messages to the SDK in their order, one at
+ *  a time, then run the queue drains.
+ *
+ *  Review F3 — a message stays in the hold until its wake takes it, in one
+ *  step. Inside an await before that (an attachment's preview, a model
+ *  switch) a Stop returns it with the others, and it does not wake the agent
+ *  after the abort. */
+async function _flushHeldUserMessages(): Promise<void> {
+  while (ext.heldUserMessages.length > 0) {
+    if (!_sdkAcceptsPrompts()) return;
+    const item = ext.heldUserMessages[0];
+    if (!item) return;
+    const images = item.images && item.images.length > 0 ? { images: item.images } : {};
     const msg: ClientUserMessage = {
       type: "user_message",
       id: item.id,
       text: item.text,
-      ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+      ...images,
+      ...(item.model ? { model: item.model } : {}),
     };
-    _handOffUserMessage(null, msg, item.shouldSteer, false);
+    // `take` hands the message over (once); `take.peek` only asks whether a
+    // Stop took it in the meantime.
+    let taken = false;
+    const take = Object.assign(
+      (): boolean => {
+        if (taken) return true;
+        if (ext.heldUserMessages[0] !== item) return false;
+        ext.heldUserMessages.shift();
+        taken = true;
+        return true;
+      },
+      { peek: (): boolean => taken || ext.heldUserMessages[0] === item },
+    );
+    // Plan/189 (M4a) — decided now, not when the message was held: a turn
+    // may have started meanwhile. That turn keeps its id. The message is
+    // steered into it, or queued behind it when the phone asked for a
+    // follow-up.
+    const busy = _isBusyForQueueDrain();
+    if (item.followUp && busy) {
+      if (take()) ext.pendingFollowUps.push({ id: item.id, text: item.text, ...images });
+      continue;
+    }
+    const shouldSteer = item.shouldSteer || busy;
+    if (item.model && !shouldSteer) {
+      // A one-shot model switch is async and starts a turn of its own, so
+      // the rest waits until it has handed its message over. It is skipped
+      // in a running turn, where the model is ignored for any message.
+      await _sendWithModelOverride(null, msg, false, take);
+      // The SDK refused again and the message was held once more, without
+      // its model: that copy sits at the end. Back to the head, where it was.
+      const again = ext.heldUserMessages.findIndex((held) => held.id === item.id);
+      if (again > 0) {
+        const [reheld] = ext.heldUserMessages.splice(again, 1);
+        if (reheld) ext.heldUserMessages.unshift(reheld);
+      }
+      continue;
+    }
+    if (msg.images && msg.images.length > 0) {
+      try {
+        await _deliverImageUserMessage(null, msg, shouldSteer, false, take);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
+      }
+      continue;
+    }
+    if (take()) _handOffUserMessage(null, msg, shouldSteer, false);
   }
   _maybeDrainQueuedItem();
   _maybeDrainFollowUp();
@@ -2957,6 +3171,8 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
   ext.waitingBridgeFlow = false;
   ext.pendingReceivedImagePreviews.length = 0;
   ext.pendingSteers = [];
+  // Review F2 — none of these runs now: their ids go with them.
+  _forgetHandledMessages([...ext.pendingFollowUps, ...ext.heldUserMessages]);
   ext.pendingFollowUps = [];
   // Plan/189 — a stop ends this remote session: nothing held is handed over later.
   _forgetHeldUserMessages();
@@ -3022,7 +3238,9 @@ function _onRelayClose(closedRelay: RelayClient): void {
   ext.peerShort = "";
   ext.currentTurnId = null;
   ext.pendingSteers = [];
-  ext.pendingFollowUps = [];
+  // Plan/189 — the phone saw these follow-ups echoed as delivered. They are
+  // not lost with the relay: the turn they wait for still ends, and its end
+  // hands them over (the drain needs no relay). Only `_goIdle` forgets them.
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -4399,10 +4617,15 @@ export function onSessionCompact(event: SessionCompactEvent): void {
 /** Plan/189 — `session_before_compact` opened a `working` bracket. A manual
  *  compaction runs no turn, so when it fails nothing closed the bracket: the
  *  room stayed "working" for good, the app offered follow-ups to an idle Pi
- *  and parked them for a turn end that never came. Auto compaction
- *  (`threshold`, `overflow`) fails inside a run, which still owns the flag. */
+ *  and parked them for a turn end that never came. Automatic compaction
+ *  (`threshold`, `overflow`) runs after `agent_end`, so it leaves the same
+ *  stuck bracket unless a run is still live. */
 export function onSessionCompactFailed(event: { reason?: unknown }): void {
-  if (event?.reason !== "manual") return;
+  // The SDK compacts automatically AFTER agent_end (it already emitted turn_end
+  // and our timer cleared the run), so an auto failure on an idle Pi leaves the
+  // same stuck bracket. Only a run that is still live may keep the flag: its
+  // own turn_end closes it, and a retry turn raises it again at turn_start.
+  if (event?.reason !== "manual" && ext.agentRunActive) return;
   _publishWorking(false);
   // The SDK cleared its compaction state before this event: retry now.
   _retryRefusedHandOffs();
@@ -5891,10 +6114,18 @@ async function _revertModelOverride(): Promise<void> {
  * replied to the sender (model not in registry / no auth / agent rejected).
  */
 async function _sendWithModelOverride(
-  sender: PlainPeerChannel,
+  sender: PlainPeerChannel | null,
   msg: ClientUserMessage,
+  echo = true,
+  take?: MessageTake,
 ): Promise<void> {
   const override = msg.model;
+  // Review F2 — a refusal here means nothing runs: the id must not swallow
+  // a retry.
+  const refuse = (error: ServerMessage): void => {
+    ext.handledMessageIds.delete(msg.id);
+    _replyError(sender, error);
+  };
   if (!override || !ext.pi) return;
   const ctx = (ext.lastEventCtx ?? ext.lastCtx) as ActionCtx | null;
   let reg: ActionModelRegistry;
@@ -5904,7 +6135,7 @@ async function _sendWithModelOverride(
     // unhandled rejection with no reply to the client. Catch it here instead.
     reg = ctx?.modelRegistry ?? (await ensureModelRegistry());
   } catch (err) {
-    sender.send({
+    refuse({
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
@@ -5917,7 +6148,7 @@ async function _sendWithModelOverride(
   try { await reg.refresh(); } catch { /* malformed models.json — best effort */ }
   const chosen = reg.find(override.provider, override.id);
   if (!chosen) {
-    sender.send({
+    refuse({
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
@@ -5925,17 +6156,20 @@ async function _sendWithModelOverride(
     });
     return;
   }
+  // Review F3 — a Stop inside the awaits above returned this message: the
+  // model is not switched for it.
+  if (take && !take.peek()) return;
   const orig = ctx?.getModel?.();
   let ok: boolean;
   try {
     ok = await ext.pi.setModel(chosen as FullSdkModel);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    sender.send({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `setModel failed: ${detail}` });
+    refuse({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `setModel failed: ${detail}` });
     return;
   }
   if (!ok) {
-    sender.send({ type: "error", code: "no_auth", in_reply_to: msg.id, message: `no auth configured for ${override.provider}/${override.id}` });
+    refuse({ type: "error", code: "no_auth", in_reply_to: msg.id, message: `no auth configured for ${override.provider}/${override.id}` });
     return;
   }
   // Explicitly broadcast the temp model so the app header shows it for the
@@ -5949,22 +6183,33 @@ async function _sendWithModelOverride(
   // Remember the original to restore at turn_end (only the first override in
   // a turn sets the target — later overrides share the same revert).
   if (ext.pendingModelRevert === null && orig) ext.pendingModelRevert = orig as FullSdkModel;
+  // Plan/189 — the SDK may have started compacting while the registry and the
+  // model switch were awaited. The model stays switched (it reverts at the
+  // turn's end); the message waits for the SDK like every other send.
+  // Review F3 — a Stop inside the awaits above returned this message.
+  if (take && !take()) return;
+  if (!_sdkAcceptsPrompts()) {
+    _holdUserMessage({ ...msg, model: undefined }, false, echo);
+    return;
+  }
   // Inject the message, starting a new turn (this path is only reached when
   // !shouldSteer — overrides during a running turn are ignored upstream).
+  // Review F3 — taken here, in one step with the wake.
+  if (take && !take()) return;
   const previousTurnId = ext.currentTurnId;
   ext.currentTurnId = msg.id;
   const wake = _wakeAgent(
-    msg.text,
+    contentFromUserMessage(msg),
     `app user_message id=${msg.id} (override ${override.provider}/${override.id})`,
     "steer",
   );
   if (!wake.ok) {
     ext.currentTurnId = previousTurnId;
     await _revertModelOverride();
-    sender.send({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `Agent rejected incoming message: ${wake.detail}` });
+    refuse({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `Agent rejected incoming message: ${wake.detail}` });
     return;
   }
-  _echoUserMessage(msg, false);
+  if (echo) _echoUserMessage(msg, false);
 }
 
 /**
@@ -7186,9 +7431,14 @@ export function _routeClientMessageFrom(
     return;
   }
   if (msg.type === "cancel") {
+    // Plan/189 — what the phone was told is queued must not run behind a Stop
+    // (the PR promises it: the TUI returns queued input to its editor on
+    // Escape). Taken BEFORE the abort: its turn_end/agent_end would drain them.
+    const returned = _takeEchoedUnstarted();
     try {
       const aborted = _abortCurrentTurn(ctx);
       if (!aborted) {
+        _restoreEchoedUnstarted(returned);
         sender.send({
           type: "error",
           code: "internal_error",
@@ -7198,7 +7448,9 @@ export function _routeClientMessageFrom(
         return;
       }
       sender.send({ type: "cancelled", in_reply_to: msg.id, target_id: msg.target_id });
+      _announceReturnedMessages(returned);
     } catch (err) {
+      _restoreEchoedUnstarted(returned);
       sender.send({
         type: "error",
         code: "internal_error",
@@ -7273,6 +7525,31 @@ export function _routeClientMessageFrom(
       // was rejected with `unsupported_followup_image`, and the phone dropped
       // it after its no-echo timeout.
 
+      // Plan/189 (M6) — this id was accepted before: the phone did not see
+      // the echo and the user sent the message again. Confirm it again, as
+      // what it was, and do not run it twice.
+      if (ext.handledMessageIds.has(msg.id)) {
+        _echoUserMessage(msg, ext.handledMessageIds.get(msg.id) === true, true);
+        break;
+      }
+      // Review F1 — noted here, before the first await. An attachment on an
+      // idle Pi awaits its preview and a model override awaits its switch
+      // before they are echoed: a repeat inside that window must not reach
+      // the SDK twice. A refused handoff takes the id back out, so that a
+      // retry can run.
+      _rememberHandledMessage(msg, shouldSteer);
+
+      // Plan/189 (M4c) — what arrived earlier still waits for the SDK, so it
+      // goes first. Flush it now; what has to keep waiting, this message
+      // waits behind.
+      if (ext.heldUserMessages.length > 0 || _heldFlushRunning) {
+        _retryRefusedHandOffs();
+        if (ext.heldUserMessages.length > 0 || _heldFlushRunning) {
+          _holdUserMessage(msg, shouldSteer, true, isFollowUp);
+          break;
+        }
+      }
+
       // Plan/127 — follow-up while busy: hold the message and drain it on
       // turn_end so its turn is attributed to this id (not the running one).
       // "Busy" is recognized by EITHER signal: an active turn id OR
@@ -7292,6 +7569,11 @@ export function _routeClientMessageFrom(
       // Plan/109 — one-shot model override: send this message with a different
       // model (new turn only; model is ignored while steering a running turn).
       if (msg.model && !shouldSteer) {
+        // Plan/189 — gated like every other send (see below).
+        if (!_sdkAcceptsPrompts()) {
+          _holdUserMessage(msg, false, true, isFollowUp);
+          break;
+        }
         void _sendWithModelOverride(sender, msg);
         break;
       }
@@ -7301,14 +7583,7 @@ export function _routeClientMessageFrom(
       // echo confirms the phone's bubble, so its no-echo timeout cannot eat
       // it) and hand it over as soon as the SDK is ready again.
       if (!_sdkAcceptsPrompts()) {
-        ext.heldUserMessages.push({
-          id: msg.id,
-          text: msg.text,
-          ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
-          shouldSteer,
-        });
-        _echoUserMessage(msg, shouldSteer);
-        _armHeldFlush();
+        _holdUserMessage(msg, shouldSteer, true, isFollowUp);
         break;
       }
       _handOffUserMessage(sender, msg, shouldSteer, true);
@@ -7828,6 +8103,8 @@ function _resetSessionForNew(inReplyTo: string): void {
   ext.messageBuffer = [];
   ext.historyIndex = null; // new session rotates to a new `.jsonl`; drop the cache
   ext.pendingSteers = [];
+  // Review F2 — none of these runs in this session: their ids go with them.
+  _forgetHandledMessages([...ext.pendingFollowUps, ...ext.heldUserMessages]);
   ext.pendingFollowUps = [];
   // Plan/189 — another session: nothing held may cross into it.
   _forgetHeldUserMessages();

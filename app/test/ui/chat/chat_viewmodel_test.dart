@@ -105,6 +105,32 @@ class _FakeStorage extends PairingStorage {
   Future<void> deleteRooms(String epk) async => _rooms.remove(epk);
 }
 
+/// A slow machine. Every `await` of the chat's bootstrap is I/O on a device,
+/// and a loaded CI runner makes it slower still (plan/189 review, item 12).
+class _SlowStorage extends _FakeStorage {
+  @override
+  Future<PeerRecord?> loadPeer(String epk) async {
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    return super.loadPeer(epk);
+  }
+}
+
+/// Waits until [condition] holds (5 ms steps, 5 s limit). A fixed sleep
+/// cannot know when the writer's serial chain, which is Hive I/O, has caught
+/// up: on a slow runner it looked too early.
+Future<void> _until(
+  bool Function() condition, {
+  String? reason,
+}) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('not met within 5s: ${reason ?? 'condition'}');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 late Directory _dir;
 
 void main() {
@@ -931,49 +957,63 @@ void main() {
   test(
     'backgrounded app does not burn unread: marker frozen until resume (PR #71 review)',
     () async {
-      final ch = _FakeChannel();
-      final storage = _FakeStorage();
-      final conn = ConnectionManager(
-        factory: (_, _) async => ch,
-        storage: storage,
-      );
-      final boxes = LocalBoxes();
-      final sync = SyncService(conn, boxes);
-      final read = SessionReadRepository(boxes);
-      final prefs = Preferences(_FakeSecureStorage());
-      // A dedicated room: markers are DURABLE and this suite shares one
-      // Hive dir, so 'main' may already carry a marker from earlier tests.
-      const room = 'bg149';
-      await prefs.setSelectedPeerEpk(_peer.remoteEpk);
-      await prefs.setSelectedRoom(epk: _peer.remoteEpk, roomId: room);
-      boxes.clearReadMarker(_peer.remoteEpk, room);
+      // Plan/189 review, item 12 (CI run 51284326383): this test slept a
+      // fixed 30 + 50 + 50 ms and then expected the delivery in the
+      // transcript. The ViewModel subscribes to the session's rows only at
+      // the end of its bootstrap, after awaits that are I/O on a device. On a
+      // loaded runner they took longer than the sleeps: the row was in the
+      // box, the test looked too early. It waits for what it asserts now,
+      // and runs twice: at full speed, and with one bootstrap step that
+      // takes as long as on a slow machine.
+      for (final slow in [false, true]) {
+        final ch = _FakeChannel();
+        final storage = slow ? _SlowStorage() : _FakeStorage();
+        final conn = ConnectionManager(
+          factory: (_, _) async => ch,
+          storage: storage,
+        );
+        final boxes = LocalBoxes();
+        final sync = SyncService(conn, boxes);
+        final read = SessionReadRepository(boxes);
+        final prefs = Preferences(_FakeSecureStorage());
+        // A dedicated room: markers are DURABLE and this suite shares one
+        // Hive dir, so 'main' may already carry a marker from earlier tests.
+        final room = slow ? 'bg149slow' : 'bg149';
+        await prefs.setSelectedPeerEpk(_peer.remoteEpk);
+        await prefs.setSelectedRoom(epk: _peer.remoteEpk, roomId: room);
+        boxes.clearReadMarker(_peer.remoteEpk, room);
 
-      conn.adopt(ch, _peer);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      final vm = ChatViewModel(read, sync, conn, prefs, storage);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+        conn.adopt(ch, _peer);
+        final vm = ChatViewModel(read, sync, conn, prefs, storage);
+        // The chat is open: the bootstrap bound the writer to this room and
+        // subscribed to its rows (the stamp is written right before).
+        await _until(
+          () => boxes.lastOpenedAt(_peer.remoteEpk, room) != null,
+          reason: 'the chat finished loading',
+        );
 
-      // Phone locked / app backgrounded: the VM + message subscription
-      // stay alive, so keep-alive deliveries still land in the DB...
-      vm.onAppLifecycleStateChanged(AppLifecycleState.paused);
-      ch.push(UserInput(id: 'bg-1', text: 'delivered while locked'));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(
-        (vm.state as ChatReady).messages.whereType<UserMsg>(),
-        isNotEmpty,
-        reason: 'delivery landed in the transcript',
-      );
-      // ...but the durable read marker must NOT advance for them.
-      expect(boxes.unreadCount(_peer.remoteEpk, room), 1);
+        // Phone locked / app backgrounded: the VM + message subscription
+        // stay alive, so keep-alive deliveries still land in the DB...
+        vm.onAppLifecycleStateChanged(AppLifecycleState.paused);
+        ch.push(UserInput(id: 'bg-1', text: 'delivered while locked'));
+        await _until(
+          () => (vm.state as ChatReady).messages.whereType<UserMsg>().isNotEmpty,
+          reason: 'delivery landed in the transcript',
+        );
+        // ...but the durable read marker must NOT advance for them.
+        expect(boxes.unreadCount(_peer.remoteEpk, room), 1);
 
-      // Returning to the chat marks everything delivered while invisible.
-      vm.onAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(boxes.unreadCount(_peer.remoteEpk, room), 0);
+        // Returning to the chat marks everything delivered while invisible.
+        vm.onAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await _until(
+          () => boxes.unreadCount(_peer.remoteEpk, room) == 0,
+          reason: 'the marker caught up on resume',
+        );
 
-      vm.dispose();
-      sync.dispose();
-      conn.dispose();
+        vm.dispose();
+        sync.dispose();
+        conn.dispose();
+      }
     },
   );
 

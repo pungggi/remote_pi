@@ -233,6 +233,7 @@ const {
   _getPendingSteerIdsForTest,
   _restartSupervisorCommand,
   _routeClientMessageFrom,
+  _resetSessionForNewForTest,
   _deliverMeshMessageToAgentForTest,
   _activateMeshDeliveryOwnerForTest,
   _disposeActiveMeshDeliveryOwnerForTest,
@@ -3576,6 +3577,588 @@ describe("multi-channel broadcast (W2D)", () => {
         .map((c) => c[0] as { type: string; meta?: { working?: boolean } })
         .filter((f) => f.type === "room_meta_update" && f.meta?.working === false);
       expect(updates).toHaveLength(1);
+    });
+
+    test("R4: a failed AUTOMATIC compaction on an idle Pi closes the working bracket", async () => {
+      // The SDK emits turn_end/agent_end BEFORE it compacts automatically, so
+      // nothing closes the working=true that session_before_compact opened.
+      const { harness } = await paired();
+      for (const reason of ["threshold", "overflow", "auto"]) {
+        ext.agentRunActive = false;
+        harness.handler("session_before_compact")({ type: "session_before_compact" });
+        await tick();
+        expect(ext.myRoomMeta?.working).toBe(true);
+
+        harness.handler("session_compact_failed")({
+          type: "session_compact_failed",
+          reason,
+          aborted: false,
+        });
+        await tick();
+        expect(ext.myRoomMeta?.working, reason).toBe(false);
+      }
+    });
+
+    test("R4: a failed automatic compaction inside a live run leaves working to the run", async () => {
+      const { harness } = await paired();
+      harness.handler("session_before_compact")({ type: "session_before_compact" });
+      await tick();
+      ext.agentRunActive = true;
+      harness.handler("session_compact_failed")({
+        type: "session_compact_failed",
+        reason: "threshold",
+        aborted: false,
+      });
+      await tick();
+      expect(ext.myRoomMeta?.working).toBe(true);
+      ext.agentRunActive = false;
+    });
+
+    describe("M8: a one-shot model override obeys the SDK gate and carries its images", () => {
+      const OVERRIDE = { provider: "test-prov", id: "test-model" };
+      const setModel = vi.fn(async () => true);
+
+      /** A ctx with a registry that knows the override, plus the live probe. */
+      function overrideCtx(state: () => "idle" | "streaming" | "compacting"): void {
+        _sdkProbe(state);
+        Object.assign(ext.lastEventCtx as object, {
+          modelRegistry: {
+            refresh: async () => undefined,
+            find: (provider: string, id: string) =>
+              provider === OVERRIDE.provider && id === OVERRIDE.id
+                ? { provider, id, name: "Test Model" }
+                : undefined,
+          },
+          getModel: () => ({ provider: "orig", id: "orig-model", name: "Orig" }),
+        });
+      }
+
+      async function pairedWithModels() {
+        const { harness, sendUserMessage } = await paired();
+        setModel.mockClear();
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined, setModel });
+        return { harness, sendUserMessage };
+      }
+
+      test("a message with an override that arrives while the SDK compacts is held, then sent with its model and images", async () => {
+        const { sendUserMessage } = await pairedWithModels();
+        overrideCtx(() => "compacting");
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        appMessage({ id: "ov-held", text: "use the other model", images: IMAGES, model: OVERRIDE });
+        await tick();
+
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(setModel).not.toHaveBeenCalled();
+        expect(ext.heldUserMessages.map((h) => h.id)).toEqual(["ov-held"]);
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+
+        overrideCtx(() => "idle");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        expect(setModel).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenCalledWith(content("use the other model"), { deliverAs: "steer" });
+        expect(ext.heldUserMessages).toEqual([]);
+        // Echoed once, at acceptance.
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+      });
+
+      test("an override with images on an idle SDK hands over the images, not the text alone", async () => {
+        const { sendUserMessage } = await pairedWithModels();
+        overrideCtx(() => "idle");
+
+        appMessage({ id: "ov-image", text: "describe it", images: IMAGES, model: OVERRIDE });
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+
+        expect(sendUserMessage).toHaveBeenCalledWith(content("describe it"), { deliverAs: "steer" });
+        expect(_getCurrentTurnIdForTest()).toBe("ov-image");
+      });
+    });
+
+    describe("M2: echoed follow-ups and held messages survive a relay drop and a Stop", () => {
+      const cancelFrom = (id: string) => relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "cancel", id, target_id: "turn" })).toString("base64"),
+      }));
+      const textFollowUp = () => appMessage({
+        id: "msg-followup-text",
+        text: "and then this",
+        streaming_behavior: "followUp",
+      });
+
+      test("a relay drop keeps the echoed follow-ups: the turn's end still hands them over", async () => {
+        const { harness, sendUserMessage } = await paired();
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        await tick();
+        expect(ext.pendingFollowUps).toHaveLength(1);
+
+        relayRef.current!.emit("close");
+        await tick();
+        expect(ext.pendingFollowUps.map((f) => f.id)).toEqual(["msg-followup-image"]);
+
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenCalledWith(
+          content("then also look at this"),
+          { deliverAs: "followUp" },
+        );
+        expect(_getCurrentTurnIdForTest()).toBe("msg-followup-image");
+      });
+
+      test("a phone Stop does not run an echoed follow-up and hands its content back to the app", async () => {
+        const { harness, sendUserMessage } = await paired();
+        const abort = vi.fn();
+        ext.lastEventCtx = { abort } as never;
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        textFollowUp();
+        await tick();
+        expect(ext.pendingFollowUps).toHaveLength(2);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        cancelFrom("cancel-1");
+        await tick();
+        expect(abort).toHaveBeenCalledTimes(1);
+
+        // The aborted turn ends: nothing queued may start behind the Stop.
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(ext.pendingFollowUps).toEqual([]);
+
+        const frames = framesSince(mark);
+        expect(frames.find((f) => f.type === "cancelled")).toBeDefined();
+        expect(frames.filter((f) => f.type === "queued_returned")).toMatchObject([{
+          type: "queued_returned",
+          reason: "stopped",
+          items: [
+            { id: "msg-followup-image", text: "then also look at this", images: IMAGES },
+            { id: "msg-followup-text", text: "and then this" },
+          ],
+        }]);
+      });
+
+      test("a phone Stop also returns messages held for a compaction", async () => {
+        const { sendUserMessage } = await paired();
+        const abort = vi.fn();
+        _sdkProbe(() => "compacting");
+        Object.assign(ext.lastEventCtx as object, { abort });
+        appMessage({ id: "held-then-stopped-by-phone", text: "wait for it", images: IMAGES });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        cancelFrom("cancel-2");
+        await tick();
+        expect(ext.heldUserMessages).toEqual([]);
+        expect(framesSince(mark).filter((f) => f.type === "queued_returned")).toMatchObject([{
+          items: [{ id: "held-then-stopped-by-phone", text: "wait for it", images: IMAGES }],
+        }]);
+
+        _sdkProbe(() => "idle");
+        await new Promise<void>((r) => setTimeout(r, 60));
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      });
+
+      test("a Stop that cannot abort returns nothing and keeps the queue", async () => {
+        const { harness } = await paired();
+        ext.lastEventCtx = {} as never;
+        ext.lastCtx = null as never;
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        await tick();
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        cancelFrom("cancel-3");
+        await tick();
+
+        expect(ext.pendingFollowUps).toHaveLength(1);
+        expect(framesSince(mark).some((f) => f.type === "queued_returned")).toBe(false);
+      });
+    });
+
+    describe("M6: a message sent again under a known id is confirmed, not run twice", () => {
+      const cancelFrom = (id: string) => relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "cancel", id, target_id: "turn" })).toString("base64"),
+      }));
+      const handedOver = (sendUserMessage: ReturnType<typeof vi.fn>) =>
+        sendUserMessage.mock.calls.map((c) => c[0] as unknown);
+      const originsFor = (id: string) =>
+        ext.messageOrigins.pending.filter((origin) => origin.id === id);
+
+      test("the echo was lost: the same message sent again is echoed again, quietly, and handed to the SDK only once", async () => {
+        const { sendUserMessage } = await paired();
+        const mark = relayRef.current!.send.mock.calls.length;
+        const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          appMessage({ id: "msg-sent-twice", text: "only once", images: IMAGES });
+          await tick();
+          expect(sendUserMessage).toHaveBeenCalledTimes(1);
+          expect(originsFor("msg-sent-twice")).toHaveLength(1);
+
+          // The relay dropped with the echo, the app's bubble timed out, and
+          // the user sent the message again under its own id.
+          appMessage({ id: "msg-sent-twice", text: "only once", images: IMAGES });
+          await tick();
+
+          expect(sendUserMessage).toHaveBeenCalledTimes(1);
+          const echoes = framesSince(mark).filter((f) => f.type === "user_message");
+          expect(echoes).toHaveLength(2);
+          expect(echoes[1]).toMatchObject({ id: "msg-sent-twice", text: "only once", images: IMAGES });
+          // Nothing is refused either: it did run, the first time.
+          expect(framesSince(mark).some((f) => f.type === "error")).toBe(false);
+          // A repeat is an answer, not a fault.
+          expect(errors).not.toHaveBeenCalled();
+          expect(warnings).not.toHaveBeenCalled();
+          // One origin entry per id: a second one could link the id to a
+          // later user row that happens to have the same text (plan/178).
+          expect(originsFor("msg-sent-twice")).toHaveLength(1);
+        } finally {
+          errors.mockRestore();
+          warnings.mockRestore();
+        }
+      });
+
+      test("a repeated steer is confirmed again as the steer it was", async () => {
+        const { harness, sendUserMessage } = await paired();
+        const turnId = await seedWorkingTurn(harness);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        appMessage({ id: "msg-steer-again", text: "look here", streaming_behavior: "steer" });
+        // Sent again without the mode, as a retry after the turn ended is.
+        appMessage({ id: "msg-steer-again", text: "look here" });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        const echoes = framesSince(mark).filter((f) => f.type === "user_message");
+        expect(echoes.map((f) => f.streaming_behavior)).toEqual(["steer", "steer"]);
+        expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      });
+
+      test("an attachment a Stop returned runs when the user sends it again under its id", async () => {
+        // M2: the Pi returned the queued follow-up, the app put the attachment
+        // back in the composer, and the user sends it again. Same id, a new
+        // send: the id left the remembered ones with the return.
+        const { harness, sendUserMessage } = await paired();
+        ext.lastEventCtx = { abort: vi.fn() } as never;
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        await tick();
+        expect(ext.handledMessageIds.has("msg-followup-image")).toBe(true);
+        cancelFrom("cancel-m6");
+        await tick();
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(ext.handledMessageIds.has("msg-followup-image")).toBe(false);
+
+        appMessage({ id: "msg-followup-image", text: "then also look at this", images: IMAGES });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(handedOver(sendUserMessage)).toEqual([content("then also look at this")]);
+      });
+
+      test("a first send the SDK refused is not remembered: the next send of that id is handed over", async () => {
+        const { sendUserMessage } = await paired();
+        const mark = relayRef.current!.send.mock.calls.length;
+        sendUserMessage.mockImplementationOnce(() => {
+          throw new Error("Agent is already processing. Specify streamingBehavior");
+        });
+
+        appMessage({ id: "msg-refused-once", text: "try me" });
+        await tick();
+        expect(framesSince(mark).some((f) => f.type === "error")).toBe(true);
+
+        appMessage({ id: "msg-refused-once", text: "try me" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2);
+      });
+
+      test("the remembered ids stay bounded and outlive a session switch", async () => {
+        const { sendUserMessage } = await paired();
+        for (let i = 0; i < 2050; i++) appMessage({ id: `msg-many-${i}`, text: `t${i}` });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2050);
+        expect(ext.handledMessageIds.size).toBe(2048);
+
+        // The newest is remembered. The oldest fell off the bounded list, so
+        // it is a send again.
+        appMessage({ id: "msg-many-2049", text: "t2049" });
+        appMessage({ id: "msg-many-0", text: "t0" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2051);
+
+        // Another session starts, from the app: what the last one accepted is
+        // still remembered. It must never run in this one, and a late replay
+        // must not run twice.
+        _resetSessionForNewForTest("x-m6");
+        appMessage({ id: "msg-many-2049", text: "t2049" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2051);
+
+        // The same when the SDK starts another session (new, fork, resume).
+        captureEventHandler("session_start")({ type: "session_start" }, { isIdle: () => true });
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+        appMessage({ id: "msg-many-2049", text: "t2049" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2051);
+      });
+    });
+
+    describe("M4: held messages leave in their order, behind the turn that runs then", () => {
+      const handedOver = (sendUserMessage: ReturnType<typeof vi.fn>) =>
+        sendUserMessage.mock.calls.map((c) => c[0] as unknown);
+
+      test("M4a: a message held as a fresh turn and flushed while another turn runs steers that turn and leaves its id alone", async () => {
+        const { harness, sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-fresh", text: "fresh when it came" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+
+        // A turn starts elsewhere meanwhile (the TUI). The SDK streams again
+        // and takes prompts.
+        const turnId = await seedWorkingTurn(harness);
+        _sdkProbe(() => "streaming");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+
+        expect(sendUserMessage).toHaveBeenLastCalledWith("fresh when it came", { deliverAs: "steer" });
+        expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      });
+
+      test("M4a: a held follow-up that meets a running turn waits behind it, as asked", async () => {
+        const { harness, sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-followup", text: "and then this", streaming_behavior: "followUp" });
+        await tick();
+        await seedWorkingTurn(harness);
+        _sdkProbe(() => "streaming");
+        await vi.waitFor(() => expect(ext.heldUserMessages).toEqual([]), { timeout: 2000 });
+
+        // Not steered into the turn that started meanwhile.
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(ext.pendingFollowUps).toEqual([{ id: "held-followup", text: "and then this" }]);
+
+        // The turn ends: it runs as the follow-up it is, under its own id.
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenLastCalledWith("and then this", { deliverAs: "followUp" });
+        expect(_getCurrentTurnIdForTest()).toBe("held-followup");
+      });
+
+      test("M4b: a held attachment and the text held behind it are handed over in that order", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-image-first", text: "look first", images: IMAGES });
+        appMessage({ id: "held-text-second", text: "then read this" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+
+        _sdkProbe(() => "idle");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+        expect(handedOver(sendUserMessage)).toEqual([content("look first"), "then read this"]);
+      });
+
+      test("M4c: a message that arrives while an attachment is held waits behind it, though the SDK takes prompts again", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-early", text: "first", images: IMAGES });
+        await tick();
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        // The SDK is ready again, but the poll has not flushed the held
+        // message yet. A new one arrives now.
+        _sdkProbe(() => "idle");
+        appMessage({ id: "arrived-later", text: "second" });
+        // Accepted at once: its bubble is confirmed without waiting.
+        expect(framesSince(mark).filter((f) => f.type === "user_message"))
+          .toMatchObject([{ id: "arrived-later" }]);
+
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+        expect(handedOver(sendUserMessage)).toEqual([content("first"), "second"]);
+        // Echoed once each, and nothing was refused.
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+        expect(framesSince(mark).some((f) => f.type === "error")).toBe(false);
+      });
+
+      test("M4c: the same for held text: the flush starts with the arrival and keeps the order", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-text-early", text: "first" });
+        await tick();
+
+        _sdkProbe(() => "idle");
+        appMessage({ id: "text-arrived-later", text: "second" });
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+        expect(handedOver(sendUserMessage)).toEqual(["first", "second"]);
+      });
+    });
+
+    describe("review round 3: the M6 window, dropped sends, and a Stop inside a handoff", () => {
+      const cancelFrom = (id: string) => relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "cancel", id, target_id: "turn" })).toString("base64"),
+      }));
+      const OVERRIDE = { provider: "test-prov", id: "test-model" };
+      function overrideCtx(): void {
+        ext.lastEventCtx ??= {} as never;
+        Object.assign(ext.lastEventCtx as object, {
+          modelRegistry: {
+            refresh: async () => undefined,
+            find: (provider: string, id: string) =>
+              provider === OVERRIDE.provider && id === OVERRIDE.id
+                ? { provider, id, name: "Test Model" }
+                : undefined,
+          },
+          getModel: () => ({ provider: "orig", id: "orig-model", name: "Orig" }),
+        });
+      }
+
+      test("F1: the same attachment id twice, before the first echo, reaches the SDK once", async () => {
+        const { sendUserMessage } = await paired();
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        appMessage({ id: "img-twice", text: "look", images: IMAGES });
+        appMessage({ id: "img-twice", text: "look", images: IMAGES });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        // Both sends are answered with the echo.
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(2);
+      });
+
+      test("F1: the same id twice, while a model override is awaited, reaches the SDK once", async () => {
+        const { sendUserMessage } = await paired();
+        const setModel = vi.fn(async () => true);
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined, setModel });
+        overrideCtx();
+
+        appMessage({ id: "ov-twice", text: "use the other model", model: OVERRIDE });
+        appMessage({ id: "ov-twice", text: "use the other model", model: OVERRIDE });
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(setModel).toHaveBeenCalledTimes(1);
+      });
+
+      test("F2: a held message that a relay stop drops gives its id back, so the send again runs", async () => {
+        await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-then-relay-stop", text: "try again" });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+
+        await _stopForTest(makeMockCtx());
+        expect(ext.handledMessageIds.has("held-then-relay-stop")).toBe(false);
+
+        // The relay is back and the user sends the message again under its id.
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "idle");
+        appMessage({ id: "held-then-relay-stop", text: "try again" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenLastCalledWith("try again", { deliverAs: "steer" });
+      });
+
+      test("F2: a follow-up and a held message that a new session drops give their ids back", async () => {
+        const { harness, sendUserMessage } = await paired();
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-then-new-session", text: "after the new chat" });
+        await tick();
+        expect(ext.pendingFollowUps).toHaveLength(1);
+        expect(ext.heldUserMessages).toHaveLength(1);
+
+        _resetSessionForNewForTest("x-f2");
+        expect(ext.handledMessageIds.has("msg-followup-image")).toBe(false);
+        expect(ext.handledMessageIds.has("held-then-new-session")).toBe(false);
+
+        _sdkProbe(() => "idle");
+        appMessage({ id: "msg-followup-image", text: "then also look at this", images: IMAGES });
+        appMessage({ id: "held-then-new-session", text: "after the new chat" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2);
+      });
+
+      test("F2: a held message whose handoff the SDK refuses gives its id back", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-then-refused", text: "no model today" });
+        await tick();
+        sendUserMessage.mockImplementationOnce(() => {
+          throw new Error("No API key found");
+        });
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        _sdkProbe(() => "idle");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        expect(framesSince(mark).some((f) => f.type === "error")).toBe(true);
+        expect(ext.handledMessageIds.has("held-then-refused")).toBe(false);
+
+        appMessage({ id: "held-then-refused", text: "no model today" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2);
+      });
+
+      test("F3: a Stop inside an attachment's handoff returns that attachment, and nothing wakes after the abort", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "mid-handoff", text: "wait for it", images: IMAGES });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        // The SDK is ready and a new message starts the flush. The Stop comes
+        // in the same tick, while the attachment's preview is awaited.
+        _sdkProbe(() => "idle");
+        Object.assign(ext.lastEventCtx as object, { abort: vi.fn() });
+        appMessage({ id: "behind-it", text: "me too" });
+        cancelFrom("cancel-f3");
+        await tick();
+
+        expect(framesSince(mark).filter((f) => f.type === "queued_returned")).toMatchObject([{
+          items: [
+            { id: "mid-handoff", images: IMAGES },
+            { id: "behind-it", text: "me too" },
+          ],
+        }]);
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      });
+
+      test("F3: the same for a held model override: the Stop returns it and nothing is switched or woken", async () => {
+        const { sendUserMessage } = await paired();
+        const setModel = vi.fn(async () => true);
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined, setModel });
+        overrideCtx();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "mid-switch", text: "on the other model", model: OVERRIDE });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        _sdkProbe(() => "idle");
+        overrideCtx();
+        Object.assign(ext.lastEventCtx as object, { abort: vi.fn() });
+        appMessage({ id: "behind-the-switch", text: "me too" });
+        cancelFrom("cancel-f3b");
+        await tick();
+        await tick();
+
+        expect(framesSince(mark).filter((f) => f.type === "queued_returned")).toMatchObject([{
+          items: [{ id: "mid-switch" }, { id: "behind-the-switch", text: "me too" }],
+        }]);
+        expect(setModel).not.toHaveBeenCalled();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      });
     });
 
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {

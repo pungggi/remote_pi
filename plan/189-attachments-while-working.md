@@ -74,7 +74,7 @@ The app follows each point:
 |---|---|
 | The editor takes an attachment at any time | The paperclip works while Working and Waiting |
 | Queued input is listed as pending | The attachment preview says `Pending` and how it will leave. An attachment the Pi has not taken is listed above the composer |
-| Escape returns queued input | Stop keeps a queued attachment in the composer. It is not sent behind the user's back |
+| Escape returns queued input | Stop keeps a queued attachment in the composer. It is not sent behind the user's back. What the Pi had already taken is returned with `queued_returned` |
 | Compaction keeps submitted input | The extension holds the message and hands it over when the SDK is ready |
 
 ## What the SDK does
@@ -123,11 +123,13 @@ Each rule has tests named after it, on the side that owns it.
   the SDK carries it, otherwise automatically as the first message after the
   turn ends. The user never resends.
 - **R4**: nothing is lost when the turn ends between selecting and sending,
-  when the app goes to the background, or when the relay reconnects. A
-  failed delivery keeps the attachment pending and says so.
+  when the app goes to the background, when the relay reconnects, or when
+  the app is killed. A failed delivery keeps the attachment pending and
+  says so.
 - **R5**: the protocol stays additive. An older extension with the new app
   and an older app with the new extension keep working. They degrade to
-  queue-until-turn-end and never drop the attachment.
+  queue-until-turn-end and never drop the attachment. One server message
+  was added, `queued_returned` (Stop). An older app ignores it.
 
 ## Design
 
@@ -159,9 +161,16 @@ UI only shows it.
   `pendingAttachmentsStream`.
 - **One id for every attempt.** A send is repeated under its own id, so the
   echo of any attempt confirms the one message and nothing is duplicated.
-- **In memory, like the composer draft.** Parked attachments survive a
-  session switch and backgrounding. After an app restart the ones whose
-  optimistic row is still pending are parked again from that row.
+- **Durable (review, M7).** Parked attachments survive a session switch,
+  backgrounding and an app kill. Every park is written to the
+  `parked_attachments` box, one `ParkedAttachmentRecord` per message id,
+  with every image and a rising order. `activate` reads the session's
+  records back before it publishes the list. The row goes when the
+  attachment leaves, is delivered or is discarded, and with a session
+  clear.
+- **Still from the row.** A send that was on the wire when the app died is
+  parked again from its still-pending row by `_reapPendingRow`. A row keeps
+  the first image only.
 
 | Status | When | What the row says | Leaves |
 |---|---|---|---|
@@ -191,6 +200,13 @@ Where each rule lives in the data layer:
   TUI's Escape.
 - **R4, delivered after all.** The echo, or a history row with that
   `origin_id`, drops the parked record.
+- **M1, another chat.** An attachment queued for a turn that ended while
+  another chat was active leaves when the user comes back
+  (`_sendParkedWhenReady` on `activate`).
+- **M5, once.** A parked attachment leaves only from the list it is parked
+  in right now, so a second trigger cannot put it on the wire twice.
+- **M2, Stop.** `queued_returned` from the Pi removes the returned rows and
+  puts each returned attachment back in the composer as `notDelivered`.
 
 ### Extension
 
@@ -213,24 +229,44 @@ Where each rule lives in the data layer:
 - **An image-only steer gets its `steer_consumed`.** The pending label used
   to stay until the whole run ended, because an empty caption could not be
   matched. The row is now matched by its image block.
+- **A failed automatic compaction closes the bracket too (M3).**
+  `session_compact_failed` with an automatic reason publishes
+  `working=false` only when no run is active.
+- **Held messages leave in their order (M4).** `_flushHeldUserMessages`
+  hands them over one at a time and awaits each one, so an attachment is
+  not overtaken by the text behind it. Steer or not is decided at flush
+  time, and a running turn keeps its id. A message that arrives while
+  others are held waits behind them.
+- **A Stop returns what it had queued (M2).** Echoed follow-ups and held
+  messages are not run behind the user's back. The Pi sends
+  `queued_returned` with their content. A relay drop keeps them.
+- **A repeat of a known id is confirmed, not run (M6).** The router
+  remembers the ids it accepted, with the steer flag of their echo. The
+  transport passes a repeated `user_message` id through to it (as it
+  already did for `extension_ui_response`). The repeat gets the echo again,
+  without a second plan/178 origin entry, and is not handed to the SDK
+  again. An id returned on Stop leaves the remembered ones.
 
 ## Compatibility
 
 | Pi extension | App | Behaviour |
 |---|---|---|
 | older | new | Steer with an image and a normal send work as before. A follow-up with an image is refused, the app queues it until the turn ends and sends it as a normal message |
-| new | older | Unchanged. The older app keeps its paperclip grey while Working. What it sends through paste or share is now accepted as a follow-up too |
-| new | new | Attachments ride steer, follow-up and normal sends. Nothing is handed to a compacting SDK |
+| new | older | The older app keeps its paperclip grey while Working. What it sends through paste or share is now accepted as a follow-up too. On Stop the Pi sends `queued_returned`, which the older app ignores: a follow-up it had echoed stays in its transcript as sent, as before |
+| new | new | Attachments ride steer, follow-up and normal sends. Nothing is handed to a compacting SDK. A Stop gives queued attachments back to the composer |
 
-No wire field was added or changed. The message shape
-(`user_message` with `images` and `streaming_behavior`), the echo and the
-`unsupported_followup_image` error code all exist since plans 30 and 127.
+The message shape (`user_message` with `images` and
+`streaming_behavior`), the echo and the `unsupported_followup_image` error
+code all exist since plans 30 and 127. One server message is new:
+`queued_returned` (M2). It is additive, and `PROTOCOL.md` describes it.
 
 ## Expected structure
 
 ```text
 app/lib/
 ├── domain/session_state.dart              ← PendingAttachmentStatus, PendingAttachment
+├── data/local/boxes.dart                 ← parked_attachments box (M7)
+├── data/local/records/parked_attachment_record.dart ← ParkedAttachmentRecord
 ├── data/sync/sync_service.dart           ← attachment send path, parked queue, triggers
 ├── ui/chat/states/chat_state.dart        ← ChatReady.pendingAttachments
 ├── ui/chat/viewmodels/chat_viewmodel.dart← stream + retry / discard commands
@@ -239,7 +275,8 @@ app/lib/
 pi-extension/src/
 ├── extension-state.ts                    ← PendingFollowUp.images, held messages + poll
 ├── main.ts                               ← hand-off entry, SDK gate, drain mode, compact_failed
-└── index.ts                              ← session_compact_failed forwarder
+├── index.ts                              ← session_compact_failed forwarder
+└── transport/peer_channel.ts             ← a repeated user_message id reaches the router (M6)
 ```
 
 No new dependency on either side.
@@ -306,11 +343,69 @@ No new dependency on either side.
      `model meta` tests that point `PI_CODING_AGENT_DIR` at a POSIX path,
      and tests that depend on the local mesh state of this PC.
 
+   Review round, after the fixes M1 to M8, L1, L2 and item 12 (2026-12-23,
+   same machine):
+
+   - **flutter analyze**: the same 4 infos. 0 new.
+   - **flutter test**: 1509 passed in 4 of 6 runs. In the other 2 runs one
+     test outside this plan failed after its fixed sleep
+     (`agent_done.text reconciliation heals a lost tail of a live turn`).
+     Item 13 (below) found four more tests of that class and fixed the five.
+   - **npm run typecheck**: clean.
+   - **npm test**: 2166 passed, 22 failed, 35 skipped. The base of the
+     round (`302bdf19`), run in the same folder, shows 2156, 21, 35. The
+     11 more tests are those of M4 and M6. No failing test is in this
+     plan's tests or in `peer_channel.test.ts`.
+
+   These numbers were measured under load, in a worktree while other
+   sessions ran on the same machine. The same head was measured a second
+   time with nothing else running, on `5f09b4f6`, the commits of PR #203
+   (`abc57771`) before they were cherry-picked. Both runs are real
+   (2026-12-23). The second one holds for the PR:
+
+   - **npm test**: 129 files, 2188 passed, 35 skipped, 0 failed.
+   - **flutter test**: 1509 passed, 3 of 3 runs.
+
+   Item 13, five tests that asserted after a fixed sleep while the writer's
+   chain (Hive I/O) or a flush timer was still pending (2026-12-23, under
+   load again). Each waits for what it asserts now. None is on a path that
+   plan/189 changed:
+
+   - `sync_service_test.dart`, lost-tail reconciliation (a1a76ccf).
+   - `sync_service_test.dart`, retention-cap eviction (76020f84).
+   - `sync_ledger_test.dart`, in-order stamped chunks (4d55148d).
+   - `sync_service_attachment_test.dart`, the M7 app-kill test. This one is
+     plan/189's own: it slept inside its 60 ms no-echo window (85efd832).
+   - `history_merge_regression_test.dart`, multi-block merge (875cabdd).
+
+   Proof, files alone: 30 of 30, 30 of 30, 29 of 29 and 30 of 30. The
+   attachment file's 30th run was aborted by a flutter tool crash (three
+   `flutter test` in one project at once), not by a test. Full suite on the
+   final head: 1511 passed, 6 of 6 runs.
+
+   Round 3 (F1, F2, F3, F5, F6), same day, under load: `npm run typecheck`
+   clean. `npm test` 2173 passed, 22 failed, 35 skipped; 20 of the 22 are
+   in the base list, the other 2 pass alone. `flutter analyze`: the same 4
+   infos. `flutter test` 1511 passed, 6 of 6 runs.
+
 ## Known limits
 
-- **A parked attachment lives in memory.** It survives a session switch and
-  backgrounding like the composer draft. An app kill is covered only through
-  the optimistic row, which keeps the first image.
+- **A send on the wire when the app dies keeps its first image.** The parked
+  attachments themselves are durable (M7). A message the app had just sent
+  is parked again from its transcript row, and a row keeps one image.
+- **A repeated id is remembered, not deduplicated for good.** The router
+  remembers the last 2048 accepted ids of the process (M6). A repeat past
+  that bound, or after an extension restart, is a new send.
+- **Only a phone Stop gives queued messages back (review, F4).**
+  `_takeEchoedUnstarted` (`main.ts:1584`) has one caller, the phone's
+  `cancel` (`main.ts:7437`). A Stop in the TUI or from the mesh lets
+  `turn_end` hand the follow-ups to the SDK queue (`_maybeDrainFollowUp`,
+  `main.ts:2009`). That is the TUI's own behaviour.
+- **Every parked image is in memory (review, F7).** The
+  `parked_attachments` box is not lazy (`boxes.dart:104`), so the parked
+  images of every session stay in RAM. Each `activate` and each session
+  clear scans the whole box (`boxes.dart:193`). The box holds only
+  attachments the Pi has not taken.
 - **`notDelivered` is not retried by itself.** The phone cannot tell a lost
   frame from a lost echo. Sending again on its own could double the message,
   so the user decides with one tap.
@@ -334,8 +429,6 @@ No new dependency on either side.
 
 ## Next plans
 
-- **Persist parked attachments** with every image, if an app kill with a
-  multi-page attachment in the composer ever bites.
 - **A binary relay channel** (plan/30, track 2) once attachments grow past
   one compressed image.
 - **General files as attachments**, once the agent can read a file the

@@ -235,10 +235,24 @@ describe("PlainPeerChannel + InnerSigPolicy (dual-sign)", () => {
 
   test("#24-1 replay: identical dual frame twice → second dropped (policy dedup)", () => {
     const { relay, got } = makeChannel(makePolicy());
-    const frame = dualFrame(ownerPk, { type: "user_message", id: "same-id" }, piAId);
+    const frame = dualFrame(ownerPk, { type: "cancel", id: "same-id" }, piAId);
     relay.emit("message", frame);
     relay.emit("message", frame); // replayed verbatim by the relay
     expect(got).toHaveLength(1);
+  });
+
+  // Plan/189 (M6): the app repeats an attachment under the SAME id when the
+  // user sends it again after a lost echo. The dedupe here used to eat the
+  // retry, so no echo ever came back and the phone could not confirm it.
+  // The router owns repeats of a `user_message` now: it echoes a known id
+  // again and does not hand it to the SDK twice.
+  test("plan/189 M6: a user_message sent again under its id reaches the router", () => {
+    const { relay, got } = makeChannel(makePolicy());
+    const frame = dualFrame(ownerPk, { type: "user_message", id: "send-again" }, piAId);
+    relay.emit("message", frame);
+    relay.emit("message", frame); // the phone's "send again"
+    expect(got).toHaveLength(2);
+    expect(got.map((m) => (m as { type: string }).type)).toEqual(["user_message", "user_message"]);
   });
 
   // Regression (2026-08-22, ask_user stuck sheet): the app RETRIES an
@@ -260,7 +274,7 @@ describe("PlainPeerChannel + InnerSigPolicy (dual-sign)", () => {
     expect(got[0]?.type).toBe("extension_ui_response");
     expect(got[1]?.type).toBe("extension_ui_response");
     // Streaming state keeps full dedupe (same id, different type → dropped).
-    const echo = dualFrame(ownerPk, { type: "user_message", id: "tool:tc_9" }, piAId);
+    const echo = dualFrame(ownerPk, { type: "cancel", id: "tool:tc_9" }, piAId);
     relay.emit("message", echo);
     relay.emit("message", echo);
     expect(got).toHaveLength(3);
@@ -269,18 +283,18 @@ describe("PlainPeerChannel + InnerSigPolicy (dual-sign)", () => {
   test("#25-3 reconnect replay: dedup survives channel re-creation (policy-level)", () => {
     const policy = makePolicy();
     const first = makeChannel(policy);
-    first.relay.emit("message", dualFrame(ownerPk, { type: "user_message", id: "reconnect-1" }, piAId));
+    first.relay.emit("message", dualFrame(ownerPk, { type: "cancel", id: "reconnect-1" }, piAId));
     expect(first.got).toHaveLength(1);
     // Reconnect: a FRESH channel with the SAME policy receives the replay.
     const second = makeChannel(policy);
-    second.relay.emit("message", dualFrame(ownerPk, { type: "user_message", id: "reconnect-1" }, piAId));
+    second.relay.emit("message", dualFrame(ownerPk, { type: "cancel", id: "reconnect-1" }, piAId));
     expect(second.got).toHaveLength(0);
   });
 
   test("#25-3 deliverVerified routes through the same dedup pipeline", () => {
     const policy = makePolicy();
     const { got, channel } = makeChannel(policy);
-    const ct = ctOf({ type: "user_message", id: "dv-1" });
+    const ct = ctOf({ type: "cancel", id: "dv-1" });
     channel.deliverVerified(ct);
     expect(got).toHaveLength(1);
     channel.deliverVerified(ct); // reconnect-path replay of the same ct

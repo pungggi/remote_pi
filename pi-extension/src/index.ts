@@ -739,7 +739,9 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // runtime work; pre-runtime only the cached flag can be stale.
   pi.on("session_compact_failed", (event) => {
     if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onSessionCompactFailed(event)); return; }
-    if ((event as { reason?: unknown } | null)?.reason !== "manual") return;
+    // Automatic compaction runs after agent_end, so every reason can leave the
+    // bracket open; only a still-live run may keep the flag.
+    if ((event as { reason?: unknown } | null)?.reason !== "manual" && ext.agentRunActive) return;
     if (ext.myRoomMeta?.working === true) {
       ext.myRoomMeta = { ...ext.myRoomMeta, working: false };
     }

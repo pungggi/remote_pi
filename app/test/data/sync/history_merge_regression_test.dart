@@ -45,6 +45,22 @@ class _FakeStorage extends PairingStorage {
 Future<void> _settle() =>
     Future<void>.delayed(const Duration(milliseconds: 40));
 
+/// Plan/189 review, item 13: waits until [ready] holds (10 ms steps, 5 s
+/// limit). A history merge is one Hive write per row on the writer's chain:
+/// a fixed 40 ms read the box before the rows had landed.
+Future<void> _until(
+  bool Function() ready, [
+  Duration limit = const Duration(seconds: 5),
+]) async {
+  final deadline = DateTime.now().add(limit);
+  while (!ready()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException('condition not reached within $limit');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
 void main() {
   late Directory dir;
   setUpAll(() async {
@@ -190,6 +206,13 @@ void main() {
         eos: true,
       ),
     );
+    // Plan/189 review, item 13: the merge lands one write at a time. Wait
+    // for the three blocks, then keep the exact assertions.
+    List<String> assistantTexts() => msgs(s.epk)
+        .where((r) => r.role == MsgRole.assistant)
+        .map((r) => r.text)
+        .toList();
+    await _until(() => assistantTexts().join('|') == 'WELLE-1 |WELLE-2 |WELLE-3');
     await _settle();
 
     final rows = msgs(s.epk);
