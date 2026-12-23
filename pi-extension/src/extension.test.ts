@@ -3673,6 +3673,111 @@ describe("multi-channel broadcast (W2D)", () => {
       });
     });
 
+    describe("M2: echoed follow-ups and held messages survive a relay drop and a Stop", () => {
+      const cancelFrom = (id: string) => relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "cancel", id, target_id: "turn" })).toString("base64"),
+      }));
+      const textFollowUp = () => appMessage({
+        id: "msg-followup-text",
+        text: "and then this",
+        streaming_behavior: "followUp",
+      });
+
+      test("a relay drop keeps the echoed follow-ups: the turn's end still hands them over", async () => {
+        const { harness, sendUserMessage } = await paired();
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        await tick();
+        expect(ext.pendingFollowUps).toHaveLength(1);
+
+        relayRef.current!.emit("close");
+        await tick();
+        expect(ext.pendingFollowUps.map((f) => f.id)).toEqual(["msg-followup-image"]);
+
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenCalledWith(
+          content("then also look at this"),
+          { deliverAs: "followUp" },
+        );
+        expect(_getCurrentTurnIdForTest()).toBe("msg-followup-image");
+      });
+
+      test("a phone Stop does not run an echoed follow-up and hands its content back to the app", async () => {
+        const { harness, sendUserMessage } = await paired();
+        const abort = vi.fn();
+        ext.lastEventCtx = { abort } as never;
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        textFollowUp();
+        await tick();
+        expect(ext.pendingFollowUps).toHaveLength(2);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        cancelFrom("cancel-1");
+        await tick();
+        expect(abort).toHaveBeenCalledTimes(1);
+
+        // The aborted turn ends: nothing queued may start behind the Stop.
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(ext.pendingFollowUps).toEqual([]);
+
+        const frames = framesSince(mark);
+        expect(frames.find((f) => f.type === "cancelled")).toBeDefined();
+        expect(frames.filter((f) => f.type === "queued_returned")).toMatchObject([{
+          type: "queued_returned",
+          reason: "stopped",
+          items: [
+            { id: "msg-followup-image", text: "then also look at this", images: IMAGES },
+            { id: "msg-followup-text", text: "and then this" },
+          ],
+        }]);
+      });
+
+      test("a phone Stop also returns messages held for a compaction", async () => {
+        const { sendUserMessage } = await paired();
+        const abort = vi.fn();
+        _sdkProbe(() => "compacting");
+        Object.assign(ext.lastEventCtx as object, { abort });
+        appMessage({ id: "held-then-stopped-by-phone", text: "wait for it", images: IMAGES });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        cancelFrom("cancel-2");
+        await tick();
+        expect(ext.heldUserMessages).toEqual([]);
+        expect(framesSince(mark).filter((f) => f.type === "queued_returned")).toMatchObject([{
+          items: [{ id: "held-then-stopped-by-phone", text: "wait for it", images: IMAGES }],
+        }]);
+
+        _sdkProbe(() => "idle");
+        await new Promise<void>((r) => setTimeout(r, 60));
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      });
+
+      test("a Stop that cannot abort returns nothing and keeps the queue", async () => {
+        const { harness } = await paired();
+        ext.lastEventCtx = {} as never;
+        ext.lastCtx = null as never;
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        await tick();
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        cancelFrom("cancel-3");
+        await tick();
+
+        expect(ext.pendingFollowUps).toHaveLength(1);
+        expect(framesSince(mark).some((f) => f.type === "queued_returned")).toBe(false);
+      });
+    });
+
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {
       const { sendUserMessage } = await paired();
       _sdkProbe(() => "compacting");

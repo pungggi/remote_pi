@@ -231,6 +231,8 @@ import {
   type ReceivedImageDetails,
   type BufferMsg,
   type PendingSteer,
+  type PendingFollowUp,
+  type HeldUserMessage,
   type AndroidQueuedItem,
   type MeshEnvelope,
 } from "./extension-state.js";
@@ -1501,6 +1503,39 @@ function _holdUserMessage(msg: ClientUserMessage, shouldSteer: boolean, echo: bo
 function _replyError(sender: PlainPeerChannel | null, error: ServerMessage): void {
   if (sender) sender.send(error);
   else _broadcastToActive(error);
+}
+
+/** Plan/189 — messages the phone was told are accepted (they were echoed) but
+ *  that have not reached the SDK: queued follow-ups and messages held for a
+ *  compaction. Taken out of the queues as one unit, so a Stop can return them
+ *  instead of letting them start a turn behind the user's back. */
+type EchoedUnstarted = { followUps: PendingFollowUp[]; held: HeldUserMessage[] };
+
+function _takeEchoedUnstarted(): EchoedUnstarted {
+  const taken = { followUps: ext.pendingFollowUps, held: ext.heldUserMessages };
+  ext.pendingFollowUps = [];
+  _forgetHeldUserMessages();
+  return taken;
+}
+
+/** The abort did not happen: nothing was stopped, so nothing is returned. */
+function _restoreEchoedUnstarted(taken: EchoedUnstarted): void {
+  ext.pendingFollowUps = [...taken.followUps, ...ext.pendingFollowUps];
+  ext.heldUserMessages = [...taken.held, ...ext.heldUserMessages];
+  if (ext.heldUserMessages.length > 0) _armHeldFlush();
+}
+
+/** Tell every owner which echoed messages did not run, with their content:
+ *  the app takes the bubble out of the transcript and puts an attachment back
+ *  in the composer. Older apps ignore the unknown frame type. */
+function _announceReturnedMessages(taken: EchoedUnstarted): void {
+  const items = [...taken.followUps, ...taken.held].map((item) => ({
+    id: item.id,
+    text: item.text,
+    ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+  }));
+  if (items.length === 0) return;
+  _broadcastToActive({ type: "queued_returned", reason: "stopped", items });
 }
 
 function _forgetHeldUserMessages(): void {
@@ -3051,7 +3086,9 @@ function _onRelayClose(closedRelay: RelayClient): void {
   ext.peerShort = "";
   ext.currentTurnId = null;
   ext.pendingSteers = [];
-  ext.pendingFollowUps = [];
+  // Plan/189 — the phone saw these follow-ups echoed as delivered. They are
+  // not lost with the relay: the turn they wait for still ends, and its end
+  // hands them over (the drain needs no relay). Only `_goIdle` forgets them.
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -7228,9 +7265,14 @@ export function _routeClientMessageFrom(
     return;
   }
   if (msg.type === "cancel") {
+    // Plan/189 — what the phone was told is queued must not run behind a Stop
+    // (the PR promises it: the TUI returns queued input to its editor on
+    // Escape). Taken BEFORE the abort: its turn_end/agent_end would drain them.
+    const returned = _takeEchoedUnstarted();
     try {
       const aborted = _abortCurrentTurn(ctx);
       if (!aborted) {
+        _restoreEchoedUnstarted(returned);
         sender.send({
           type: "error",
           code: "internal_error",
@@ -7240,7 +7282,9 @@ export function _routeClientMessageFrom(
         return;
       }
       sender.send({ type: "cancelled", in_reply_to: msg.id, target_id: msg.target_id });
+      _announceReturnedMessages(returned);
     } catch (err) {
+      _restoreEchoedUnstarted(returned);
       sender.send({
         type: "error",
         code: "internal_error",

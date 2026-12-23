@@ -528,6 +528,16 @@ export type ServerMessage =
     }
   | { type: "queued_message_state"; id?: string; text?: string; items?: QueuedMessageItem[] }
   | { type: "steer_consumed"; id: string }
+  // Plan/189 — a Stop returns the messages the phone saw echoed as queued
+  // (follow-ups behind the stopped turn, messages held for a compaction):
+  // they did not run and will not. The app takes their bubbles out of the
+  // transcript and puts an attachment (`images`) back in the composer.
+  // Additive: an older app ignores the unknown type.
+  | {
+      type: "queued_returned";
+      reason: "stopped";
+      items: { id: string; text: string; images?: WireImage[] }[];
+    }
   // Plan/172 — `ts` is the reply START: the SDK's assistant-message timestamp,
   // identical for every chunk of one LLM message and equal to the `ts` the
   // same block carries when replayed as an `agent_message`. The app stamps

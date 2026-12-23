@@ -1011,6 +1011,35 @@ relay; restart perde o estado.
   não fornece ids estáveis nem mutação segura dessa fila.
 - Relay inalterado; não há E2E e o operador do relay pode ler o conteúdo atual.
 
+### Stop devolve o que estava na fila (`queued_returned`) — plan/189
+
+Um follow-up (`streaming_behavior: "followUp"`) enquanto o turn roda, e uma
+mensagem aceita durante uma compaction manual, são **ecoadas** como
+`user_message` no ato, mas só chegam ao SDK depois. Se o usuário pressiona
+Stop nesse intervalo, a extension não as executa: o `cancel` aborta o turn,
+esvazia essas duas filas e avisa os owners.
+
+```json
+{
+  "type": "queued_returned",
+  "reason": "stopped",
+  "items": [
+    { "id": "m1", "text": "olha isto", "images": [{ "data": "<base64>", "mime": "image/png" }] },
+    { "id": "m2", "text": "e depois isto" }
+  ]
+}
+```
+
+- Enviado em broadcast depois do `cancelled`, só quando há itens. `items` na
+  ordem da fila (follow-ups primeiro, depois os retidos pela compaction).
+- App: tira do transcript o balão de cada `id`; um item com `images` volta ao
+  composer como anexo `notDelivered` (motivo: parado). O texto puro some.
+- Aditivo: um app sem este tipo o ignora (`UnsupportedTypeException`, logada);
+  o balão fica no transcript, como antes. Uma extension sem este tipo não o
+  envia, e o app segue como antes.
+- Um relay que cai **não** apaga esses follow-ups: o fim do turn ainda os
+  entrega.
+
 ---
 
 ## Reconciliação de turn (`agent_done.text`) — 2026-08-22
