@@ -3911,6 +3911,96 @@ describe("multi-channel broadcast (W2D)", () => {
       });
     });
 
+    describe("M4: held messages leave in their order, behind the turn that runs then", () => {
+      const handedOver = (sendUserMessage: ReturnType<typeof vi.fn>) =>
+        sendUserMessage.mock.calls.map((c) => c[0] as unknown);
+
+      test("M4a: a message held as a fresh turn and flushed while another turn runs steers that turn and leaves its id alone", async () => {
+        const { harness, sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-fresh", text: "fresh when it came" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+
+        // A turn starts elsewhere meanwhile (the TUI). The SDK streams again
+        // and takes prompts.
+        const turnId = await seedWorkingTurn(harness);
+        _sdkProbe(() => "streaming");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+
+        expect(sendUserMessage).toHaveBeenLastCalledWith("fresh when it came", { deliverAs: "steer" });
+        expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      });
+
+      test("M4a: a held follow-up that meets a running turn waits behind it, as asked", async () => {
+        const { harness, sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-followup", text: "and then this", streaming_behavior: "followUp" });
+        await tick();
+        await seedWorkingTurn(harness);
+        _sdkProbe(() => "streaming");
+        await vi.waitFor(() => expect(ext.heldUserMessages).toEqual([]), { timeout: 2000 });
+
+        // Not steered into the turn that started meanwhile.
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(ext.pendingFollowUps).toEqual([{ id: "held-followup", text: "and then this" }]);
+
+        // The turn ends: it runs as the follow-up it is, under its own id.
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenLastCalledWith("and then this", { deliverAs: "followUp" });
+        expect(_getCurrentTurnIdForTest()).toBe("held-followup");
+      });
+
+      test("M4b: a held attachment and the text held behind it are handed over in that order", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-image-first", text: "look first", images: IMAGES });
+        appMessage({ id: "held-text-second", text: "then read this" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+
+        _sdkProbe(() => "idle");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+        expect(handedOver(sendUserMessage)).toEqual([content("look first"), "then read this"]);
+      });
+
+      test("M4c: a message that arrives while an attachment is held waits behind it, though the SDK takes prompts again", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-early", text: "first", images: IMAGES });
+        await tick();
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        // The SDK is ready again, but the poll has not flushed the held
+        // message yet. A new one arrives now.
+        _sdkProbe(() => "idle");
+        appMessage({ id: "arrived-later", text: "second" });
+        // Accepted at once: its bubble is confirmed without waiting.
+        expect(framesSince(mark).filter((f) => f.type === "user_message"))
+          .toMatchObject([{ id: "arrived-later" }]);
+
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+        expect(handedOver(sendUserMessage)).toEqual([content("first"), "second"]);
+        // Echoed once each, and nothing was refused.
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+        expect(framesSince(mark).some((f) => f.type === "error")).toBe(false);
+      });
+
+      test("M4c: the same for held text: the flush starts with the arrival and keeps the order", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-text-early", text: "first" });
+        await tick();
+
+        _sdkProbe(() => "idle");
+        appMessage({ id: "text-arrived-later", text: "second" });
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+        expect(handedOver(sendUserMessage)).toEqual(["first", "second"]);
+      });
+    });
+
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {
       const { sendUserMessage } = await paired();
       _sdkProbe(() => "compacting");

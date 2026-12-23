@@ -124,6 +124,10 @@ export type HeldUserMessage = {
   images?: WireImage[];
   /** Delivered as a steer (into a running turn) instead of a fresh turn. */
   shouldSteer: boolean;
+  /** The phone asked for a follow-up. Whether that is still possible is
+   *  decided when the message leaves the hold (M4a): a turn that started
+   *  meanwhile gets it as a follow-up behind it, an idle SDK as a turn. */
+  followUp?: boolean;
   /** Plan/109 one-shot model override that rides with a fresh-turn message. */
   model?: { provider: string; id: string };
 };

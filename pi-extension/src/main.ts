@@ -1531,13 +1531,19 @@ function _armHeldFlush(): void {
 /** Plan/189 — accept a message now and keep it for the SDK. `echo` is false
  *  for a message that was echoed already (a hand-over that found the SDK busy
  *  again). A one-shot model override rides along until the message is sent. */
-function _holdUserMessage(msg: ClientUserMessage, shouldSteer: boolean, echo: boolean): void {
+function _holdUserMessage(
+  msg: ClientUserMessage,
+  shouldSteer: boolean,
+  echo: boolean,
+  followUp = false,
+): void {
   ext.heldUserMessages.push({
     id: msg.id,
     text: msg.text,
     ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
     ...(msg.model && !shouldSteer ? { model: msg.model } : {}),
     shouldSteer,
+    ...(followUp ? { followUp: true } : {}),
   });
   if (echo) _echoUserMessage(msg, shouldSteer);
   _armHeldFlush();
@@ -1592,36 +1598,107 @@ function _forgetHeldUserMessages(): void {
   ext.heldUserMessages = [];
 }
 
+/** Plan/189 (M4) — true while held messages are handed over one after
+ *  another. The loop takes what arrives meanwhile, so a second trigger in
+ *  that time has nothing to do. */
+let _heldFlushRunning = false;
+
 /** Hand the SDK everything it refused earlier, then run the queue drains.
  *  Runs on the retry poll and at every lifecycle point where the SDK may have
- *  become ready again (turn_end, agent_end, session_compact and its failure). */
+ *  become ready again (turn_end, agent_end, session_compact and its failure).
+ *  Held messages leave one after another, in their order (see
+ *  [_flushHeldUserMessages]). */
 function _retryRefusedHandOffs(): void {
+  if (_heldFlushRunning) return;
   if (!_sdkAcceptsPrompts()) {
     _armHeldFlush();
     return;
   }
   ext.heldFlushAttempts = 0;
-  const held = ext.heldUserMessages;
-  ext.heldUserMessages = [];
-  for (const [index, item] of held.entries()) {
+  // Nothing held: the queue drains run now, as they always did.
+  if (ext.heldUserMessages.length === 0) {
+    _maybeDrainQueuedItem();
+    _maybeDrainFollowUp();
+    return;
+  }
+  _heldFlushRunning = true;
+  void _flushHeldUserMessages()
+    .catch((error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`[remote-pi] handing over held messages failed: ${detail}`);
+    })
+    .finally(() => {
+      _heldFlushRunning = false;
+      // What could not leave yet, because the SDK refuses again, waits for
+      // the poll.
+      if (ext.heldUserMessages.length > 0) _armHeldFlush();
+    });
+}
+
+/** Plan/189 (M4) — hand the held messages to the SDK in their order, one at
+ *  a time, then run the queue drains. Each one is taken off the hold right
+ *  before its handoff, so a Stop meanwhile returns the others and not this
+ *  one (M2). */
+async function _flushHeldUserMessages(): Promise<void> {
+  while (ext.heldUserMessages.length > 0) {
+    if (!_sdkAcceptsPrompts()) return;
+    const item = ext.heldUserMessages.shift();
+    if (!item) return;
+    const images = item.images && item.images.length > 0 ? { images: item.images } : {};
     const msg: ClientUserMessage = {
       type: "user_message",
       id: item.id,
       text: item.text,
-      ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+      ...images,
       ...(item.model ? { model: item.model } : {}),
     };
-    if (item.model && !item.shouldSteer) {
-      // A one-shot model switch is async: whatever was held behind it waits
-      // until it has handed its message over, to keep the order.
-      ext.heldUserMessages = held.slice(index + 1);
-      void _sendWithModelOverride(null, msg, false).finally(_retryRefusedHandOffs);
-      return;
+    // Plan/189 (M4a) — decided now, not when the message was held: a turn
+    // may have started meanwhile. That turn keeps its id. The message is
+    // steered into it, or queued behind it when the phone asked for a
+    // follow-up.
+    const busy = _isBusyForQueueDrain();
+    if (item.followUp && busy) {
+      ext.pendingFollowUps.push({ id: item.id, text: item.text, ...images });
+      continue;
     }
-    _handOffUserMessage(null, msg, item.shouldSteer, false);
+    const shouldSteer = item.shouldSteer || busy;
+    if (item.model && !shouldSteer) {
+      // A one-shot model switch is async and starts a turn of its own, so
+      // the rest waits until it has handed its message over. It is skipped
+      // in a running turn, where the model is ignored for any message.
+      await _sendWithModelOverride(null, msg, false);
+      // The SDK refused again meanwhile and the message was held once more:
+      // back to the head, where it was.
+      const again = ext.heldUserMessages.findIndex((held) => held.id === item.id);
+      if (again > 0) {
+        const [reheld] = ext.heldUserMessages.splice(again, 1);
+        if (reheld) ext.heldUserMessages.unshift(reheld);
+      }
+      continue;
+    }
+    await _handOffHeldUserMessage(msg, shouldSteer);
   }
   _maybeDrainQueuedItem();
   _maybeDrainFollowUp();
+}
+
+/** Plan/189 (M4b) — hand ONE held message to the SDK, resolved once it is
+ *  handed over: at once for text, after its preview for an attachment. The
+ *  flush awaits it, so an attachment is not overtaken by the text behind it. */
+async function _handOffHeldUserMessage(
+  msg: ClientUserMessage,
+  shouldSteer: boolean,
+): Promise<void> {
+  if (!msg.images || msg.images.length === 0) {
+    _handOffUserMessage(null, msg, shouldSteer, false);
+    return;
+  }
+  try {
+    await _deliverImageUserMessage(null, msg, shouldSteer, false);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
+  }
 }
 
 // ── Cross-PC mesh wiring (plan/25 Wave B/C) ───────────────────────────────────
@@ -7414,6 +7491,17 @@ export function _routeClientMessageFrom(
         break;
       }
 
+      // Plan/189 (M4c) — what arrived earlier still waits for the SDK, so it
+      // goes first. Flush it now; what has to keep waiting, this message
+      // waits behind.
+      if (ext.heldUserMessages.length > 0 || _heldFlushRunning) {
+        _retryRefusedHandOffs();
+        if (ext.heldUserMessages.length > 0 || _heldFlushRunning) {
+          _holdUserMessage(msg, shouldSteer, true, isFollowUp);
+          break;
+        }
+      }
+
       // Plan/127 — follow-up while busy: hold the message and drain it on
       // turn_end so its turn is attributed to this id (not the running one).
       // "Busy" is recognized by EITHER signal: an active turn id OR
@@ -7435,7 +7523,7 @@ export function _routeClientMessageFrom(
       if (msg.model && !shouldSteer) {
         // Plan/189 — gated like every other send (see below).
         if (!_sdkAcceptsPrompts()) {
-          _holdUserMessage(msg, false, true);
+          _holdUserMessage(msg, false, true, isFollowUp);
           break;
         }
         void _sendWithModelOverride(sender, msg);
@@ -7447,7 +7535,7 @@ export function _routeClientMessageFrom(
       // echo confirms the phone's bubble, so its no-echo timeout cannot eat
       // it) and hand it over as soon as the SDK is ready again.
       if (!_sdkAcceptsPrompts()) {
-        _holdUserMessage(msg, shouldSteer, true);
+        _holdUserMessage(msg, shouldSteer, true, isFollowUp);
         break;
       }
       _handOffUserMessage(sender, msg, shouldSteer, true);
