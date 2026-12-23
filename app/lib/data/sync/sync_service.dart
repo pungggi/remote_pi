@@ -763,8 +763,8 @@ class SyncService extends Service {
     _activeEpk = epk;
     _activeRoomId = room;
     await _loadIndex();
-    _writeRuntime();
-    // Plan/189 — the composer now shows this session's parked attachments,
+    _restoreParked(epk, room);
+    _writeRuntime(); this session's parked attachments,
     // and anything that only waited for a connection leaves if there is one.
     _emitPendingAttachments();
     _sendParkedWhenReady();
@@ -1060,6 +1060,7 @@ class SyncService extends Service {
     );
     list.removeWhere((s) => s.id == parked.id);
     list.add(parked);
+    _persistParked(parked);
     _emitPendingAttachments();
     // An extension that cannot follow up with an attachment refuses it at
     // once. If the turn already ended meanwhile, no turn end will trigger
@@ -1072,6 +1073,7 @@ class SyncService extends Service {
   /// The Pi has this message (its echo or its history named the id):
   /// whatever became of an earlier attempt, nothing stays parked for it.
   void _discardParked(String id) {
+    _forgetPersistedParked(id);
     var removed = false;
     for (final list in _parkedAttachments.values) {
       final before = list.length;
@@ -1162,6 +1164,7 @@ class SyncService extends Service {
     final index = list.indexWhere((s) => s.id == snapshot.id);
     if (index < 0) return;
     final parked = list.removeAt(index);
+    _forgetPersistedParked(parked.id);
     _emitPendingAttachments();
     // The mode is decided again, now. A turn that ended while it waited
     // makes it a normal message. What an older extension refused as a
@@ -1647,6 +1650,7 @@ class SyncService extends Service {
     if (_parkedAttachments.remove(LocalBoxes.sessionKey(epk, room)) != null) {
       _emitPendingAttachments();
     }
+    _forgetPersistedParkedOfSession(LocalBoxes.sessionKey(epk, room));
     // Plan/111 — reset truncation state on session clear.
     if (_truncated) {
       _truncated = false;

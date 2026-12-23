@@ -26,6 +26,10 @@
 //   DURABLE  manager_audit          key = <counter>          → Map (Plan/177:
 //                                 one line per localhost-API request; keys
 //                                 only grow, trimmed to a cap)
+//   DURABLE  parked_attachments     key = <message id>         → Map (Plan/189:
+//                                 an attachment send the Pi has not taken,
+//                                 whole, with every image; removed when it
+//                                 leaves, is delivered or is discarded)
 //   VOLATILE runtime  (wiped@boot)  key = <epk>:<roomId>   → RuntimeRecord
 
 import 'package:app/data/transport/epk_encoding.dart';
@@ -39,6 +43,7 @@ const String _kReadMarkers = 'read_markers';
 const String _kLastOpened = 'last_opened';
 const String _kDelegationQueue = 'delegation_queue';
 const String _kManagerAudit = 'manager_audit';
+const String _kParkedAttachments = 'parked_attachments';
 
 /// Facade over the v2 Hive boxes. A single instance is shared by the
 /// [SyncService] (writer) and the read repositories (readers) so they observe
@@ -85,6 +90,9 @@ class LocalBoxes {
     // Plan/177 — the localhost API's audit trail. Durable: the trail must
     // outlive the process that wrote it.
     await Hive.openBox<dynamic>(_kManagerAudit);
+    // Plan/189 — attachments the Pi has not taken wait here, so an OS kill
+    // does not lose what the user picked.
+    await Hive.openBox<dynamic>(_kParkedAttachments);
     final runtime = await Hive.openBox<dynamic>(_kRuntime);
     await runtime.clear(); // VOLATILE — zero on boot (#3)
   }
@@ -154,6 +162,15 @@ class LocalBoxes {
   /// Plan/177 — the localhost API's audit trail. Key is a number that only
   /// grows; value is an `ApiAuditEntry` map. Durable.
   Box<dynamic> managerAuditBox() => Hive.box<dynamic>(_kManagerAudit);
+
+  /// Plan/189 — whether [parkedAttachmentsBox] is open. Guards callers in
+  /// Hive-less tests (plain ViewModel tests never init storage).
+  bool get isParkedAttachmentsBoxOpen => Hive.isBoxOpen(_kParkedAttachments);
+
+  /// Plan/189 — parked attachment sends, one record per message id (a
+  /// `Map` with the session, the text, every image and why it waits).
+  /// Durable.
+  Box<dynamic> parkedAttachmentsBox() => Hive.box<dynamic>(_kParkedAttachments);
 
   /// Plan/141 — durable key in [notifyPrefsBox]: `true` once the proactive
   /// POST_NOTIFICATIONS ask has been made on this install. SHARED by both
