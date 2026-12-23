@@ -1694,6 +1694,12 @@ void main() {
             eos: true,
           ),
         );
+        // Plan/189 review, item 13: the merge is one Hive write per row on
+        // the writer's chain, then the eviction deletes. A fixed 30 ms read
+        // the box half way (6 of 12 rows on a loaded runner).
+        final ids = () => messages(s.epk).map((r) => r.id).toList();
+        final kept = [for (var i = 3; i <= 12; i++) 'u$i'];
+        await _until(() => ids().join(',') == kept.join(','));
         await _settle();
         expect(
           messages(s.epk).map((r) => r.id),
@@ -1716,6 +1722,8 @@ void main() {
             eos: true,
           ),
         );
+        // The re-sent row lands at the end of the same chain.
+        await _until(() => messages(s.epk).any((r) => r.id == 'u1'));
         await _settle();
         final m = messages(s.epk);
         expect(
