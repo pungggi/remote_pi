@@ -103,6 +103,14 @@ import {
   type ExtensionUiBridge,
   type FlowLifecycleEvent,
 } from "./extension_ui_bridge.js";
+import {
+  createUiMirror,
+  type MirroredPromptEvent,
+  type PromptWinner,
+  type UiMirror,
+  type UiMirrorHooks,
+  type UiMirrorHost,
+} from "./extension_ui_mirror.js";
 import { DEVICE_ROOM, roomIdFor } from "./rooms.js";
 import { registerAgentTools } from "./session/tools.js";
 import { readPackageVersion } from "./version.js";
@@ -837,6 +845,96 @@ export function _fanoutAskNotice(e: FlowLifecycleEvent): void {
     });
 }
 
+/** Plan/190 — what the dialog mirror may read and do. Live reads on purpose:
+ *  the mirror must see the relay and owner state when a dialog opens, not
+ *  when the hook was installed. */
+function _uiMirrorHost(): UiMirrorHost {
+  return {
+    armed: () => ext.state !== "idle",
+    ownersAttached: () => ext.activePeers.size,
+    broadcast: (msg) => { _broadcastToActive(msg); },
+    unattendedMs: () => ext.uiMirrorUnattendedMs,
+  };
+}
+
+/** Plan/190 — the mirror's effect on room state.
+ *
+ *  - `waiting_for_input` is published on open (the SDK reports a nested
+ *    prompt only through its outer one) and released when the last mirrored
+ *    prompt settles. Releasing it here is what keeps a headless session from
+ *    showing "waiting" forever: there the local dialog never settles.
+ *  - Plan/170's device-room fan-out fires per prompt, so a phone that is not
+ *    viewing this session still learns that it is being asked something. */
+function _uiMirrorHooks(): UiMirrorHooks {
+  const lifecycle = (phase: "open" | "close", e: MirroredPromptEvent): void => {
+    _fanoutAskNotice({
+      phase,
+      flowId: e.id,
+      toolCallId: null,
+      title: e.title,
+      questionCount: 1,
+    });
+  };
+  return {
+    onOpen: (e) => {
+      _setWaitingSdkInput(true, e.kind, e.title);
+      lifecycle("open", e);
+    },
+    onSettled: (e: { winner: PromptWinner } & MirroredPromptEvent) => {
+      if (!ext.uiMirror?.hasPending()) _setWaitingSdkInput(false);
+      lifecycle("close", e);
+    },
+    // R4 — nobody could see the dialog. Say so where somebody will read it:
+    // stderr (the supervisor log) and the local UI (terminal / RPC host).
+    onUnattended: (e) => {
+      const message =
+        `[remote-pi] "${e.title}" (${e.kind}) was cancelled automatically after ${Math.round(e.waitedMs / 1000)}s: ` +
+        "no app was connected and this session has no terminal to show the dialog.";
+      console.error(message);
+      _safeNotify(`${message} Run the step again to be asked.`, "error");
+    },
+    onInstallFailed: (reason) => {
+      console.warn(
+        `[remote-pi] dialog mirror not installed (${reason}): Pi dialogs stay local to this terminal.`,
+      );
+    },
+  };
+}
+
+/** Plan/190 — hook the shared `ctx.ui` so every blocking dialog of every
+ *  extension reaches the paired app (extension_ui_mirror.ts).
+ *
+ *  Idempotent per `ctx.ui` object. Pi builds a new one for every session and
+ *  reload (ExtensionRunner.setUIContext) and emits session_start right after,
+ *  so that is where a replacement is picked up. agent_start and turn_start
+ *  repeat the call as belt-and-suspenders: a prompt can open before turn_start
+ *  (an extension's before_agent_start hook does exactly that).
+ *
+ *  A ctx without a dialog-capable UI (print mode, the test mocks) installs
+ *  nothing and leaves the current mirror alone. A stale ctx (its getters
+ *  throw after a session replacement) is ignored the same way. */
+export function _ensureUiMirror(ctx: unknown): UiMirror | null {
+  let ui: unknown;
+  let mode: unknown;
+  let hasUI: unknown;
+  try {
+    const c = ctx as { ui?: unknown; mode?: unknown; hasUI?: unknown } | null | undefined;
+    ui = c?.ui;
+    mode = c?.mode;
+    hasUI = c?.hasUI;
+  } catch {
+    return ext.uiMirror;
+  }
+  if (ui === null || (typeof ui !== "object" && typeof ui !== "function")) return ext.uiMirror;
+  if (ext.uiMirror?.target === ui) return ext.uiMirror;
+  const next = createUiMirror(ui, { mode, hasUI }, _uiMirrorHost(), _uiMirrorHooks());
+  if (next && next !== ext.uiMirror) {
+    ext.uiMirror?.dispose();
+    ext.uiMirror = next;
+  }
+  return ext.uiMirror;
+}
+
 /** Plan/134/137 defensive reset — a session rebind, run end, or teardown kills
  *  any prompt that belonged to the replaced context. Clears BOTH sources so a
  *  stale true can't survive into the next hello/meta snapshot. */
@@ -854,7 +952,9 @@ function _publishWaitingForUser(
   const prev = ext.myRoomMeta?.waiting_for_input ?? false;
   // Log-only enrichment (acceptance: "kind/title logged") — the blocking
   // dialog is already visible in the host UI, so we never notify there.
-  if (waiting) {
+  // Plan/190: rising edge only. The dialog mirror publishes the same opening
+  // a microtask before the SDK's ui_prompt_start; one line per prompt.
+  if (waiting && !prev) {
     console.log(`[remote-pi] ui_prompt_start (kind=${kind ?? "?"}${title ? `, title=${JSON.stringify(title)}` : ""}) — publishing waiting_for_input=true`);
   }
   if (ext.myRoomMeta) ext.myRoomMeta = { ...ext.myRoomMeta, waiting_for_input: waiting };
@@ -1836,6 +1936,15 @@ export function _getWaitingBridgeFlowForTest(): boolean {
   return ext.waitingBridgeFlow;
 }
 
+/** Test-only (plan/190): shrink the auto-cancel grace period. */
+export function _setUiMirrorUnattendedMsForTest(ms: number): void { ext.uiMirrorUnattendedMs = ms; }
+
+/** Test-only (plan/190): titles of the dialogs the mirror has open, oldest first. */
+export function _uiMirrorPendingForTest(): string[] {
+  return (ext.uiMirror?.pendingRequests() ?? []).map(
+    (m) => "title" in m ? String(m.title) : "",
+  );
+}
 
 // ── Multi-channel helpers ─────────────────────────────────────────────────────
 
@@ -2660,6 +2769,8 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
   clearAllAwaiting();
   ext.activePeers.clear();
   _peerPresenceOnline.clear(); // stale relay's view — resubscribed on next start
+  // Plan/190 — no owner can answer now: a headless dialog starts its grace period.
+  ext.uiMirror?.ownersChanged();
   ext.peerShort = "";
   ext.currentTurnId = null;
   // Plan/134 — a stop/teardown kills any prompt with the run. The relay is
@@ -3083,6 +3194,9 @@ export function _onPeerDisconnect(appPeerId?: string): void {
   if (!ext.activePeers.has(target)) return;
 
   _detachPeerChannel(target);
+  // Plan/190 — with the last owner gone, a headless dialog nobody sees starts
+  // its auto-cancel grace period (armed again while any owner is attached).
+  ext.uiMirror?.ownersChanged();
   if (_anyPeerActive()) {
     // Other owners still attached — keep ext.currentTurnId so they continue
     // seeing the in-flight agent stream.
@@ -3145,6 +3259,13 @@ function _attachOwner(
   for (const req of ext.extensionUiBridge?.pendingRequests() ?? []) {
     try { channel.send(req); } catch { /* best-effort per frame */ }
   }
+  // Plan/190 — same replay for dialogs the mirror has open (a confirm that
+  // opened on the desktop, or headless while nobody was attached).
+  for (const req of ext.uiMirror?.pendingRequests() ?? []) {
+    try { channel.send(req); } catch { /* best-effort per frame */ }
+  }
+  // Somebody can see a headless dialog now: stop its auto-cancel countdown.
+  ext.uiMirror?.ownersChanged();
   // New owner attached → widen the presence subscription so we learn when
   // THIS peer goes offline (send path skips dead dests instead of signing
   // frames the relay will drop). Idempotent server-side (list replace).
@@ -3743,6 +3864,7 @@ function _meshIdleContext(ctx: unknown): MeshDrainContext | undefined {
 
 export function onAgentStart(pi: ExtensionAPI, ctx: ExtensionContext): void {
   ext.meshDelivery.for(pi).agentStart(_meshIdleContext(ctx));
+  _ensureUiMirror(ctx);
   const runStartedAt = Date.now();
   ext.agentRunActive = true;
   ext.agentRunStartedAt = runStartedAt;
@@ -3998,6 +4120,7 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
 // room_meta over the relay (plan/32) below — that's independent of the
 // broker and drives the app's working indicator.
 export function onTurnStart(ctx: ExtensionContext): void {
+  _ensureUiMirror(ctx);
   // Late model hydration, and correction. The model can be unknown at
   // connect (the SDK resolves it lazily), and what connect falls back to is
   // a GUESS: the configured default. A session that was resumed, or started
@@ -4060,6 +4183,10 @@ export function onUiPromptStart(event: UIPromptStartEvent): void {
 }
 
 export function onUiPromptEnd(): void {
+  // Plan/190 — a mirrored dialog still blocks the agent (a prompt nested in
+  // another one, or a desktop editor left open after the phone answered).
+  // The mirror releases the flag when its last prompt settles.
+  if (ext.uiMirror?.hasPending()) return;
   _setWaitingSdkInput(false);
 }
 
@@ -4097,6 +4224,8 @@ export function onSessionStart(
   ctx: ExtensionContext,
   autoStart: boolean,
 ): void {
+  // Plan/190 — a new ctx.ui exists from here on (new session or reload).
+  _ensureUiMirror(ctx);
   // Plan/152 — capture the SDK identity on startup AND every replacement.
   // If the room is already connected, persist immediately: waiting for the
   // next relay reconnect would make Quit resume the pre-/new conversation.
@@ -4207,6 +4336,11 @@ export async function onSessionShutdown(pi?: ExtensionAPI): Promise<void> {
   // module instances create their bridge in the factory.
   ext.extensionUiBridge?.dispose();
   ext.extensionUiBridge = null;
+  // Plan/190 — the hook dies with the session's ctx.ui; its prompts and
+  // auto-cancel timers must not outlive it. Nothing is broadcast: the relay
+  // is about to go idle.
+  ext.uiMirror?.dispose();
+  ext.uiMirror = null;
   // Drop captured ctxs immediately. On module-reuse hosts the same instance
   // survives session replacement; leaving `ext.lastCtx` pointing at the now-
   // stale command ctx is what crashed pi in _refreshFooter on peer reconnect
@@ -4902,6 +5036,9 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
   ext.peerShort = myShort;
   ext.myRoomId = roomId;
   ext.state = "started";
+  // Plan/190 — now that a phone can answer, make sure the dialogs are hooked
+  // (covers a session that started before its first /remote-pi).
+  _ensureUiMirror(ctx);
   // Plan/140 — this room is live: refresh lastSeen so the keeper covers it
   // the moment this session goes away.
   _registerRoomForKeeper(process.cwd(), roomId);
@@ -6880,7 +7017,9 @@ export function _routeClientMessageFrom(
     return;
   }
   if (msg.type === "extension_ui_response") {
-    ext.extensionUiBridge?.respond(msg);
+    // Plan/190 — a mirrored dialog answers by its rpui- id; every other id is
+    // a pi-ask flow and goes to the bridge.
+    if (ext.uiMirror?.respond(msg) !== true) ext.extensionUiBridge?.respond(msg);
     return;
   }
   if (!ext.pi) {
@@ -7282,6 +7421,10 @@ async function _handleSessionSync(
   // pop a modal on owner B. Flows past FLOW_TTL_MS are already gone from the
   // bridge, so an abandoned flow is never resurrected.
   for (const req of ext.extensionUiBridge?.pendingRequests() ?? []) {
+    sender.send(req);
+  }
+  // Plan/190 — open mirrored dialogs ride the same replay.
+  for (const req of ext.uiMirror?.pendingRequests() ?? []) {
     sender.send(req);
   }
 }

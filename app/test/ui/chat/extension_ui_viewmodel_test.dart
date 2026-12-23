@@ -456,4 +456,141 @@ void main() {
       p.conn.dispose();
     },
   );
+
+  // ── Plan/190 — plain dialogs of other extensions ──────────────────────────
+
+  test(
+    'plan/190 R1+R2: a plain confirm opens the sheet, No is shipped as confirmed false, the terminal notify closes it',
+    () async {
+      final h = await harness();
+
+      // What the extension sends for pi-multimodal-proxy's
+      // ctx.ui.confirm("Save downloaded video?", ...).
+      h.ch.push(
+        ExtensionUiRequest(
+          id: 'rpui-1',
+          method: ExtensionUiMethod.confirm,
+          title: 'Save downloaded video?',
+          message: '"Video"\n\n22.2 MB — save to your Downloads folder?',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      var state = h.vm.state as ChatReady;
+      expect(state.pendingUiRequest?.id, 'rpui-1');
+      expect(state.pendingUiRequest?.method, ExtensionUiMethod.confirm);
+      expect(state.pendingUiRequest?.ask, isNull);
+
+      await h.vm.respondExtensionUi(
+        ExtensionUiResponse(id: 'rpui-1', confirmed: false),
+      );
+      expect(
+        h.ch.sent.whereType<ExtensionUiResponse>().single.toJson(),
+        {
+          'type': 'extension_ui_response',
+          'id': 'rpui-1',
+          'confirmed': false,
+        },
+      );
+      // No optimistic close: the sheet waits for the terminal notify.
+      state = h.vm.state as ChatReady;
+      expect(state.pendingUiRequest?.id, 'rpui-1');
+
+      // Answered on one side → the extension's dismiss notify, same id.
+      h.ch.push(
+        ExtensionUiRequest(
+          id: 'rpui-1',
+          method: ExtensionUiMethod.notify,
+          message: 'Answered in the app.',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      state = h.vm.state as ChatReady;
+      expect(state.pendingUiRequest, isNull);
+
+      // The id is retired: a replayed copy never reopens the sheet.
+      h.ch.push(
+        ExtensionUiRequest(
+          id: 'rpui-1',
+          method: ExtensionUiMethod.confirm,
+          title: 'Save downloaded video?',
+          message: 'stale replay',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      state = h.vm.state as ChatReady;
+      expect(state.pendingUiRequest, isNull);
+
+      h.vm.dispose();
+      h.sync.dispose();
+      h.conn.dispose();
+    },
+  );
+
+  test(
+    'plan/190 R4: a dialog the desktop answered closes the sheet (terminal notify first)',
+    () async {
+      final h = await harness();
+
+      // The dismiss notify can overtake its request (a journal replay or a
+      // reconnect): the id is retired either way.
+      h.ch.push(
+        ExtensionUiRequest(
+          id: 'rpui-gone',
+          method: ExtensionUiMethod.notify,
+          message: 'Answered on the desktop terminal.',
+        ),
+      );
+      h.ch.push(
+        ExtensionUiRequest(
+          id: 'rpui-gone',
+          method: ExtensionUiMethod.select,
+          title: 'Pick provider',
+          options: ['zai'],
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      final state = h.vm.state as ChatReady;
+      expect(
+        state.pendingUiRequest,
+        isNull,
+        reason: 'a resolved dialog must not come back as a sheet',
+      );
+      expect(h.ch.sent.whereType<ExtensionUiResponse>(), isEmpty);
+
+      h.vm.dispose();
+      h.sync.dispose();
+      h.conn.dispose();
+    },
+  );
+
+  test(
+    'plan/190 R2: cancel on a plain select is shipped as cancelled true',
+    () async {
+      final h = await harness();
+
+      h.ch.push(
+        ExtensionUiRequest(
+          id: 'rpui-sel',
+          method: ExtensionUiMethod.select,
+          title: 'Pick provider',
+          options: ['zai', 'anthropic'],
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      await h.vm.respondExtensionUi(
+        ExtensionUiResponse(id: 'rpui-sel', cancelled: true),
+      );
+      expect(h.ch.sent.whereType<ExtensionUiResponse>().single.toJson(), {
+        'type': 'extension_ui_response',
+        'id': 'rpui-sel',
+        'cancelled': true,
+      });
+
+      h.vm.dispose();
+      h.sync.dispose();
+      h.conn.dispose();
+    },
+  );
 }
