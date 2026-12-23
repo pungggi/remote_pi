@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
-## [Unreleased]
+## [1.6.9] - 2026-12-23
 
 ### Added
 
@@ -47,7 +47,7 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
   - **Lists and text prompts**: a choice list or a text prompt from another
     extension opens as a card too. A multi-line prompt starts with its
     existing text, so it can be edited instead of retyped.
-  - **Needs a remote-pi release with plan/190 on the computer.** With an
+  - **Needs remote-pi 0.10.20 or later on the computer.** With an
     older extension nothing changes, and `ask_user` cards work as before.
 
 ## [1.6.8] - 2026-12-22
