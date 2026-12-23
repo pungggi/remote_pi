@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
 
 ---
+## [Unreleased]
+
+### Added
+
+- **Attachments while a turn is running (plan/189)**: an image can be
+  attached while the session is working or waiting for your answer. Before,
+  the paperclip was grey for the whole turn.
+  - **Pending**: the attachment waits in the composer with a `Pending` line
+    that says how it will leave: steer or follow-up while a turn runs.
+  - **Nothing is lost**: an attachment the Pi has not taken yet is listed
+    above the composer until it leaves. It goes out by itself when the relay
+    is back, or as the first message after the turn when the computer's
+    extension cannot follow up with it. When the Pi does not confirm or
+    refuses it, the row says why and offers "send again" and "discard".
+  - **Stop**: a queued attachment stays in the composer when the turn is
+    stopped, like the Pi terminal returns queued messages to its editor.
+  - **Compatibility**: nothing changes on the wire. A follow-up with an
+    image needs remote-pi with plan/189. With an older one it is sent as the
+    first message after the turn instead.
+
 ## [1.6.8] - 2026-12-22
 
 ### Added
