@@ -28,8 +28,8 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     are still in the composer when the app is killed and opened again.
   - **Stop**: a queued attachment stays in the composer when the turn is
     stopped, like the Pi terminal returns queued messages to its editor.
-    An attachment the computer had already taken comes back too. Nothing
-    runs behind your back.
+    An attachment or a text the computer had already taken comes back too,
+    like a text you share into the chat. Nothing runs behind your back.
   - **Compatibility**: the extension sends one new message when you press
     Stop (`queued_returned`). An older app ignores it. A follow-up with an
     image needs remote-pi with plan/189. With an older one it is sent as the

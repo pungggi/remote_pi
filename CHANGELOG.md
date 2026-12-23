@@ -43,7 +43,8 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     still parked from its transcript row, which keeps the first image only.
   - **app: Stop gives an attachment back.** When the Pi takes back a
     follow-up on Stop, its attachment returns to the composer with the
-    reason. Text that did not run is removed.
+    reason. Text that did not run goes back to the composer as well
+    (`SharedTextInbox`, plan/104): never lost.
   - **pi-extension: Stop returns what it had queued.** Echoed follow-ups
     and messages held for a compaction do not run behind the user's back.
     The new server message is `queued_returned`. A relay drop keeps them.

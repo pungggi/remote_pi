@@ -232,6 +232,9 @@ Future<void> setupDependencies() async {
       _injector.get<LocalBoxes>(),
       // Plan/128 step 6 — optional on-device retention cap (default off).
       localHistoryMax: _localHistoryMax,
+      // Plan/189 review F5 — text the Pi returns on Stop goes back to the
+      // composer. The same inbox the InputBar listens to.
+      composerText: _injector.get<SharedTextInbox>(),
     ),
   );
   _injector.addRepository<SessionReadRepository>(

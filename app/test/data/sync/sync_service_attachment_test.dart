@@ -11,6 +11,7 @@ import 'dart:io';
 
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
+import 'package:app/data/share/shared_text_inbox.dart';
 import 'package:app/data/sync/sync_service.dart';
 import 'package:app/data/transport/channel.dart';
 import 'package:app/data/transport/connection_manager.dart';
@@ -87,7 +88,7 @@ void main() {
   Future<
     ({ConnectionManager conn, _FakeChannel ch, SyncService sync, String epk})
   >
-  setup({Duration? pendingSendTimeout}) async {
+  setup({Duration? pendingSendTimeout, SharedTextInbox? composerText}) async {
     final ch = _FakeChannel();
     final conn = ConnectionManager(
       factory: (_, _) async => ch,
@@ -99,6 +100,7 @@ void main() {
       LocalBoxes(),
       pendingSendTimeout: pendingSendTimeout ?? const Duration(seconds: 20),
       parkedSendDelay: _turnEndDelay,
+      composerText: composerText,
     );
     final epk = 'epk_189_${++_counter}';
     conn.adopt(
@@ -542,9 +544,10 @@ void main() {
     );
 
     test(
-      'M2: a Stop that takes back an echoed follow-up puts its attachment back in the composer and removes the text one',
+      'M2: a Stop that takes back an echoed follow-up puts its attachment and the text back in the composer and removes both rows',
       () async {
-        final s = await setup();
+        final inbox = SharedTextInbox();
+        final s = await setup(composerText: inbox);
         await seedWorkingTurn(s.ch);
         await s.sync.sendMessage(
           'look at this later',
@@ -587,6 +590,9 @@ void main() {
         // Neither runs and neither stays in the transcript as if sent.
         expect(messages(s.epk).map((r) => r.id), isNot(contains(withImage)));
         expect(messages(s.epk).map((r) => r.id), isNot(contains(textOnly)));
+        // The text is not lost either: it is back in the composer (F5).
+        expect(inbox.consume(), 'and say hi');
+        expect(inbox.hasPending, isFalse);
         // The attachment is back, whole, with the reason; the text is gone.
         final parked = s.sync.pendingAttachments.single;
         expect(parked.id, withImage);
@@ -781,6 +787,40 @@ void main() {
         await s.sync.clearActiveSession();
         await _settle();
         expect(parkedRows(s.epk), 0);
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
+
+    test(
+      'F5: text a Stop returns goes back to the composer, all of it in one piece',
+      () async {
+        final inbox = SharedTextInbox();
+        final s = await setup(composerText: inbox);
+        await seedWorkingTurn(s.ch);
+        await s.sync.sendMessage('first thought', streamingBehavior: UserMessageStreamingBehavior.followUp);
+        await s.sync.sendMessage('second thought', streamingBehavior: UserMessageStreamingBehavior.followUp);
+        await _settle();
+        s.ch.push(UserInput(id: userMessages(s.ch)[0].id, text: 'first thought'));
+        s.ch.push(UserInput(id: userMessages(s.ch)[1].id, text: 'second thought'));
+        await _settle();
+        expect(inbox.hasPending, isFalse);
+
+        s.ch.push(
+          ServerMessage.fromJson({
+            'type': 'queued_returned',
+            'reason': 'stopped',
+            'items': [
+              {'id': userMessages(s.ch)[0].id, 'text': 'first thought'},
+              {'id': userMessages(s.ch)[1].id, 'text': 'second thought'},
+            ],
+          }),
+        );
+        await _settle();
+
+        // The rows go like in the M2 test above. The inbox holds one text:
+        // both come back in it, one line each.
+        expect(inbox.consume(), 'first thought\nsecond thought');
         s.conn.dispose();
         s.sync.dispose();
       },

@@ -19,6 +19,7 @@ import 'package:app/data/local/records/message_record.dart';
 import 'package:app/data/local/records/parked_attachment_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
 import 'package:app/data/local/records/session_index_record.dart';
+import 'package:app/data/share/shared_text_inbox.dart';
 import 'package:app/data/sync/sync_events.dart';
 import 'package:app/data/transport/channel.dart';
 import 'package:app/data/transport/connection_manager.dart';
@@ -213,6 +214,12 @@ class SyncService extends Service {
   /// ending instead of opening the next one. Injectable for tests, like
   /// [pendingSendTimeout].
   final Duration parkedSendDelay;
+
+  /// Plan/189 review, F5 — where text the Pi returned on Stop goes back to:
+  /// the composer. The inbox a shared text uses (plan/104). The composer
+  /// takes it when it is empty and adds it on a new line when it has text.
+  /// Null in tests that do not look at it.
+  final SharedTextInbox? composerText;
 
   /// Plan/128 step 6 — optional on-device retention cap (rows/session).
   /// Default off (null): the box grows without bound (history is durable +
@@ -626,6 +633,7 @@ class SyncService extends Service {
     this.ledgerTailReportEvery = _defaultLedgerTailReportEvery,
     this.agentFileChunkTimeout = _agentFileChunkTimeout,
     this.agentFileBusyDelay = _agentFileBusyDelay,
+    this.composerText,
   }) {
     _connSub = _conn.statusStream.listen(_onStatus);
     _roomsSub = _conn.roomsStream.listen((_) {
@@ -1236,19 +1244,23 @@ class SyncService extends Service {
     await _sendAttachment(parked, behavior);
   }
 
-  /// Plan/189 — the Pi's Stop took back what it had echoed as queued. None of
-  /// it ran, so none of it stays in the transcript as if sent: an attachment
-  /// goes back to the composer whole, text that did not run goes.
+  /// Plan/189 — the Pi's Stop took back what it had echoed as queued. None of it ran, so none of it stays in the transcript as if sent. An
+  /// attachment goes back to the composer whole. So does text (review, F5:
+  /// the user's text is never lost).
   void _onQueuedReturned(List<QueuedReturnedItem> items) {
     final epk = _activeEpk;
     if (epk == null) return;
     final room = _activeRoomId;
+    final returnedText = <String>[];
     for (final item in items) {
       _pendingSendTimers.remove(item.messageId)?.cancel();
       _attachmentSends.remove(item.messageId);
       // ignore: discarded_futures
       _reapPendingRow(item.messageId, parkAttachmentRow: false);
-      if (item.images.isEmpty) continue;
+      if (item.images.isEmpty) {
+        if (item.text.trim().isNotEmpty) returnedText.add(item.text);
+        continue;
+      }
       _park(
         _AttachmentSend(
           epk: epk,
@@ -1266,6 +1278,14 @@ class SyncService extends Service {
         detail: _stoppedBeforeRunDetail,
       );
     }
+    _giveBackToComposer(returnedText);
+  }
+
+  /// Review F5 — the returned text goes back where the user sends it again
+  /// with one tap. One deposit for all of it: the inbox holds one text.
+  void _giveBackToComposer(List<String> texts) {
+    if (texts.isEmpty) return;
+    composerText?.deposit(texts.join('\n'));
   }
 
   /// Plan/189 — the user stopped the turn. What was queued for after it is
