@@ -733,6 +733,18 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     ext.messageBuffer.push({ role: "compaction", content: summary, timestamp: Date.now(), tokensBefore });
   });
 
+  // Plan/189 — a manual compaction that fails leaves no turn to close the
+  // `working` bracket `session_before_compact` opened, and nothing held for
+  // the SDK would be retried. The relay publish and the queue drains are
+  // runtime work; pre-runtime only the cached flag can be stale.
+  pi.on("session_compact_failed", (event) => {
+    if (mainLoaded || !runtimeIdle()) { fwd((m) => m.onSessionCompactFailed(event)); return; }
+    if ((event as { reason?: unknown } | null)?.reason !== "manual") return;
+    if (ext.myRoomMeta?.working === true) {
+      ext.myRoomMeta = { ...ext.myRoomMeta, working: false };
+    }
+  });
+
   // Re-capture the freshest base ctx on every session replacement so compact
   // never operates on a stale captured ctx — this is the fix for the
   // "stale after session replacement" crash when the app taps Compact after a

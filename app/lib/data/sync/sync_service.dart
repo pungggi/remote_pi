@@ -205,6 +205,14 @@ class SyncService extends Service {
   // cancelled on echo, user-cancel, session switch, and dispose.
   final Duration pendingSendTimeout;
 
+  /// Plan/189 — pause between "the turn ended" and a parked attachment
+  /// leaving as the next message. The Pi is still closing its run when
+  /// `agent_done` reaches the phone (its follow-ups drain in that moment), so
+  /// a message sent inside the pause would be queued into the run that is
+  /// ending instead of opening the next one. Injectable for tests, like
+  /// [pendingSendTimeout].
+  final Duration parkedSendDelay;
+
   /// Plan/128 step 6 — optional on-device retention cap (rows/session).
   /// Default off (null): the box grows without bound (history is durable +
   /// append-only). When set (>0), each history merge trims the OLDEST rows
@@ -232,6 +240,30 @@ class SyncService extends Service {
   Timer? _syncRetryTimer;
 
   final Map<String, Timer> _pendingSendTimers = {};
+
+  /// Plan/189 — attachment sends waiting for the Pi's echo, by message id.
+  /// A text send that gets no echo is dropped after [pendingSendTimeout]
+  /// (plan/32); an attachment is handed back to the composer instead, and
+  /// this is what it is handed back from. Survives a session switch (each
+  /// entry knows its own session), so the row can be reaped on return.
+  final Map<String, _AttachmentSend> _attachmentSends = {};
+
+  /// Plan/189 — parked attachment sends (the Pi has not accepted them), per
+  /// session key, oldest first. In memory like the composer draft: they
+  /// survive a session switch and backgrounding. After an app restart the
+  /// ones whose optimistic row is still pending in the box are parked again
+  /// by [_reapPendingRow].
+  final Map<String, List<_AttachmentSend>> _parkedAttachments = {};
+  Timer? _turnEndSendTimer;
+  final StreamController<List<PendingAttachment>> _pendingAttachmentsController =
+      StreamController<List<PendingAttachment>>.broadcast();
+
+  /// Plan/189 — the reason shown for a send the Pi never answered.
+  static const String _noConfirmationDetail = 'Pi did not confirm the send.';
+
+  /// Plan/189 — the reason shown when the user stopped the turn an
+  /// attachment was queued for.
+  static const String _turnStoppedDetail = 'The turn was stopped.';
 
   // ── Plan/145 — delivery ledger (active room) ─────────────────────────────
   //
@@ -576,6 +608,7 @@ class SyncService extends Service {
     this._conn,
     this._boxes, {
     this.pendingSendTimeout = const Duration(seconds: 20),
+    this.parkedSendDelay = const Duration(milliseconds: 500),
     this.localHistoryMax,
     this.syncRetryDelay = const Duration(seconds: 6),
     this.ledgerHoldEscapeAfter = _defaultLedgerHoldEscapeAfter,
@@ -657,6 +690,30 @@ class SyncService extends Service {
       _queuedMessages.isEmpty ? null : _queuedMessages.first.text;
   Stream<List<QueuedMsg>> get queuedStream => _queuedController.stream;
 
+  /// Plan/189 — attachment sends of the active session that the Pi has not
+  /// accepted, oldest first. They wait in the composer until they leave.
+  List<PendingAttachment> get pendingAttachments => List.unmodifiable(
+    _activeParked().map((send) => send.toDomain()),
+  );
+
+  /// Plan/189 — emits [pendingAttachments] whenever it changes, and on every
+  /// session switch (with the new session's list).
+  Stream<List<PendingAttachment>> get pendingAttachmentsStream =>
+      _pendingAttachmentsController.stream;
+
+  /// Plan/189 — drop a parked attachment for good (the X on its row).
+  Future<void> discardPendingAttachment(String id) async {
+    _discardParked(id);
+  }
+
+  /// Plan/189 — send a parked attachment again now (the retry on its row).
+  /// A no-op for an id the active session does not hold.
+  Future<void> retryPendingAttachment(String id) async {
+    for (final parked in _activeParked().toList()) {
+      if (parked.id == id) return _sendParked(parked);
+    }
+  }
+
   /// True while the active session's agent is producing a reply (whole turn).
   bool get isWorking => _working;
   Stream<bool> get workingStream => _workingController.stream;
@@ -702,6 +759,10 @@ class SyncService extends Service {
     _activeRoomId = room;
     await _loadIndex();
     _writeRuntime();
+    // Plan/189 — the composer now shows this session's parked attachments,
+    // and anything that only waited for a connection leaves if there is one.
+    _emitPendingAttachments();
+    unawaited(_sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}));
   }
 
   /// Clears the in-memory streaming buffer + whole-turn working flag
@@ -794,6 +855,24 @@ class SyncService extends Service {
   }) async {
     final epk = _activeEpk;
     final id = _newId();
+    // Plan/189 — an attachment has its own path from here: whatever goes
+    // wrong on the way to the Pi hands it back to the composer instead of
+    // dropping it. Text keeps the path below, unchanged.
+    if (images != null && images.isNotEmpty && model == null && epk != null) {
+      await _sendAttachment(
+        _AttachmentSend(
+          epk: epk,
+          room: _activeRoomId,
+          id: id,
+          text: text,
+          images: List<MessageImage>.unmodifiable(images),
+          behavior: streamingBehavior,
+          status: null,
+        ),
+        streamingBehavior,
+      );
+      return;
+    }
     final now = DateTime.now();
     final isSteer = streamingBehavior == UserMessageStreamingBehavior.steer;
     final isFollowUp = streamingBehavior == UserMessageStreamingBehavior.followUp;
@@ -862,6 +941,230 @@ class SyncService extends Service {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Plan/189 — attachments the Pi has not accepted
+  //
+  // An attachment is never dropped on this side. Before it is on the wire it
+  // is only parked (no channel, a channel dying under the send) and leaves by
+  // itself on the next connection. Once it is on the wire the Pi's answer
+  // decides: its echo confirms the message; a refusal puts the attachment
+  // back in the composer and says why; silence keeps it after the no-echo
+  // window instead of dropping it like a text send (plan/32).
+  // ---------------------------------------------------------------------------
+
+  /// One attachment attempt: optimistic row, no-echo backstop, wire frame.
+  /// Every attempt of a message runs through here under the same id.
+  /// [behavior] is the delivery mode of THIS attempt: the caller decides it
+  /// again each time, because the turn may have ended while the attachment
+  /// waited.
+  Future<void> _sendAttachment(
+    _AttachmentSend send,
+    UserMessageStreamingBehavior? behavior,
+  ) async {
+    final ch = _conn.channel;
+    if (ch == null) {
+      // Nothing left the phone, so nothing is written to the transcript: the
+      // attachment waits in the composer and nothing has to be reaped.
+      _park(send, PendingAttachmentStatus.waitingForConnection);
+      return;
+    }
+    final id = send.id;
+    final now = DateTime.now();
+    final isSteer = behavior == UserMessageStreamingBehavior.steer;
+    final isFollowUp = behavior == UserMessageStreamingBehavior.followUp;
+    // Both steer and follow-up are sent while the room is busy and must NOT
+    // start a fresh assistant turn / cursor (steer injects; follow-up queues).
+    final isDeferred = isSteer || isFollowUp;
+    final first = send.images.first;
+    // Optimistic pending row (#defaults: optimistic + dedupe by id).
+    await _upsert(
+      MsgRole.user,
+      id,
+      (seq, _) => MessageRecord(
+        id: id,
+        seq: seq,
+        role: MsgRole.user,
+        text: send.text,
+        image: first,
+        ts: now,
+        pending: true,
+        steering: isSteer,
+        followUp: isFollowUp,
+      ),
+    );
+    if (!isDeferred) {
+      _setWorking(true, preview: _preview(send.text, first), replyTo: id);
+    }
+    // Arm the no-echo backstop for this row (see sendMessage).
+    _armSendTimeout(id, now);
+    _attachmentSends[id] = send.inFlight();
+    if (!isDeferred) _emitStreaming(StreamingMessage(inReplyTo: id));
+    debugPrint('[msg-send] id=$id text=${_preview(send.text, first)}');
+    try {
+      await ch.send(
+        UserMessage(
+          id: id,
+          text: send.text,
+          streamingBehavior: behavior,
+          images: send.images
+              .map((i) => WireImage(data: i.data, mime: i.mime))
+              .toList(),
+        ),
+      );
+    } catch (error) {
+      // The frame never left the phone: a channel closing under the send.
+      debugPrint('[msg-send] id=$id channel send failed ($error) → parked');
+      await _unwindUndelivered(id);
+      _park(send, PendingAttachmentStatus.waitingForConnection);
+    }
+  }
+
+  List<_AttachmentSend> _activeParked() =>
+      _parkedAttachments[LocalBoxes.sessionKey(_activeEpk ?? '', _activeRoomId)] ??
+      const <_AttachmentSend>[];
+
+  void _emitPendingAttachments() {
+    if (_pendingAttachmentsController.isClosed) return;
+    _pendingAttachmentsController.add(pendingAttachments);
+  }
+
+  /// Keep an attachment the Pi has not accepted. It stays in the composer
+  /// until it leaves by itself or the user decides.
+  void _park(
+    _AttachmentSend send,
+    PendingAttachmentStatus status, {
+    String? detail,
+  }) {
+    _attachmentSends.remove(send.id);
+    final parked = send.parked(status, detail: detail);
+    final list = _parkedAttachments.putIfAbsent(
+      parked.sessionKey,
+      () => <_AttachmentSend>[],
+    );
+    list.removeWhere((s) => s.id == parked.id);
+    list.add(parked);
+    _emitPendingAttachments();
+    // An extension that cannot follow up with an attachment refuses it at
+    // once. If the turn already ended meanwhile, no turn end will trigger
+    // the send, so check now.
+    if (status == PendingAttachmentStatus.queuedUntilTurnEnd) {
+      _scheduleTurnEndSends();
+    }
+  }
+
+  /// The Pi has this message (its echo or its history named the id):
+  /// whatever became of an earlier attempt, nothing stays parked for it.
+  void _discardParked(String id) {
+    var removed = false;
+    for (final list in _parkedAttachments.values) {
+      final before = list.length;
+      list.removeWhere((s) => s.id == id);
+      if (list.length != before) removed = true;
+    }
+    if (removed) _emitPendingAttachments();
+  }
+
+  /// Undo the optimistic state of a send that will not be confirmed in this
+  /// attempt: backstop off, row out, and only the turn state this id owns.
+  Future<void> _unwindUndelivered(String id) async {
+    _pendingSendTimers.remove(id)?.cancel();
+    await _reapPendingRow(id, parkAttachmentRow: false);
+    if (_streaming?.inReplyTo == id) _emitStreaming(null);
+    if (_workingReplyTo == id) _setWorking(false);
+  }
+
+  /// The Pi answered an attachment send it has NOT echoed with a refusal.
+  /// The message is not on the Pi: its optimistic row goes and the
+  /// attachment returns to the composer with the reason. Returns false for
+  /// every other error, which keeps today's handling.
+  ///
+  /// Only two codes mean "not accepted": `unsupported_followup_image` (an
+  /// extension before plan/189) and `internal_error` (the agent refused the
+  /// handoff). A provider error names the turn's id too, but that turn exists
+  /// because the message WAS accepted, and its echo already took the send
+  /// out of [_attachmentSends].
+  bool _parkRefusedAttachment(String? inReplyTo, String code, String message) {
+    if (inReplyTo == null) return false;
+    final unsupportedFollowUp = code == 'unsupported_followup_image';
+    if (!unsupportedFollowUp && code != 'internal_error') return false;
+    final send = _attachmentSends[inReplyTo];
+    if (send == null) return false;
+    unawaited(_unwindUndelivered(inReplyTo));
+    if (unsupportedFollowUp) {
+      // Queue-until-turn-end: a plain message is what that extension takes.
+      _park(send, PendingAttachmentStatus.queuedUntilTurnEnd);
+    } else {
+      _park(send, PendingAttachmentStatus.notDelivered, detail: message);
+    }
+    return true;
+  }
+
+  /// Whether a send right now would land in a running turn.
+  bool get _roomIsBusy {
+    if (_working || _streaming != null) return true;
+    final epk = _activeEpk;
+    return epk != null && _conn.isRoomWorking(epk, _activeRoomId);
+  }
+
+  /// The turn ended: an attachment queued for after the turn leaves as the
+  /// next message, after [parkedSendDelay].
+  void _scheduleTurnEndSends() {
+    _turnEndSendTimer?.cancel();
+    _turnEndSendTimer = null;
+    if (!_activeParked().any(
+      (s) => s.status == PendingAttachmentStatus.queuedUntilTurnEnd,
+    )) {
+      return;
+    }
+    _turnEndSendTimer = Timer(parkedSendDelay, () {
+      _turnEndSendTimer = null;
+      // A new turn started in the pause: its end triggers the send instead.
+      if (_roomIsBusy) return;
+      unawaited(
+        _sendParkedByItself(const {PendingAttachmentStatus.queuedUntilTurnEnd}),
+      );
+    });
+  }
+
+  /// Send again every parked attachment of the active session in [statuses]:
+  /// the ones that leave without the user, when their moment has come.
+  Future<void> _sendParkedByItself(Set<PendingAttachmentStatus> statuses) async {
+    for (final parked in _activeParked().toList()) {
+      if (statuses.contains(parked.status)) await _sendParked(parked);
+    }
+  }
+
+  /// One parked attachment of the active session leaves, now.
+  Future<void> _sendParked(_AttachmentSend parked) async {
+    final list = _parkedAttachments[parked.sessionKey];
+    if (list == null) return;
+    list.removeWhere((s) => s.id == parked.id);
+    _emitPendingAttachments();
+    // The mode is decided again, now. A turn that ended while it waited
+    // makes it a normal message. What an older extension refused as a
+    // follow-up is not offered to it that way twice: it goes as a normal
+    // message (steered by the Pi if the turn is in fact still running).
+    final behavior = parked.status == PendingAttachmentStatus.queuedUntilTurnEnd
+        ? null
+        : (_roomIsBusy ? parked.behavior : null);
+    await _sendAttachment(parked, behavior);
+  }
+
+  /// Plan/189 — the user stopped the turn. What was queued for after it is
+  /// not sent behind the user's back: like the TUI, which returns queued
+  /// messages to its editor on Escape, the attachment stays in the composer
+  /// until the user sends it.
+  void _holdQueuedForStoppedTurn() {
+    _turnEndSendTimer?.cancel();
+    _turnEndSendTimer = null;
+    final held = _activeParked().where(
+      (s) => s.status == PendingAttachmentStatus.queuedUntilTurnEnd,
+    ).toList();
+    for (final send in held) {
+      _park(send, PendingAttachmentStatus.notDelivered, detail: _turnStoppedDetail);
+    }
+  }
+
   /// Arm (or re-arm) the silent no-echo backstop for a pending row, keyed by
   /// `id`. The window is the time REMAINING relative to the row's [ts], so a
   /// row loaded from disk already past [pendingSendTimeout] fires immediately
@@ -877,10 +1180,23 @@ class SyncService extends Service {
 
   /// No echo arrived within [pendingSendTimeout]: drop the optimistic bubble
   /// silently and unwind only the turn state that belongs to THIS `id`.
+  ///
+  /// Plan/189 — an attachment is not dropped with its bubble: it goes back
+  /// to the composer and the user decides. A restart in between loses the
+  /// in-memory record, so a reaped row that still carries an image is parked
+  /// from the row (its first image: a row keeps one).
   void _onSendTimeout(String id) {
     _pendingSendTimers.remove(id);
+    final send = _attachmentSends.remove(id);
+    if (send != null) {
+      _park(
+        send,
+        PendingAttachmentStatus.notDelivered,
+        detail: _noConfirmationDetail,
+      );
+    }
     // ignore: discarded_futures
-    _removeById(id);
+    _reapPendingRow(id, parkAttachmentRow: send == null);
     // Clear the thinking cursor only if it's seeded for this message.
     if (_streaming?.inReplyTo == id) _emitStreaming(null);
     // Clear working ONLY if this id owns it — never knock down a turn that a
@@ -1269,6 +1585,13 @@ class SyncService extends Service {
     _discardStreamingState();
     _setQueuedMessages(const []);
     _setWorking(false);
+    // Plan/189 — the session is gone, and with it what it still held.
+    _attachmentSends.removeWhere((_, s) => s.epk == epk && s.room == room);
+    _turnEndSendTimer?.cancel();
+    _turnEndSendTimer = null;
+    if (_parkedAttachments.remove(LocalBoxes.sessionKey(epk, room)) != null) {
+      _emitPendingAttachments();
+    }
     // Plan/111 — reset truncation state on session clear.
     if (_truncated) {
       _truncated = false;
@@ -1322,6 +1645,11 @@ class SyncService extends Service {
   }
 
   Future<void> _onlineActivated() async {
+    // Plan/189 — the relay is back: what only waited for a connection leaves
+    // now, without waiting for the history sync.
+    unawaited(
+      _sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}),
+    );
     final peer = _conn.activePeer;
     if (peer != null && _activeEpk == null) {
       await activate(peer.remoteEpk, _conn.activeRoomId);
@@ -1410,6 +1738,8 @@ class SyncService extends Service {
         final segText = _finalizeSegment();
         _clearSteeringLabel(inReplyTo);
         _setWorking(false, preview: segText.isEmpty ? null : segText);
+        // Plan/189 — an attachment queued for after the turn leaves now.
+        _scheduleTurnEndSends();
         StreamProbe.instance.turnDone(inReplyTo);
         // Reconciliation fallback: heal a lost tail when the Pi's cumulative
         // turn text extends what we actually streamed.
@@ -1572,6 +1902,10 @@ class SyncService extends Service {
         debugPrint('[msg-echo] id=$id');
         // Echo arrived → the send landed; disarm the no-echo backstop.
         _pendingSendTimers.remove(id)?.cancel();
+        // Plan/189 — the Pi has this message: whatever became of an earlier
+        // attempt of it, nothing stays parked for it.
+        _attachmentSends.remove(id);
+        _discardParked(id);
         if (_queuedMessages.any((item) => item.id == id)) {
           _setQueuedMessages([
             for (final item in _queuedMessages)
@@ -1728,6 +2062,19 @@ class SyncService extends Service {
       case Cancelled(:final targetId):
         _pendingSendTimers.remove(targetId)?.cancel();
         _discardStreamingState();
+        // Plan/189 — like the TUI's Escape, which returns queued messages to
+        // the editor, the stopped turn gives its attachments back. One it
+        // never confirmed goes back with the reason; one that only waited for
+        // after the turn simply stays in the composer.
+        final stopped = _attachmentSends.remove(targetId);
+        if (stopped != null) {
+          _park(
+            stopped,
+            PendingAttachmentStatus.notDelivered,
+            detail: _turnStoppedDetail,
+          );
+        }
+        _holdQueuedForStoppedTurn();
         // Cancel is stop-generation, not delete-history. Only drop a local
         // optimistic row that never got confirmed by the Pi echo; preserve
         // confirmed user/tool rows as the audit trail of what happened.
@@ -1781,7 +2128,10 @@ class SyncService extends Service {
           requestSync();
         }
 
-      case ErrorMessage(:final code, :final message):
+      case ErrorMessage(:final inReplyTo, :final code, :final message):
+        // Plan/189 — the Pi refused one attachment send. That is about this
+        // message, not about the turn: no warning row, the running turn stays.
+        if (_parkRefusedAttachment(inReplyTo, code, message)) break;
         if (code.contains('unknown_peer')) {
           if (!_eventController.isClosed) {
             _eventController.add(const PairingRevoked());
@@ -2019,6 +2369,12 @@ class SyncService extends Service {
                 : MessageRecord.fromJson(_coerce(oursRaw));
             if (ours != null && oursSeq != null) {
               if (ours.pending) _pendingSendTimers.remove(originId!)?.cancel();
+              // Plan/189 — the Pi's history names one of ours: it has the
+              // message, so nothing stays parked or in flight for it.
+              if (originId != null) {
+                _attachmentSends.remove(originId);
+                _discardParked(originId);
+              }
               _idToSeq[mapKey] = oursSeq;
               await box.put(
                 oursSeq,
@@ -2480,7 +2836,10 @@ class SyncService extends Service {
     });
   }
 
-  Future<void> _removeById(String id) {
+  /// Remove a send's optimistic row from the box and the index. With
+  /// [parkAttachmentRow] (plan/189), a user row that still carries an image
+  /// is parked first instead of vanishing with it.
+  Future<void> _reapPendingRow(String id, {required bool parkAttachmentRow}) {
     final epk = _activeEpk;
     if (epk == null) return Future<void>.value();
     final room = _activeRoomId;
@@ -2489,7 +2848,34 @@ class SyncService extends Service {
       final box = await _boxes.msgsBox(epk, room);
       for (final role in MsgRole.values) {
         final seq = _idToSeq.remove(_key(role, id));
-        if (seq != null) await box.delete(seq);
+        if (seq == null) continue;
+        final raw = parkAttachmentRow && role == MsgRole.user
+            ? box.get(seq)
+            : null;
+        if (raw != null) {
+          final row = MessageRecord.fromJson(_coerce(raw));
+          final image = row.image;
+          if (image != null) {
+            _park(
+              _AttachmentSend(
+                epk: epk,
+                room: room,
+                id: id,
+                text: row.text,
+                images: [image],
+                behavior: row.steering
+                    ? UserMessageStreamingBehavior.steer
+                    : row.followUp
+                    ? UserMessageStreamingBehavior.followUp
+                    : null,
+                status: null,
+              ),
+              PendingAttachmentStatus.notDelivered,
+              detail: _noConfirmationDetail,
+            );
+          }
+        }
+        await box.delete(seq);
       }
     });
   }
@@ -2628,6 +3014,9 @@ class SyncService extends Service {
       _setWorking(false, preview: text.isEmpty ? null : text);
     }
     _sawRemoteWorking = false;
+    // Plan/189 — the relay says the room stopped working: an attachment
+    // queued for after the turn may leave.
+    _scheduleTurnEndSends();
   }
 
   void _setWorking(bool on, {String? preview, String? replyTo}) {
@@ -2841,6 +3230,7 @@ class SyncService extends Service {
   @override
   void dispose() {
     _flushTimer?.cancel();
+    _turnEndSendTimer?.cancel();
     _syncDebounce?.cancel();
     _runDoneSyncDebounce?.cancel();
     _ledgerHoldTimer?.cancel();
@@ -2859,6 +3249,7 @@ class SyncService extends Service {
     _extensionUiController.close();
     _workingController.close();
     _queuedController.close();
+    _pendingAttachmentsController.close();
     _truncatedController.close();
     _piOfflineController.close();
   }
@@ -2875,4 +3266,81 @@ class _PendingSyncRequest {
   int attempts = 0;
 
   _PendingSyncRequest({required this.id, this.limit, this.before});
+}
+
+/// Plan/189 — one attachment send and what became of it. It is the record
+/// behind `SyncService._attachmentSends` while the phone waits for the Pi's
+/// echo, and behind a `PendingAttachment` once the Pi has not taken it.
+/// It knows its own session, so a failure after a session switch is still
+/// given back to the right chat.
+class _AttachmentSend {
+  const _AttachmentSend({
+    required this.epk,
+    required this.room,
+    required this.id,
+    required this.text,
+    required this.images,
+    required this.behavior,
+    required this.status,
+    this.detail,
+  });
+
+  final String epk;
+  final String room;
+  final String id;
+  final String text;
+
+  /// Every attachment of the message (a transcript row keeps only the first).
+  final List<MessageImage> images;
+
+  /// The delivery mode the user chose when they pressed send.
+  final UserMessageStreamingBehavior? behavior;
+
+  /// Null while the phone waits for the Pi's echo; otherwise why the send is
+  /// parked in the composer.
+  final PendingAttachmentStatus? status;
+
+  /// For [PendingAttachmentStatus.notDelivered]: what happened.
+  final String? detail;
+
+  String get sessionKey => LocalBoxes.sessionKey(epk, room);
+
+  /// The Pi did not take it (yet): keep it, with the reason.
+  _AttachmentSend parked(PendingAttachmentStatus next, {String? detail}) =>
+      _AttachmentSend(
+        epk: epk,
+        room: room,
+        id: id,
+        text: text,
+        images: images,
+        behavior: behavior,
+        status: next,
+        detail: detail ?? this.detail,
+      );
+
+  /// On the wire again: waiting for the echo, with no reason attached.
+  _AttachmentSend inFlight() => _AttachmentSend(
+    epk: epk,
+    room: room,
+    id: id,
+    text: text,
+    images: images,
+    behavior: behavior,
+    status: null,
+  );
+
+  /// The composer's view of a parked send.
+  PendingAttachment toDomain() {
+    final current = status;
+    if (current == null) {
+      throw StateError('an attachment send still in flight is not parked');
+    }
+    return PendingAttachment(
+      id: id,
+      text: text,
+      images: List<MessageImage>.unmodifiable(images),
+      status: current,
+      detail: detail,
+    );
+  }
 }

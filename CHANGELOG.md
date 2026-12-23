@@ -16,6 +16,30 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Attachments while a turn is running (plan/189)** (app + pi-extension).
+  The phone could not attach an image while the session showed `working…`:
+  the paperclip was grey for the whole turn. A follow-up with an image was
+  refused with `unsupported_followup_image`, and the app then dropped it
+  after its no-echo timeout.
+  - **pi-extension: a follow-up keeps its image.** It is queued behind the
+    running turn with the attachment and handed over when the turn ends.
+    Steer and normal sends already carried images and are unchanged.
+  - **pi-extension: a captionless steer is acknowledged.** An image sent
+    without text gets its `steer_consumed` when the SDK starts its row, so
+    the `steering…` label clears when the image is taken, not at the end of
+    the run.
+  - **app: the paperclip works while Working and Waiting.** The attachment
+    waits in the composer as `Pending` and says how it will leave (steer or
+    follow-up). The mode is decided when the user presses send, so a turn
+    that ends while the picker is open makes it a normal message.
+  - **app: nothing is dropped.** An attachment the Pi has not accepted stays
+    listed above the composer until it leaves. It goes out by itself when
+    the relay is back, or as the first message after the turn when an older
+    extension cannot follow up with it. When the Pi does not confirm or
+    refuses it, the row says why and offers "send again" and "discard".
+  - **Compatibility**: no wire field changed. An older extension with the
+    new app degrades to queue-until-turn-end. An older app with the new
+    extension is unaffected.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -110,6 +134,21 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **Messages are no longer lost between the phone and the agent (plan/189,
+  pi-extension)**. `pi.sendUserMessage()` reports a refused prompt to its
+  host only, never to the extension. The extension echoed messages as
+  accepted that the SDK then dropped. Found and verified against SDK 1.10.0
+  and 1.11.0.
+  - **Follow-ups drained at the end of a turn** (plan/127) were handed over
+    without a delivery mode from `agent_end` and `turn_end`. The SDK's run
+    is still active there and rejects a plain prompt. The drain now names
+    `followUp`, so the SDK queues it and runs it before the run settles.
+    This affected text follow-ups as well as attachments.
+  - **Messages submitted during a manual compaction** were refused by the
+    SDK. They are now echoed as accepted, held, and handed over as soon as
+    the SDK takes prompts again. The queue drains use the same gate.
+  - **A failed manual compaction** left the room `working` for good on an
+    idle Pi. `session_compact_failed` now closes the bracket.
 - **Dialogs of other Pi extensions reach the phone (plan/190)**. A
   `confirm`, `select`, `input` or `editor` that any extension opens (for
   example pi-multimodal-proxy's "Save downloaded video?") showed only in the

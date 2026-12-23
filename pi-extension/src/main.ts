@@ -1335,9 +1335,10 @@ function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
 }
 
 async function _deliverImageUserMessage(
-  sender: PlainPeerChannel,
+  sender: PlainPeerChannel | null,
   msg: ClientUserMessage,
   shouldSteer: boolean,
+  echo = true,
 ): Promise<void> {
   const previewDelivery: ReceivedImagePreviewDelivery =
     shouldSteer || ext.currentTurnId !== null || ext.myRoomMeta?.working === true
@@ -1370,17 +1371,146 @@ async function _deliverImageUserMessage(
   );
   if (!wake.ok) {
     if (seededTurnId) ext.currentTurnId = previousTurnId;
-    sender.send({
+    const error: ServerMessage = {
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
       message: `Agent rejected incoming message: ${wake.detail}`,
-    });
+    };
+    // Plan/189 — a held message is flushed without its sender channel; its
+    // owners are told over the broadcast path instead.
+    if (sender) sender.send(error);
+    else _broadcastToActive(error);
     return;
   }
 
+  if (shouldSteer) _trackPendingSteer(msg.id, msg.text, (msg.images?.length ?? 0) > 0);
+  if (echo) _echoUserMessage(msg, shouldSteer);
+}
+
+/** Plan/189 — hand ONE accepted app `user_message` to the SDK now. Text and
+ *  attachments share this entry, so the hold below covers both. `echo` is
+ *  false when the message was already echoed at acceptance (held messages). */
+function _handOffUserMessage(
+  sender: PlainPeerChannel | null,
+  msg: ClientUserMessage,
+  shouldSteer: boolean,
+  echo: boolean,
+): void {
+  if (msg.images && msg.images.length > 0) {
+    void _deliverImageUserMessage(sender, msg, shouldSteer, echo).catch((error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
+    });
+    return;
+  }
+  const previousTurnId = ext.currentTurnId;
+  const seededTurnId = !shouldSteer || ext.currentTurnId === null;
+  if (seededTurnId) ext.currentTurnId = msg.id;
+  // Always include a streaming delivery mode for app-originated messages.
+  // The SDK ignores `deliverAs` when idle, but requires it when a turn is
+  // already running. This avoids a race where Remote Pi's mirror has not
+  // seen turn_start/currentTurnId yet but the SDK is already busy.
+  const wake = _wakeAgent(msg.text, `app user_message id=${msg.id}`, "steer");
+  if (!wake.ok) {
+    if (seededTurnId) ext.currentTurnId = previousTurnId;
+    const error: ServerMessage = {
+      type: "error",
+      code: "internal_error",
+      in_reply_to: msg.id,
+      message: `Agent rejected incoming message: ${wake.detail}`,
+    };
+    if (sender) sender.send(error);
+    else _broadcastToActive(error);
+    return;
+  }
   if (shouldSteer) _trackPendingSteer(msg.id, msg.text);
-  _echoUserMessage(msg, shouldSteer);
+  if (echo) _echoUserMessage(msg, shouldSteer);
+}
+
+// ── Plan/189 — the SDK's prompt gate ─────────────────────────────────────────
+//
+// `pi.sendUserMessage()` returns void. When the SDK cannot take the prompt it
+// rejects asynchronously and reports that only to its HOST (the TUI or RPC
+// client shows "send_user_message: …"), never to the extension that called
+// it. Two such moments exist (agent-session.js, 1.11.0):
+//
+//  - a manual compaction (`/compact`, RPC, `ctx.compact()`): `prompt()` throws
+//    "Cannot submit a prompt while compaction is in progress" (L1791) until
+//    the compaction is over;
+//  - the `session_compact` handler itself: the SDK emits it BEFORE it clears
+//    the compaction state (L2495 vs L2511), so a handoff from there is dropped
+//    the same way.
+//
+// A message handed over in that window was echoed to the phone as accepted
+// and then vanished. The TUI never hands over there: it keeps what the user
+// submitted in `compactionQueuedMessages` and sends it once compaction ended.
+// This is the same shape for messages the app already submitted.
+
+/** Whether the SDK takes a prompt right now. `ctx.isIdle()` and `ctx.signal`
+ *  are live: a run that streams has a signal, so prompts are queued into it;
+ *  busy without a signal is a compaction, which refuses them. No probe (unit
+ *  doubles, a ctx gone stale after a session switch, an older SDK) means
+ *  unknown, and the handoff goes through exactly as before. */
+function _sdkAcceptsPrompts(): boolean {
+  const ctx = (ext.lastEventCtx ?? ext.lastCtx) as {
+    isIdle?: () => boolean;
+    signal?: AbortSignal | undefined;
+  } | null;
+  if (!ctx || typeof ctx.isIdle !== "function") return true;
+  try {
+    if (ctx.isIdle()) return true;
+    return ctx.signal !== undefined && ctx.signal !== null;
+  } catch {
+    return true;
+  }
+}
+
+/** Poll budget for one wait: ten minutes at the default cadence. Past it the
+ *  messages stay held and the next lifecycle event retries them. */
+const _HELD_FLUSH_MAX_POLLS = 2400;
+
+function _armHeldFlush(): void {
+  if (ext.heldFlushTimer !== null) return;
+  if (ext.heldFlushAttempts >= _HELD_FLUSH_MAX_POLLS) return;
+  ext.heldFlushAttempts += 1;
+  ext.heldFlushTimer = setTimeout(() => {
+    ext.heldFlushTimer = null;
+    _retryRefusedHandOffs();
+  }, ext.heldFlushPollMs);
+  // Never keep a daemon alive for a retry.
+  ext.heldFlushTimer.unref?.();
+}
+
+function _forgetHeldUserMessages(): void {
+  if (ext.heldFlushTimer !== null) clearTimeout(ext.heldFlushTimer);
+  ext.heldFlushTimer = null;
+  ext.heldFlushAttempts = 0;
+  ext.heldUserMessages = [];
+}
+
+/** Hand the SDK everything it refused earlier, then run the queue drains.
+ *  Runs on the retry poll and at every lifecycle point where the SDK may have
+ *  become ready again (turn_end, agent_end, session_compact and its failure). */
+function _retryRefusedHandOffs(): void {
+  if (!_sdkAcceptsPrompts()) {
+    _armHeldFlush();
+    return;
+  }
+  ext.heldFlushAttempts = 0;
+  const held = ext.heldUserMessages;
+  ext.heldUserMessages = [];
+  for (const item of held) {
+    const msg: ClientUserMessage = {
+      type: "user_message",
+      id: item.id,
+      text: item.text,
+      ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+    };
+    _handOffUserMessage(null, msg, item.shouldSteer, false);
+  }
+  _maybeDrainQueuedItem();
+  _maybeDrainFollowUp();
 }
 
 // ── Cross-PC mesh wiring (plan/25 Wave B/C) ───────────────────────────────────
@@ -1572,14 +1702,34 @@ function _normalizeSteerText(text: string): string {
   return text.trim();
 }
 
-function _trackPendingSteer(id: string, text: string): void {
+function _trackPendingSteer(id: string, text: string, hasImage = false): void {
   const key = _normalizeSteerText(text);
-  if (!key) return;
+  // Plan/189 — an attachment sent without a caption has no text to match. It
+  // is still tracked, flagged so the SDK's row can find it by its image.
+  if (!key) {
+    if (hasImage) ext.pendingSteers.push({ id, text: "", imageOnly: true });
+    return;
+  }
   ext.pendingSteers.push({ id, text: key });
 }
 
-function _consumePendingSteerForStartedUser(text: string): string | null {
+/** Whether a persisted user row carries an image block. */
+function _contentHasImage(content: unknown): boolean {
+  return Array.isArray(content)
+    && content.some((block) => (block as { type?: unknown } | null)?.type === "image");
+}
+
+function _consumePendingSteerForStartedUser(content: unknown): string | null {
   if (ext.pendingSteers.length === 0) return null;
+  const text = stringifyContent(content);
+  // Plan/189 — a row that is only an image is the oldest captionless steer.
+  if (!text && _contentHasImage(content)) {
+    const imageIndex = ext.pendingSteers.findIndex((item) => item.imageOnly === true);
+    if (imageIndex >= 0) {
+      const [item] = ext.pendingSteers.splice(imageIndex, 1);
+      return item.id;
+    }
+  }
   const key = _normalizeSteerText(text);
   const index = key ? ext.pendingSteers.findIndex((item) => item.text === key) : -1;
   const [item] = ext.pendingSteers.splice(index >= 0 ? index : 0, 1);
@@ -1592,7 +1742,7 @@ function _broadcastConsumedSteerForUserContent(content: unknown): void {
     ext.lastConsumedSteerText = null;
     return;
   }
-  const id = _consumePendingSteerForStartedUser(text);
+  const id = _consumePendingSteerForStartedUser(content);
   if (!id) return;
   ext.lastConsumedSteerText = text;
   _broadcastToActive({ type: "steer_consumed", id });
@@ -1600,6 +1750,13 @@ function _broadcastConsumedSteerForUserContent(content: unknown): void {
 
 function _maybeDrainQueuedItem(): void {
   if (_isBusyForQueueDrain()) return;
+  if (ext.queuedItems.length === 0) return;
+  // Plan/189 — the SDK refuses prompts while it compacts. The item stays at
+  // the head of the queue and the poll drains it when the SDK is ready.
+  if (!_sdkAcceptsPrompts()) {
+    _armHeldFlush();
+    return;
+  }
   const item = ext.queuedItems.shift();
   if (!item) return;
   _broadcastQueuedState();
@@ -1629,14 +1786,31 @@ function _maybeDrainQueuedItem(): void {
  * waking the agent, so the follow-up's turn streams back attributed to that
  * id (the app already rendered the committed follow-up bubble at send time).
  * The follow-up is NOT re-echoed here — it was echoed when the app sent it.
+ *
+ * Plan/189 — two fixes. The handoff names `followUp`: the drains run from
+ * `agent_end` and `turn_end`, where the SDK's run is still active and a plain
+ * prompt is rejected ("Agent is already processing") and lost; with the mode
+ * the SDK queues it and runs it before the run settles. An image rides along.
  */
 function _maybeDrainFollowUp(): void {
   if (_isBusyForQueueDrain()) return;
+  if (ext.pendingFollowUps.length === 0) return;
+  // Plan/189 — see _maybeDrainQueuedItem: never hand off into a compaction.
+  if (!_sdkAcceptsPrompts()) {
+    _armHeldFlush();
+    return;
+  }
   const item = ext.pendingFollowUps.shift();
   if (!item) return;
   const previousTurnId = ext.currentTurnId;
   ext.currentTurnId = item.id;
-  const wake = _wakeAgent(item.text, `app follow-up user_message id=${item.id}`);
+  const wake = _wakeAgent(
+    item.images && item.images.length > 0
+      ? contentFromUserMessage({ type: "user_message", id: item.id, text: item.text, images: item.images })
+      : item.text,
+    `app follow-up user_message id=${item.id}`,
+    "followUp",
+  );
   if (!wake.ok) {
     ext.currentTurnId = previousTurnId;
     ext.pendingFollowUps = [item, ...ext.pendingFollowUps];
@@ -2784,6 +2958,8 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
   ext.pendingReceivedImagePreviews.length = 0;
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/189 — a stop ends this remote session: nothing held is handed over later.
+  _forgetHeldUserMessages();
   ext.lastConsumedSteerText = null;
   _resetQueuedItems();
 
@@ -4074,8 +4250,9 @@ export function onAgentEnd(pi: ExtensionAPI, ctx: ExtensionContext): void {
   // run and seed its id before its agent_start fires (that is what bumps the
   // generation), so the timer must not touch anything but this.
   const endedTurnId = ext.currentTurnId;
-  _maybeDrainQueuedItem();
-  _maybeDrainFollowUp();
+  // Plan/189 — one gate for everything the SDK may have refused earlier:
+  // held messages first, then the two queues (same order as before).
+  _retryRefusedHandOffs();
 
   // agent_end listeners finish before pi-agent-core clears its active run.
   // Defer mesh delivery to the next event-loop turn so triggerTurn cannot
@@ -4164,8 +4341,8 @@ export function onTurnEnd(): void {
     ext.relay.sendControl({ type: "room_meta_update", room_id: ext.myRoomId, meta: { working: false } });
   }
   _refreshContextUsage();
-  _maybeDrainQueuedItem();
-  _maybeDrainFollowUp();
+  // Plan/189 — through the SDK gate (see _retryRefusedHandOffs).
+  _retryRefusedHandOffs();
   // Plan/109 — restore the live model after a one-shot override turn.
   void _revertModelOverride();
 }
@@ -4212,8 +4389,23 @@ export function onSessionCompact(event: SessionCompactEvent): void {
   _broadcastToActive({ type: "compaction", summary, tokens_before: tokensBefore, ts });
   // (3) Working ends.
   _publishWorking(false);
-  _maybeDrainQueuedItem();
-  _maybeDrainFollowUp();
+  // Plan/189 — the SDK is STILL compacting inside this handler (it emits the
+  // event before it clears the compaction state), so the drains are refused
+  // here and the retry poll delivers them a moment later instead of losing
+  // them to an invisible rejection.
+  _retryRefusedHandOffs();
+}
+
+/** Plan/189 — `session_before_compact` opened a `working` bracket. A manual
+ *  compaction runs no turn, so when it fails nothing closed the bracket: the
+ *  room stayed "working" for good, the app offered follow-ups to an idle Pi
+ *  and parked them for a turn end that never came. Auto compaction
+ *  (`threshold`, `overflow`) fails inside a run, which still owns the flag. */
+export function onSessionCompactFailed(event: { reason?: unknown }): void {
+  if (event?.reason !== "manual") return;
+  _publishWorking(false);
+  // The SDK cleared its compaction state before this event: retry now.
+  _retryRefusedHandOffs();
 }
 
 /** `session_start` — heavy half. The cheap auto-start gate (daemon /
@@ -7040,8 +7232,8 @@ export function _routeClientMessageFrom(
         break;
       }
       _upsertQueuedItem({ id: msg.id, text, editable: true, created_at: Date.now() });
-      _maybeDrainQueuedItem();
-      _maybeDrainFollowUp();
+      // Plan/189 — through the SDK gate (see _retryRefusedHandOffs).
+      _retryRefusedHandOffs();
       break;
     }
     case "queued_message_clear":
@@ -7076,28 +7268,10 @@ export function _routeClientMessageFrom(
       // rejects the message as a normal busy prompt. Seed a fallback id so
       // later chunks/done have a target instead of being dropped.
       //
-      // Plan/127 — a follow-up with an image is rejected up front. Image
-      // attachments are not supported on follow-ups in this slice, and
-      // letting it reach the image branch below would inject the message as
-      // steer into the running turn (wrong attribution). Reject explicitly
-      // so the client can surface the limitation instead of mis-delivering.
-      if (isFollowUp && msg.images && msg.images.length > 0) {
-        sender.send({
-          type: "error",
-          code: "unsupported_followup_image",
-          in_reply_to: msg.id,
-          message:
-            "Follow-up messages with image attachments are not supported yet; send the image as a normal message or a steer.",
-        });
-        break;
-      }
-      if (msg.images && msg.images.length > 0) {
-        void _deliverImageUserMessage(sender, msg, shouldSteer).catch((error) => {
-          const detail = error instanceof Error ? error.message : String(error);
-          console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
-        });
-        break;
-      }
+      // Plan/189 — an attachment takes every path a text message takes:
+      // steer, follow-up or a fresh turn. Until now a follow-up with an image
+      // was rejected with `unsupported_followup_image`, and the phone dropped
+      // it after its no-echo timeout.
 
       // Plan/127 — follow-up while busy: hold the message and drain it on
       // turn_end so its turn is attributed to this id (not the running one).
@@ -7106,7 +7280,11 @@ export function _routeClientMessageFrom(
       // no owner was attached, so we never learned its id. While idle, fall
       // through to a normal send below.
       if (isFollowUp && _isBusyForQueueDrain()) {
-        ext.pendingFollowUps.push({ id: msg.id, text: msg.text });
+        ext.pendingFollowUps.push({
+          id: msg.id,
+          text: msg.text,
+          ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
+        });
         _echoUserMessage(msg, false);
         break;
       }
@@ -7118,32 +7296,22 @@ export function _routeClientMessageFrom(
         break;
       }
 
-      const previousTurnId = ext.currentTurnId;
-      const seededTurnId = !shouldSteer || ext.currentTurnId === null;
-      if (seededTurnId) {
-        ext.currentTurnId = msg.id;
-      }
-      // Always include a streaming delivery mode for app-originated messages.
-      // The SDK ignores `deliverAs` when idle, but requires it when a turn is
-      // already running. This avoids a race where Remote Pi's mirror has not
-      // seen turn_start/currentTurnId yet but the SDK is already busy.
-      const wake = _wakeAgent(
-        msg.text,
-        `app user_message id=${msg.id}`,
-        "steer",
-      );
-      if (!wake.ok) {
-        if (seededTurnId) ext.currentTurnId = previousTurnId;
-        sender.send({
-          type: "error",
-          code: "internal_error",
-          in_reply_to: msg.id,
-          message: `Agent rejected incoming message: ${wake.detail}`,
+      // Plan/189 — the SDK takes no prompt while a manual compaction runs and
+      // reports the rejection only to its host. Accept the message now (the
+      // echo confirms the phone's bubble, so its no-echo timeout cannot eat
+      // it) and hand it over as soon as the SDK is ready again.
+      if (!_sdkAcceptsPrompts()) {
+        ext.heldUserMessages.push({
+          id: msg.id,
+          text: msg.text,
+          ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
+          shouldSteer,
         });
+        _echoUserMessage(msg, shouldSteer);
+        _armHeldFlush();
         break;
       }
-      if (shouldSteer) _trackPendingSteer(msg.id, msg.text);
-      _echoUserMessage(msg, shouldSteer);
+      _handOffUserMessage(sender, msg, shouldSteer, true);
       break;
     }
     case "approve_tool":
@@ -7661,6 +7829,8 @@ function _resetSessionForNew(inReplyTo: string): void {
   ext.historyIndex = null; // new session rotates to a new `.jsonl`; drop the cache
   ext.pendingSteers = [];
   ext.pendingFollowUps = [];
+  // Plan/189 — another session: nothing held may cross into it.
+  _forgetHeldUserMessages();
   // Plan/178 — another session, or none: forget the pending links and the
   // map. The map is read back from the file when history is next served.
   ext.messageOrigins = createOriginState();

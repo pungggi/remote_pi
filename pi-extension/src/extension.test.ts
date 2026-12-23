@@ -255,6 +255,7 @@ const {
   _setCurrentTurnIdForTest,
   _setPresenceResubscribeMsForTest,
   _connectForTest,
+  _stopForTest,
   _startRelayForTest,
   _getCachedPublicKeyForTest,
   _hasActivePeerForTest,
@@ -1555,6 +1556,19 @@ function captureEventHandler(eventName: string): EventHandler {
   (extension as ExtensionFactory)(pi);
   if (!captured) throw new Error(`event "${eventName}" handler not registered`);
   return captured;
+}
+
+/** Plan/189 — a live SDK probe on the captured session ctx, shaped like the
+ *  real runner builds it (`isIdle()` and the `signal` getter both read the
+ *  session at call time). `state` is read on every call, so a test can move
+ *  the SDK from compacting to idle without touching the ctx again. */
+function _sdkProbe(state: () => "idle" | "streaming" | "compacting"): void {
+  ext.lastEventCtx = {
+    isIdle: () => state() === "idle",
+    get signal() {
+      return state() === "streaming" ? ({} as AbortSignal) : undefined;
+    },
+  } as never;
 }
 
 function captureEventHarness(): {
@@ -3090,7 +3104,12 @@ describe("multi-channel broadcast (W2D)", () => {
       harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
       await new Promise<void>((r) => setImmediate(r));
 
-      expect(sendUserMessage).toHaveBeenCalledWith("then also run the tests", undefined);
+      // The SDK is still finishing the run at agent_end (it only becomes idle
+      // at agent_settled), so the drain must name a delivery mode: a plain
+      // handoff is rejected there with "Agent is already processing" and the
+      // message is lost (plan/189). followUp queues it into that run, which
+      // drains it before it settles.
+      expect(sendUserMessage).toHaveBeenCalledWith("then also run the tests", { deliverAs: "followUp" });
       // The new turn is attributed to the follow-up id so app chunks target it.
       expect(_getCurrentTurnIdForTest()).toBe("msg-followup");
     },
@@ -3203,7 +3222,9 @@ describe("multi-channel broadcast (W2D)", () => {
     // run is fired before the end-of-run timer.
     harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
     harness.handler("agent_end")({ type: "agent_end" });
-    expect(sendUserMessage).toHaveBeenCalledWith("and then this", undefined);
+    // Plan/189 — a plain handoff is rejected at agent_end (the run is still
+    // active there); followUp queues it into the run, which drains it first.
+    expect(sendUserMessage).toHaveBeenCalledWith("and then this", { deliverAs: "followUp" });
     expect(_getCurrentTurnIdForTest()).toBe("msg-continuation");
     await new Promise<void>((r) => setTimeout(r, 10));
 
@@ -3234,47 +3255,343 @@ describe("multi-channel broadcast (W2D)", () => {
     expect(updates).toHaveLength(1);
   });
 
-  test("plan/127: followUp with an image is rejected, not injected as steer", async () => {
-    await _pairForTest("ownerA__1234567890");
-    const harness = captureEventHarness();
-    const sendUserMessage = vi.fn();
-    _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+  // ── Plan/189 — attachments while a turn is running ─────────────────────────
+  //
+  // Ground truth from the real SDK (1.10.0 and 1.11.0, probed with an
+  // in-memory session and a fake provider; agent-session.js line numbers are
+  // 1.11.0):
+  //  - steer/followUp carry images: `_queueSteer`/`_queueFollowUp` (L1973,
+  //    L1988) push them next to the text and the run loop drains them.
+  //  - `agent_end` fires while the run is still active (`_isAgentRunActive`
+  //    only drops in `_emitAgentSettled`, L787). A plain `prompt()` there is
+  //    rejected by `_queuePrompt` (L1861) and the message is lost; with a
+  //    deliverAs it is queued and runs before the run settles.
+  //  - `prompt()` throws while a manual compaction runs (L1791). The handler
+  //    `session_compact` is emitted BEFORE the compaction state is cleared
+  //    (L2495 vs L2511), so even that handler is too early to hand off.
+  //  - `pi.sendUserMessage()` returns void; an async rejection is reported
+  //    only to the host's error listener (L2965), never to extensions.
+  describe("plan/189: attachments while a turn is running", () => {
+    const OWNER = "ownerA__1234567890";
+    const IMAGES = [{ data: "QUJD", mime: "image/png" }];
+    /** What `contentFromUserMessage` builds: images first, text last. */
+    const content = (text: string) => [
+      { type: "image" as const, data: IMAGES[0]!.data, mimeType: IMAGES[0]!.mime },
+      { type: "text" as const, text },
+    ];
+    const appMessage = (fields: Record<string, unknown>) => {
+      relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "user_message", ...fields })).toString("base64"),
+      }));
+    };
+    const framesSince = (mark: number) => relayRef.current!.send.mock.calls.slice(mark)
+      .map((c) => c[0] as string).map(decodeSentCt).map((d) => d.inner);
+    const tick = () => new Promise<void>((r) => setImmediate(r));
 
-    // Seed a running turn so the room is busy.
-    harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
-    harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
-    await new Promise<void>((r) => setImmediate(r));
-    const seededTurnId = _getCurrentTurnIdForTest();
-    expect(seededTurnId).toBeTruthy();
+    /** A working turn whose id is not the message under test. */
+    async function seedWorkingTurn(
+      harness: ReturnType<typeof captureEventHarness>,
+    ): Promise<string> {
+      harness.handler("input")({ type: "input", text: "primary", source: "interactive" });
+      harness.handler("turn_start")({ type: "turn_start", turnIndex: 0, timestamp: 0 });
+      await tick();
+      const id = _getCurrentTurnIdForTest();
+      expect(id).toBeTruthy();
+      return id as string;
+    }
 
-    const sendsBefore = relayRef.current!.send.mock.calls.length;
-    relayRef.current!.emit("message", JSON.stringify({
-      peer: "ownerA__1234567890",
-      ct: Buffer.from(JSON.stringify({
-        type: "user_message",
-        id: "msg-followup-image",
-        text: "then also look at this",
-        streaming_behavior: "followUp",
-        images: [{ data: "QUJD", mime: "image/png" }],
-      })).toString("base64"),
-    }));
-    await new Promise<void>((r) => setImmediate(r));
+    /** A paired Pi, a captured event harness and a spy for the SDK handoff. */
+    async function paired() {
+      await _pairForTest(OWNER);
+      const harness = captureEventHarness();
+      const sendUserMessage = vi.fn();
+      _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+      ext.heldFlushPollMs = 10;
+      return { harness, sendUserMessage };
+    }
 
-    // Rejected up front — never handed to the agent …
-    expect(sendUserMessage).not.toHaveBeenCalled();
-    // … the running turn still owns the slot (no steer injection) …
-    expect(_getCurrentTurnIdForTest()).toBe(seededTurnId);
-    const sent = relayRef.current!.send.mock.calls.slice(sendsBefore)
-      .map((c) => c[0] as string).map(decodeSentCt);
-    // … an explicit unsupported error is surfaced …
-    const err = sent.find((d) => d.inner.type === "error");
-    expect(err?.inner).toMatchObject({
-      type: "error",
-      code: "unsupported_followup_image",
-      in_reply_to: "msg-followup-image",
+    const parkFollowUpWithImage = () => appMessage({
+      id: "msg-followup-image",
+      text: "then also look at this",
+      streaming_behavior: "followUp",
+      images: IMAGES,
     });
-    // … and no follow-up bubble is echoed.
-    expect(sent.some((d) => d.inner.type === "user_message")).toBe(false);
+
+    test("R3: a follow-up with an image while working is queued with its image, not rejected", async () => {
+      const { harness, sendUserMessage } = await paired();
+      const turnId = await seedWorkingTurn(harness);
+      const mark = relayRef.current!.send.mock.calls.length;
+
+      parkFollowUpWithImage();
+      await tick();
+
+      // Queued behind the running turn, not handed to the agent yet …
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      // … the running turn keeps its slot (no steer injection) …
+      expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      // … no owner sees a rejection any more …
+      const frames = framesSince(mark);
+      expect(frames.some((f) => f.type === "error")).toBe(false);
+      // … and the echo carries the image, so every owner renders the bubble.
+      expect(frames.find((f) => f.type === "user_message")).toMatchObject({
+        id: "msg-followup-image",
+        streaming_behavior: "followUp",
+        images: IMAGES,
+      });
+      expect(ext.pendingFollowUps).toEqual([
+        { id: "msg-followup-image", text: "then also look at this", images: IMAGES },
+      ]);
+    });
+
+    test("R3: the queued follow-up is handed over with its image when the turn ends", async () => {
+      const { harness, sendUserMessage } = await paired();
+      await seedWorkingTurn(harness);
+      const mark = relayRef.current!.send.mock.calls.length;
+      parkFollowUpWithImage();
+      await tick();
+
+      harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+      harness.handler("agent_end")({ type: "agent_end" });
+
+      // Image included, in a shape the SDK accepts at agent_end (a run is
+      // still active there), and attributed to the follow-up's own id.
+      expect(sendUserMessage).toHaveBeenCalledTimes(1);
+      expect(sendUserMessage).toHaveBeenCalledWith(
+        content("then also look at this"),
+        { deliverAs: "followUp" },
+      );
+      expect(_getCurrentTurnIdForTest()).toBe("msg-followup-image");
+      // It was echoed when the app sent it; the drain must not echo twice.
+      expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+    });
+
+    test("R3: a follow-up with an image while idle starts a normal turn with the image", async () => {
+      const { sendUserMessage } = await paired();
+      const mark = relayRef.current!.send.mock.calls.length;
+
+      appMessage({
+        id: "msg-followup-idle",
+        text: "fresh start",
+        streaming_behavior: "followUp",
+        images: IMAGES,
+      });
+      await tick();
+
+      // Idle: the delivery mode is ignored by the SDK and a turn starts now.
+      expect(sendUserMessage).toHaveBeenCalledWith(content("fresh start"), { deliverAs: "steer" });
+      expect(_getCurrentTurnIdForTest()).toBe("msg-followup-idle");
+      const frames = framesSince(mark);
+      expect(frames.some((f) => f.type === "error")).toBe(false);
+      expect(frames.find((f) => f.type === "user_message")).toMatchObject({
+        id: "msg-followup-idle",
+        images: IMAGES,
+      });
+    });
+
+    test("R3: a steer with an image while working is handed over as steer and leaves the running turn alone", async () => {
+      const { harness, sendUserMessage } = await paired();
+      const turnId = await seedWorkingTurn(harness);
+      const mark = relayRef.current!.send.mock.calls.length;
+
+      appMessage({
+        id: "msg-steer-image",
+        text: "look at this now",
+        streaming_behavior: "steer",
+        images: IMAGES,
+      });
+      await tick();
+
+      expect(sendUserMessage).toHaveBeenCalledTimes(1);
+      expect(sendUserMessage).toHaveBeenCalledWith(
+        content("look at this now"),
+        { deliverAs: "steer" },
+      );
+      expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      expect(framesSince(mark).find((f) => f.type === "user_message")).toMatchObject({
+        id: "msg-steer-image",
+        streaming_behavior: "steer",
+        images: IMAGES,
+      });
+    });
+
+    test("R2: an image-only steer is acknowledged with steer_consumed once the SDK starts its row", async () => {
+      // The pending label of an image-only steer used to clear only with the
+      // end of the whole run: `_trackPendingSteer` skipped an empty caption, so
+      // no `steer_consumed` ever named it.
+      const { harness, sendUserMessage } = await paired();
+      await seedWorkingTurn(harness);
+      // captureEventHandler wires another pi and rebinds ext.pi to it.
+      const onMessageStart = captureEventHandler("message_start");
+      _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+      const mark = relayRef.current!.send.mock.calls.length;
+
+      appMessage({ id: "msg-image-only", text: "", streaming_behavior: "steer", images: IMAGES });
+      await tick();
+      expect(sendUserMessage).toHaveBeenCalledTimes(1);
+      expect(framesSince(mark).some((f) => f.type === "steer_consumed")).toBe(false);
+
+      // The SDK starts the queued row: an image block next to an empty text.
+      onMessageStart({
+        type: "message_start",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "" },
+            { type: "image", data: IMAGES[0]!.data, mimeType: IMAGES[0]!.mime },
+          ],
+          timestamp: Date.now(),
+        },
+      });
+      await tick();
+
+      const consumed = framesSince(mark).filter((f) => f.type === "steer_consumed");
+      expect(consumed).toMatchObject([{ type: "steer_consumed", id: "msg-image-only" }]);
+      expect(consumed).toHaveLength(1);
+    });
+
+    test("R5: an older app's plain user_message with an image while working is still steered", async () => {
+      // Compat: an app without `streaming_behavior` keeps working unchanged.
+      const { harness, sendUserMessage } = await paired();
+      const turnId = await seedWorkingTurn(harness);
+      const mark = relayRef.current!.send.mock.calls.length;
+
+      appMessage({ id: "msg-legacy-image", text: "legacy client", images: IMAGES });
+      await tick();
+
+      expect(sendUserMessage).toHaveBeenCalledWith(content("legacy client"), { deliverAs: "steer" });
+      expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      expect(framesSince(mark).find((f) => f.type === "user_message")).toMatchObject({
+        id: "msg-legacy-image",
+        images: IMAGES,
+      });
+    });
+
+    test("R4: a message that arrives while the SDK compacts is accepted, held, and handed over when the SDK takes prompts", async () => {
+      const { harness, sendUserMessage } = await paired();
+      // `session_before_compact` published working=true; the SDK rejects
+      // every prompt until the compaction is over.
+      harness.handler("session_before_compact")({ type: "session_before_compact" });
+      await tick();
+      _sdkProbe(() => "compacting");
+      const mark = relayRef.current!.send.mock.calls.length;
+
+      appMessage({ id: "msg-during-compaction", text: "while you compact", images: IMAGES });
+      await tick();
+
+      // Accepted now (the app's bubble is confirmed, nothing times out) …
+      expect(framesSince(mark).find((f) => f.type === "user_message")).toMatchObject({
+        id: "msg-during-compaction",
+        images: IMAGES,
+      });
+      // … but NOT handed to an SDK that would drop it without telling us.
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(ext.heldUserMessages.map((h) => h.id)).toEqual(["msg-during-compaction"]);
+
+      // The compaction ends: the poll sees the SDK idle and hands it over once.
+      _sdkProbe(() => "idle");
+      await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      expect(sendUserMessage).toHaveBeenCalledWith(content("while you compact"), { deliverAs: "steer" });
+      expect(_getCurrentTurnIdForTest()).toBe("msg-during-compaction");
+      expect(ext.heldUserMessages).toEqual([]);
+      // Echoed exactly once: at acceptance.
+      expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+    });
+
+    test("R4: messages held through a compaction keep their order", async () => {
+      const { sendUserMessage } = await paired();
+      _sdkProbe(() => "compacting");
+
+      appMessage({ id: "held-1", text: "first" });
+      appMessage({ id: "held-2", text: "second", images: IMAGES });
+      await tick();
+      expect(sendUserMessage).not.toHaveBeenCalled();
+
+      _sdkProbe(() => "idle");
+      await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+      expect(sendUserMessage.mock.calls.map((c) => c[0] as unknown)).toEqual([
+        "first",
+        content("second"),
+      ]);
+    });
+
+    test("R4: a queued follow-up is not dropped when its turn ends while the SDK compacts", async () => {
+      const { harness, sendUserMessage } = await paired();
+      await seedWorkingTurn(harness);
+      parkFollowUpWithImage();
+      await tick();
+
+      // The run is aborted for a manual compaction: agent_end/turn_end fire
+      // while the SDK already refuses prompts.
+      _sdkProbe(() => "compacting");
+      harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+      harness.handler("agent_end")({ type: "agent_end" });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(ext.pendingFollowUps).toHaveLength(1);
+
+      _sdkProbe(() => "idle");
+      await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      expect(sendUserMessage).toHaveBeenCalledWith(
+        content("then also look at this"),
+        { deliverAs: "followUp" },
+      );
+      expect(_getCurrentTurnIdForTest()).toBe("msg-followup-image");
+    });
+
+    test("R4: a held message waits while the SDK streams again and is then queued as steer", async () => {
+      // A follow-up turn started right after the compaction: the SDK is not
+      // idle, but it takes prompts again (queued by deliverAs).
+      const { sendUserMessage } = await paired();
+      _sdkProbe(() => "compacting");
+      appMessage({ id: "held-then-streaming", text: "still mine", images: IMAGES });
+      await tick();
+      expect(sendUserMessage).not.toHaveBeenCalled();
+
+      _sdkProbe(() => "streaming");
+      await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      expect(sendUserMessage).toHaveBeenCalledWith(content("still mine"), { deliverAs: "steer" });
+    });
+
+    test("R4: session_compact_failed publishes working=false so the room is not stuck working", async () => {
+      // `session_before_compact` brackets a compaction with working=true. A
+      // failed manual compaction on an idle session has no turn_end or
+      // agent_end to close the bracket, so the room stayed "working" for good:
+      // the app offered follow-ups to an idle Pi and parked them forever.
+      const { harness } = await paired();
+      const before = relayRef.current!.sendControl.mock.calls.length;
+
+      harness.handler("session_before_compact")({ type: "session_before_compact" });
+      await tick();
+      expect(ext.myRoomMeta?.working).toBe(true);
+
+      harness.handler("session_compact_failed")({
+        type: "session_compact_failed",
+        reason: "manual",
+        aborted: false,
+      });
+      await tick();
+
+      expect(ext.myRoomMeta?.working).toBe(false);
+      const updates = relayRef.current!.sendControl.mock.calls.slice(before)
+        .map((c) => c[0] as { type: string; meta?: { working?: boolean } })
+        .filter((f) => f.type === "room_meta_update" && f.meta?.working === false);
+      expect(updates).toHaveLength(1);
+    });
+
+    test("R4: a stop forgets held messages, so none is handed into a later session", async () => {
+      const { sendUserMessage } = await paired();
+      _sdkProbe(() => "compacting");
+      appMessage({ id: "held-then-stopped", text: "gone with the session", images: IMAGES });
+      await tick();
+      expect(ext.heldUserMessages).toHaveLength(1);
+
+      await _stopForTest(makeMockCtx());
+      expect(ext.heldUserMessages).toEqual([]);
+
+      _sdkProbe(() => "idle");
+      await new Promise<void>((r) => setTimeout(r, 60));
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
   });
 
   test("plan/127: followUp while working-but-no-turn-id (reconnect) is queued", async () => {
