@@ -762,7 +762,19 @@ class SyncService extends Service {
     // Plan/189 — the composer now shows this session's parked attachments,
     // and anything that only waited for a connection leaves if there is one.
     _emitPendingAttachments();
-    unawaited(_sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}));
+    _sendParkedWhenReady();
+  }
+
+  /// Plan/189 — the moments when parked attachments may have become sendable
+  /// without a trigger of their own: a session became active, or the relay
+  /// came back. What only waited for a connection leaves now. What waited for
+  /// the end of a turn leaves too when the room is idle: its turn may have
+  /// ended while another chat was active, and nothing fires for it later.
+  void _sendParkedWhenReady() {
+    unawaited(
+      _sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}),
+    );
+    if (!_roomIsBusy) _scheduleTurnEndSends();
   }
 
   /// Clears the in-memory streaming buffer + whole-turn working flag
@@ -1135,10 +1147,16 @@ class SyncService extends Service {
   }
 
   /// One parked attachment of the active session leaves, now.
-  Future<void> _sendParked(_AttachmentSend parked) async {
-    final list = _parkedAttachments[parked.sessionKey];
-    if (list == null) return;
-    list.removeWhere((s) => s.id == parked.id);
+  Future<void> _sendParked(_AttachmentSend snapshot) async {
+    // Callers hold a snapshot taken before an await: the user may have
+    // discarded the row since, and a second trigger (a reconnect flap, a retry
+    // tap) may already have it on the wire. Only a row that is parked right
+    // now leaves, and only once.
+    final list = _parkedAttachments[snapshot.sessionKey];
+    if (list == null || _attachmentSends.containsKey(snapshot.id)) return;
+    final index = list.indexWhere((s) => s.id == snapshot.id);
+    if (index < 0) return;
+    final parked = list.removeAt(index);
     _emitPendingAttachments();
     // The mode is decided again, now. A turn that ended while it waited
     // makes it a normal message. What an older extension refused as a
@@ -1647,9 +1665,7 @@ class SyncService extends Service {
   Future<void> _onlineActivated() async {
     // Plan/189 — the relay is back: what only waited for a connection leaves
     // now, without waiting for the history sync.
-    unawaited(
-      _sendParkedByItself(const {PendingAttachmentStatus.waitingForConnection}),
-    );
+    _sendParkedWhenReady();
     final peer = _conn.activePeer;
     if (peer != null && _activeEpk == null) {
       await activate(peer.remoteEpk, _conn.activeRoomId);

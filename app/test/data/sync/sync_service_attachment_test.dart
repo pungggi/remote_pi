@@ -28,12 +28,17 @@ class _FakeChannel implements IChannel, IControlLink {
   /// The next N `send` calls reject, like a channel that dies mid-teardown.
   int failNextSends = 0;
 
+  /// While set, `send` waits for it: a frame that is on its way out.
+  Completer<void>? holdSends;
+
   @override
   Stream<ServerMessage> get serverMessages => _ctrl.stream;
   @override
   Stream<ControlInbound> get controlFrames => _control.stream;
   @override
   Future<void> send(ClientMessage msg) async {
+    final hold = holdSends;
+    if (hold != null) await hold.future;
     if (failNextSends > 0) {
       failNextSends--;
       throw StateError('channel closing');
@@ -153,7 +158,7 @@ void main() {
     );
     await _settle();
     expect(
-      sync.pendingAttachments.single.status,
+      sync.pendingAttachments.singleWhere((a) => a.id == sent.id).status,
       PendingAttachmentStatus.queuedUntilTurnEnd,
     );
     return sent.id;
@@ -470,7 +475,8 @@ void main() {
       expect(s.sync.pendingAttachments, isEmpty);
 
       await s.sync.activate(s.epk, 'main');
-      await _settle();
+      // No settle: the room is idle by now, so the attachment is about to
+      // leave (M1); this test is about where it is kept, not when it leaves.
       expect(
         s.sync.pendingAttachments.single.status,
         PendingAttachmentStatus.queuedUntilTurnEnd,
@@ -478,6 +484,62 @@ void main() {
       s.conn.dispose();
       s.sync.dispose();
     });
+
+    test(
+      'M1: an attachment queued for a turn that ended while another chat was active leaves when the user comes back',
+      () async {
+        final s = await setup();
+        await seedWorkingTurn(s.ch);
+        final id = await parkUntilTurnEnd(s.ch, s.sync);
+
+        // The user opens another chat. The turn ends there, unseen: the
+        // AgentDone belongs to the chat that is no longer active.
+        await s.sync.activate('epk_189_elsewhere_${++_counter}', 'main');
+        await _settle();
+        await Future<void>.delayed(_turnEndDelay * 2);
+        expect(userMessages(s.ch), hasLength(1), reason: 'not sent from afar');
+
+        await s.sync.activate(s.epk, 'main');
+        await Future<void>.delayed(_turnEndDelay);
+        await _settle();
+
+        expect(userMessages(s.ch).map((m) => m.id), [id, id]);
+        expect(userMessages(s.ch).last.streamingBehavior, isNull);
+        expect(s.sync.pendingAttachments, isEmpty);
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
+
+    test(
+      'M5: an attachment the user discards while a batch is being sent does not leave',
+      () async {
+        final s = await setup();
+        await seedWorkingTurn(s.ch);
+        final first = await parkUntilTurnEnd(s.ch, s.sync, text: 'first');
+        final second = await parkUntilTurnEnd(s.ch, s.sync, text: 'second');
+        expect(s.sync.pendingAttachments.map((a) => a.id), [first, second]);
+
+        // The turn ends; the first one is on its way out when the user
+        // discards the second.
+        s.ch.holdSends = Completer<void>();
+        s.ch.push(AgentDone(inReplyTo: 'u1'));
+        await Future<void>.delayed(_turnEndDelay);
+        await _settle();
+        await s.sync.discardPendingAttachment(second);
+        final release = s.ch.holdSends!;
+        s.ch.holdSends = null;
+        release.complete();
+        await _settle();
+
+        final ids = userMessages(s.ch).map((m) => m.id).toList();
+        expect(ids.where((i) => i == second), hasLength(1), reason: 'only the first attempt');
+        expect(ids.where((i) => i == first), hasLength(2));
+        expect(s.sync.pendingAttachments, isEmpty);
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
 
     test('R4: discarding a parked attachment is final', () async {
       final s = await setup();
