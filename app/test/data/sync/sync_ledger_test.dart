@@ -56,6 +56,23 @@ const _epoch = 1111;
 Future<void> _settle() =>
     Future<void>.delayed(const Duration(milliseconds: 30));
 
+/// Plan/189 review, item 13: waits until [ready] holds (10 ms steps, 5 s
+/// limit). A stamped frame waits for the ledger to be ready (the end of the
+/// session load, Hive I/O) and for the streaming flush timer. A fixed 30 ms
+/// ended before both on a loaded runner.
+Future<void> _until(
+  bool Function() ready, [
+  Duration limit = const Duration(seconds: 5),
+]) async {
+  final deadline = DateTime.now().add(limit);
+  while (!ready()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException('condition not reached within $limit');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
 /// A stamped broadcast frame (what the plan/145 pi-extension emits).
 AgentChunk stampedChunk(int seq, String delta, {int epoch = _epoch}) =>
     AgentChunk(inReplyTo: 't1', delta: delta)
@@ -177,6 +194,11 @@ void main() {
       final s = await setup();
       s.ch.push(stampedChunk(1, 'a'));
       s.ch.push(stampedChunk(2, 'b'));
+      // Plan/189 review, item 13: the setup's 30 ms is not always the end
+      // of the session load either. Then these two frames wait in the
+      // pre-ledger queue until it is, and the flush timer adds its own
+      // cadence. Wait for what is asserted.
+      await _until(() => s.sync.streaming?.buffer == 'ab');
       await _settle();
       expect(s.sync.streaming?.buffer, 'ab');
       expect(s.sync.ledgerContig, 2);
