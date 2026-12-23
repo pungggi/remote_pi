@@ -301,7 +301,7 @@ cleared (see step 5):
 | Check | Result |
 |---|---|
 | `npm run typecheck` | clean |
-| `npm test` (vitest, 129 files) | 2155 passed, 35 skipped, 3 timed out at 5 s |
+| `npm test` (vitest, 129 files) | 2156 passed, 34 skipped, 3 timed out at 5 s |
 | `entry_lazy`, `supervisor`, `e2e` in isolation | 119 passed, 0 failed |
 | `flutter analyze` | 4 infos, all in files this plan does not touch |
 | `flutter test` | 1473 passed |
