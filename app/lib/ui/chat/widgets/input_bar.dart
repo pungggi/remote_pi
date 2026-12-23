@@ -1288,19 +1288,46 @@ class _PendingAttachmentRow extends StatelessWidget {
 
 /// Plan/189 — the first image of a parked attachment, from its base64 form.
 /// Bytes the decoder cannot read show the plain image glyph instead.
-class _ParkedThumbnail extends StatelessWidget {
+///
+/// The form is decoded once per image and kept (L1). The composer rebuilds
+/// on every keystroke and every streamed chunk, and a phone image is 150 to
+/// 400 KB of base64: decoding it on each build showed on long turns.
+class _ParkedThumbnail extends StatefulWidget {
   const _ParkedThumbnail({required this.image});
 
   final MessageImage image;
 
   @override
-  Widget build(BuildContext context) {
-    Uint8List? bytes;
+  State<_ParkedThumbnail> createState() => _ParkedThumbnailState();
+}
+
+class _ParkedThumbnailState extends State<_ParkedThumbnail> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _bytes = _decode(widget.image);
+  }
+
+  @override
+  void didUpdateWidget(_ParkedThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A re-park is a new value with, usually, the same image.
+    if (widget.image != oldWidget.image) _bytes = _decode(widget.image);
+  }
+
+  static Uint8List? _decode(MessageImage image) {
     try {
-      bytes = base64Decode(image.data);
+      return base64Decode(image.data);
     } on FormatException {
-      bytes = null;
+      return null;
     }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _bytes;
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: SizedBox(
