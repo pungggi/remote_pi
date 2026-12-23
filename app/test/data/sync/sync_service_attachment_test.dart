@@ -684,10 +684,15 @@ void main() {
           reason: 'not delivered: it stays until the user decides',
         );
         await after.sync.retryPendingAttachment(ids.first);
-        await _settle();
         final sent = userMessages(after.ch).single;
         expect(sent.id, ids.first);
         expect(sent.images, hasLength(2));
+        // The Pi's echo confirms it. It comes at once: this file's short
+        // no-echo window (60 ms) parked the send again when the 30 ms sleep
+        // before this check ran long on a loaded runner (plan/189 review,
+        // item 13).
+        after.ch.push(UserInput(id: ids.first, text: 'two pages'));
+        await _settle();
         expect(after.sync.pendingAttachments.map((a) => a.id), [ids[1]]);
         after.conn.dispose();
         after.sync.dispose();
