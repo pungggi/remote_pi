@@ -4109,7 +4109,56 @@ describe("multi-channel broadcast (W2D)", () => {
         expect(sendUserMessage).toHaveBeenCalledTimes(2);
       });
 
+      test("F3: a Stop inside an attachment's handoff returns that attachment, and nothing wakes after the abort", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "mid-handoff", text: "wait for it", images: IMAGES });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+        const mark = relayRef.current!.send.mock.calls.length;
 
+        // The SDK is ready and a new message starts the flush. The Stop comes
+        // in the same tick, while the attachment's preview is awaited.
+        _sdkProbe(() => "idle");
+        Object.assign(ext.lastEventCtx as object, { abort: vi.fn() });
+        appMessage({ id: "behind-it", text: "me too" });
+        cancelFrom("cancel-f3");
+        await tick();
+
+        expect(framesSince(mark).filter((f) => f.type === "queued_returned")).toMatchObject([{
+          items: [
+            { id: "mid-handoff", images: IMAGES },
+            { id: "behind-it", text: "me too" },
+          ],
+        }]);
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      });
+
+      test("F3: the same for a held model override: the Stop returns it and nothing is switched or woken", async () => {
+        const { sendUserMessage } = await paired();
+        const setModel = vi.fn(async () => true);
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined, setModel });
+        overrideCtx();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "mid-switch", text: "on the other model", model: OVERRIDE });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        _sdkProbe(() => "idle");
+        overrideCtx();
+        Object.assign(ext.lastEventCtx as object, { abort: vi.fn() });
+        appMessage({ id: "behind-the-switch", text: "me too" });
+        cancelFrom("cancel-f3b");
+        await tick();
+        await tick();
+
+        expect(framesSince(mark).filter((f) => f.type === "queued_returned")).toMatchObject([{
+          items: [{ id: "mid-switch" }, { id: "behind-the-switch", text: "me too" }],
+        }]);
+        expect(setModel).not.toHaveBeenCalled();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      });
     });
 
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {

@@ -1380,11 +1380,16 @@ function _broadcastUserMessage(msg: ClientUserMessage, forceSteer: boolean): voi
   });
 }
 
+/** Review F3 — hands a held message over to its wake, once. `peek` asks
+ *  whether it is still waiting (a Stop takes it out of the hold). */
+type MessageTake = (() => boolean) & { peek: () => boolean };
+
 async function _deliverImageUserMessage(
   sender: PlainPeerChannel | null,
   msg: ClientUserMessage,
   shouldSteer: boolean,
   echo = true,
+  take?: MessageTake,
 ): Promise<void> {
   const previewDelivery: ReceivedImagePreviewDelivery =
     shouldSteer || ext.currentTurnId !== null || ext.myRoomMeta?.working === true
@@ -1406,6 +1411,9 @@ async function _deliverImageUserMessage(
     });
   }
 
+  // Review F3 — a Stop inside that await returned this message to the app.
+  // It does not wake the agent after the abort.
+  if (take && !take()) return;
   const previousTurnId = ext.currentTurnId;
   const seededTurnId = !shouldSteer || ext.currentTurnId === null;
   if (seededTurnId) ext.currentTurnId = msg.id;
@@ -1648,13 +1656,16 @@ function _retryRefusedHandOffs(): void {
 }
 
 /** Plan/189 (M4) — hand the held messages to the SDK in their order, one at
- *  a time, then run the queue drains. Each one is taken off the hold right
- *  before its handoff, so a Stop meanwhile returns the others and not this
- *  one (M2). */
+ *  a time, then run the queue drains.
+ *
+ *  Review F3 — a message stays in the hold until its wake takes it, in one
+ *  step. Inside an await before that (an attachment's preview, a model
+ *  switch) a Stop returns it with the others, and it does not wake the agent
+ *  after the abort. */
 async function _flushHeldUserMessages(): Promise<void> {
   while (ext.heldUserMessages.length > 0) {
     if (!_sdkAcceptsPrompts()) return;
-    const item = ext.heldUserMessages.shift();
+    const item = ext.heldUserMessages[0];
     if (!item) return;
     const images = item.images && item.images.length > 0 ? { images: item.images } : {};
     const msg: ClientUserMessage = {
@@ -1664,13 +1675,26 @@ async function _flushHeldUserMessages(): Promise<void> {
       ...images,
       ...(item.model ? { model: item.model } : {}),
     };
+    // `take` hands the message over (once); `take.peek` only asks whether a
+    // Stop took it in the meantime.
+    let taken = false;
+    const take = Object.assign(
+      (): boolean => {
+        if (taken) return true;
+        if (ext.heldUserMessages[0] !== item) return false;
+        ext.heldUserMessages.shift();
+        taken = true;
+        return true;
+      },
+      { peek: (): boolean => taken || ext.heldUserMessages[0] === item },
+    );
     // Plan/189 (M4a) — decided now, not when the message was held: a turn
     // may have started meanwhile. That turn keeps its id. The message is
     // steered into it, or queued behind it when the phone asked for a
     // follow-up.
     const busy = _isBusyForQueueDrain();
     if (item.followUp && busy) {
-      ext.pendingFollowUps.push({ id: item.id, text: item.text, ...images });
+      if (take()) ext.pendingFollowUps.push({ id: item.id, text: item.text, ...images });
       continue;
     }
     const shouldSteer = item.shouldSteer || busy;
@@ -1678,9 +1702,9 @@ async function _flushHeldUserMessages(): Promise<void> {
       // A one-shot model switch is async and starts a turn of its own, so
       // the rest waits until it has handed its message over. It is skipped
       // in a running turn, where the model is ignored for any message.
-      await _sendWithModelOverride(null, msg, false);
-      // The SDK refused again meanwhile and the message was held once more:
-      // back to the head, where it was.
+      await _sendWithModelOverride(null, msg, false, take);
+      // The SDK refused again and the message was held once more, without
+      // its model: that copy sits at the end. Back to the head, where it was.
       const again = ext.heldUserMessages.findIndex((held) => held.id === item.id);
       if (again > 0) {
         const [reheld] = ext.heldUserMessages.splice(again, 1);
@@ -1688,29 +1712,19 @@ async function _flushHeldUserMessages(): Promise<void> {
       }
       continue;
     }
-    await _handOffHeldUserMessage(msg, shouldSteer);
+    if (msg.images && msg.images.length > 0) {
+      try {
+        await _deliverImageUserMessage(null, msg, shouldSteer, false, take);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
+      }
+      continue;
+    }
+    if (take()) _handOffUserMessage(null, msg, shouldSteer, false);
   }
   _maybeDrainQueuedItem();
   _maybeDrainFollowUp();
-}
-
-/** Plan/189 (M4b) — hand ONE held message to the SDK, resolved once it is
- *  handed over: at once for text, after its preview for an attachment. The
- *  flush awaits it, so an attachment is not overtaken by the text behind it. */
-async function _handOffHeldUserMessage(
-  msg: ClientUserMessage,
-  shouldSteer: boolean,
-): Promise<void> {
-  if (!msg.images || msg.images.length === 0) {
-    _handOffUserMessage(null, msg, shouldSteer, false);
-    return;
-  }
-  try {
-    await _deliverImageUserMessage(null, msg, shouldSteer, false);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    console.error(`[remote-pi] failed delivering image message id=${msg.id}: ${detail}`);
-  }
 }
 
 // ── Cross-PC mesh wiring (plan/25 Wave B/C) ───────────────────────────────────
@@ -6103,6 +6117,7 @@ async function _sendWithModelOverride(
   sender: PlainPeerChannel | null,
   msg: ClientUserMessage,
   echo = true,
+  take?: MessageTake,
 ): Promise<void> {
   const override = msg.model;
   // Review F2 — a refusal here means nothing runs: the id must not swallow
@@ -6141,6 +6156,9 @@ async function _sendWithModelOverride(
     });
     return;
   }
+  // Review F3 — a Stop inside the awaits above returned this message: the
+  // model is not switched for it.
+  if (take && !take.peek()) return;
   const orig = ctx?.getModel?.();
   let ok: boolean;
   try {
@@ -6168,12 +6186,16 @@ async function _sendWithModelOverride(
   // Plan/189 — the SDK may have started compacting while the registry and the
   // model switch were awaited. The model stays switched (it reverts at the
   // turn's end); the message waits for the SDK like every other send.
+  // Review F3 — a Stop inside the awaits above returned this message.
+  if (take && !take()) return;
   if (!_sdkAcceptsPrompts()) {
     _holdUserMessage({ ...msg, model: undefined }, false, echo);
     return;
   }
   // Inject the message, starting a new turn (this path is only reached when
   // !shouldSteer — overrides during a running turn are ignored upstream).
+  // Review F3 — taken here, in one step with the wake.
+  if (take && !take()) return;
   const previousTurnId = ext.currentTurnId;
   ext.currentTurnId = msg.id;
   const wake = _wakeAgent(
