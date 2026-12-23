@@ -265,6 +265,11 @@ class SyncService extends Service {
   /// attachment was queued for.
   static const String _turnStoppedDetail = 'The turn was stopped.';
 
+  /// Plan/189 — the reason shown for an attachment the Pi took back when the
+  /// user stopped: it was queued behind the turn and never started.
+  static const String _stoppedBeforeRunDetail =
+      'Stopped before it ran. Send it again when you are ready.';
+
   // ── Plan/145 — delivery ledger (active room) ─────────────────────────────
   //
   // The pi-extension stamps every owner-bound broadcast frame with
@@ -1168,6 +1173,38 @@ class SyncService extends Service {
     await _sendAttachment(parked, behavior);
   }
 
+  /// Plan/189 — the Pi's Stop took back what it had echoed as queued. None of
+  /// it ran, so none of it stays in the transcript as if sent: an attachment
+  /// goes back to the composer whole, text that did not run goes.
+  void _onQueuedReturned(List<QueuedReturnedItem> items) {
+    final epk = _activeEpk;
+    if (epk == null) return;
+    final room = _activeRoomId;
+    for (final item in items) {
+      _pendingSendTimers.remove(item.messageId)?.cancel();
+      _attachmentSends.remove(item.messageId);
+      // ignore: discarded_futures
+      _reapPendingRow(item.messageId, parkAttachmentRow: false);
+      if (item.images.isEmpty) continue;
+      _park(
+        _AttachmentSend(
+          epk: epk,
+          room: room,
+          id: item.messageId,
+          text: item.text,
+          images: [
+            for (final image in item.images)
+              MessageImage(data: image.data, mime: image.mime),
+          ],
+          behavior: UserMessageStreamingBehavior.followUp,
+          status: null,
+        ),
+        PendingAttachmentStatus.notDelivered,
+        detail: _stoppedBeforeRunDetail,
+      );
+    }
+  }
+
   /// Plan/189 — the user stopped the turn. What was queued for after it is
   /// not sent behind the user's back: like the TUI, which returns queued
   /// messages to its editor on Escape, the attachment stays in the composer
@@ -1905,6 +1942,9 @@ class SyncService extends Service {
 
       case SteerConsumed(:final id):
         _clearSteeringLabel(id);
+
+      case QueuedReturned(:final items):
+        _onQueuedReturned(items);
 
       case UserInput(
         :final id,

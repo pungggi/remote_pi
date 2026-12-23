@@ -541,6 +541,70 @@ void main() {
       },
     );
 
+    test(
+      'M2: a Stop that takes back an echoed follow-up puts its attachment back in the composer and removes the text one',
+      () async {
+        final s = await setup();
+        await seedWorkingTurn(s.ch);
+        await s.sync.sendMessage(
+          'look at this later',
+          images: const [_image],
+          streamingBehavior: UserMessageStreamingBehavior.followUp,
+        );
+        await s.sync.sendMessage(
+          'and say hi',
+          streamingBehavior: UserMessageStreamingBehavior.followUp,
+        );
+        await _settle();
+        final sent = userMessages(s.ch);
+        final withImage = sent[0].id;
+        final textOnly = sent[1].id;
+        // The Pi echoed both as queued: the bubbles are confirmed.
+        s.ch.push(UserInput(id: withImage, text: 'look at this later'));
+        s.ch.push(UserInput(id: textOnly, text: 'and say hi'));
+        await _settle();
+        expect(messages(s.epk).map((r) => r.id), containsAll([withImage, textOnly]));
+
+        // The user stops. The Pi sends the frame as the extension builds it.
+        s.ch.push(
+          ServerMessage.fromJson({
+            'type': 'queued_returned',
+            'reason': 'stopped',
+            'items': [
+              {
+                'id': withImage,
+                'text': 'look at this later',
+                'images': [
+                  {'data': _image.data, 'mime': _image.mime},
+                ],
+              },
+              {'id': textOnly, 'text': 'and say hi'},
+            ],
+          }),
+        );
+        await _settle();
+
+        // Neither runs and neither stays in the transcript as if sent.
+        expect(messages(s.epk).map((r) => r.id), isNot(contains(withImage)));
+        expect(messages(s.epk).map((r) => r.id), isNot(contains(textOnly)));
+        // The attachment is back, whole, with the reason; the text is gone.
+        final parked = s.sync.pendingAttachments.single;
+        expect(parked.id, withImage);
+        expect(parked.text, 'look at this later');
+        expect(parked.images, const [_image]);
+        expect(parked.status, PendingAttachmentStatus.notDelivered);
+        expect(parked.detail, contains('Stopped'));
+        expect(userMessages(s.ch), hasLength(2), reason: 'nothing was re-sent');
+
+        // The user decides: one tap sends it again under its own id.
+        await s.sync.retryPendingAttachment(withImage);
+        await _settle();
+        expect(userMessages(s.ch).last.id, withImage);
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
+
     test('R4: discarding a parked attachment is final', () async {
       final s = await setup();
       await s.sync.sendMessage('changed my mind', images: const [_image]);
