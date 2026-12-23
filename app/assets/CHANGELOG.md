@@ -28,6 +28,21 @@ For the canonical protocol specification, see [PROTOCOL.md](PROTOCOL.md).
     image needs remote-pi with plan/189. With an older one it is sent as the
     first message after the turn instead.
 
+### Fixed
+
+- **Answer the Pi's own questions from the phone (plan/190)**. A yes/no
+  question that another Pi extension asks (for example "Save downloaded
+  video?") could not be answered here. It opened only in the terminal, and
+  the session waited.
+  - **Now**: the question arrives as a card with `No` and `Yes`. The close
+    button still cancels it. Either side can answer: an answer at the
+    terminal closes the card.
+  - **Lists and text prompts**: a choice list or a text prompt from another
+    extension opens as a card too. A multi-line prompt starts with its
+    existing text, so it can be edited instead of retyped.
+  - **Needs a remote-pi release with plan/190 on the computer.** With an
+    older extension nothing changes, and `ask_user` cards work as before.
+
 ## [1.6.8] - 2026-12-22
 
 ### Added

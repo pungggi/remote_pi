@@ -35,6 +35,7 @@ import type { MeshTopologySnapshot } from "./mesh/siblings.js";
 import type { AcquiredLock } from "./session/cwd_lock.js";
 import type { FileIndex } from "./session/file_index.js";
 import type { ExtensionUiBridge } from "./extension_ui_bridge.js";
+import type { UiMirror } from "./extension_ui_mirror.js";
 import { MeshDeliveryRegistry } from "./session/mesh_delivery.js";
 import { DelegationTracker } from "./session/delegations.js";
 import { SeenReceipts } from "./session/receipts.js";
@@ -228,6 +229,9 @@ export interface ExtensionState {
    * falling edge can't clear a still-open prompt from the other source. */
   waitingSdkInput: boolean;
   waitingBridgeFlow: boolean;
+  /** Plan/190 — grace period (ms) before a dialog nobody can see (headless,
+   *  no app attached) is answered with its cancel value. 0 disables it. */
+  uiMirrorUnattendedMs: number;
 
   // Plan/145 — delivery ledger. `roomSeq` is the seq of the last stamped
   // broadcast (0 = none yet); `roomJournal` is a bounded ring of the most
@@ -321,6 +325,10 @@ export interface ExtensionState {
   // pi api + bridges
   pi: ExtensionAPI | null;
   extensionUiBridge: ExtensionUiBridge | null;
+  /** Plan/190 — mirrors every blocking ctx.ui dialog (select / confirm /
+   *  input / editor) of every extension to the paired app. Null until a
+   *  dialog-capable `ctx.ui` was seen (session_start / agent_start). */
+  uiMirror: UiMirror | null;
   stopAutoListener: (() => void) | null;
 
   // identity / self-revoke
@@ -360,6 +368,7 @@ export const ext: ExtensionState = {
   initialConnectRetryTimer: null,
   initialConnectRetryAttempt: 0,
   presenceResubscribeMs: 10_000,
+  uiMirrorUnattendedMs: 10 * 60 * 1000,
   relayLifecycleGeneration: 0,
   rootLifecycleGeneration: 0,
   cmdRootInFlight: null,
@@ -436,6 +445,7 @@ export const ext: ExtensionState = {
   // pi api + bridges
   pi: null,
   extensionUiBridge: null,
+  uiMirror: null,
   stopAutoListener: null,
 
   // identity / self-revoke
@@ -468,6 +478,9 @@ export const ext: ExtensionState = {
  * see the reset.
  */
 export function resetExtensionState(): void {
+  // Plan/190 — the old mirror's prompts and timers belong to the state being
+  // reset. Its wrappers stay on ctx.ui and pass dialogs through from here on.
+  ext.uiMirror?.dispose();
   // Invalidate queued delivery callbacks before resetting their generations.
   ext.meshDelivery.disposeAll();
   // A reset must not orphan live timers: nulling the field without
@@ -507,6 +520,7 @@ export function resetExtensionState(): void {
     // Preserved across resets (was a module-level let before plan/143): tests
     // shrink it via _setPresenceResubscribeMsForTest and expect it to stick.
     presenceResubscribeMs: ext.presenceResubscribeMs,
+    uiMirrorUnattendedMs: ext.uiMirrorUnattendedMs,
     relayLifecycleGeneration: 0,
     rootLifecycleGeneration: 0,
     cmdRootInFlight: null,
@@ -574,6 +588,7 @@ export function resetExtensionState(): void {
     messageOrigins: createOriginState(),
     pi: null,
     extensionUiBridge: null,
+    uiMirror: null,
     stopAutoListener: null,
     cachedEd25519: null,
     selfRevoke: null,

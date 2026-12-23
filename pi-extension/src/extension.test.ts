@@ -236,6 +236,8 @@ const {
   _deliverMeshMessageToAgentForTest,
   _activateMeshDeliveryOwnerForTest,
   _disposeActiveMeshDeliveryOwnerForTest,
+  _setUiMirrorUnattendedMsForTest,
+  _uiMirrorPendingForTest,
 } = await import("./main.js");
 const {
   default: extension,
@@ -9971,5 +9973,518 @@ describe("tool surface wiring (session_start)", () => {
     await h.start();
     expect(h.exposureOf("list_models")).toBe("direct");
     expect(h.exposureOf("model_set")).toBe("direct");
+  });
+});
+
+// ── Plan/190 — interactive Pi dialogs reach the remote client ────────────────
+//
+// The harness below is a faithful replica of how Pi hands dialogs to
+// extensions (@earendil-works/pi-coding-agent 1.11.0,
+// dist/core/extensions/runner.js): `wrapUIPromptContext` (:366-374) builds ONE
+// object that every extension sees as `ctx.ui`, and `withUIPrompt`
+// (:376-401) emits `ui_prompt_start` / `ui_prompt_end` from a microtask with
+// `kind` + `title` only. The mode's own dialogs sit behind it: the TUI closes
+// on `opts.signal` (interactive-mode.js:2337-2390), the RPC adapter waits for
+// an `extension_ui_response` that the Piper supervisor never sends.
+
+type FakeDialogWaiter = { kind: string; answer: (value: unknown) => void };
+
+function fakePiHost(
+  h: ReturnType<typeof captureEventHarness>,
+  mode: "tui" | "rpc",
+): {
+  ctx: Record<string, unknown>;
+  ui: Record<string, (...args: unknown[]) => unknown> & { notify: () => void };
+  calls: Array<{ kind: string; args: unknown[] }>[];
+  /** The dialogs the desktop user can still answer, oldest first. */
+  waiting: FakeDialogWaiter[];
+  /** The signal each mode dialog received, in opening order. */
+  signals: Array<AbortSignal | undefined>;
+} {
+  const calls: Array<{ kind: string; args: unknown[] }> = [];
+  const waiting: FakeDialogWaiter[] = [];
+  const signals: Array<AbortSignal | undefined> = [];
+  const ctx: Record<string, unknown> = {
+    mode,
+    hasUI: true,
+    cwd: "/tmp/remote-pi-190",
+    isIdle: () => true,
+    abort: () => undefined,
+  };
+  const emit = (event: AnyEvent) => {
+    void h.handler(event.type)(event, ctx);
+  };
+  let depth = 0;
+  let active: { kind: string; title?: string } | undefined;
+  const withPrompt = <T>(kind: string, title: string | undefined, run: () => Promise<T>): Promise<T> => {
+    const outer = depth++ === 0;
+    if (outer) {
+      active = { kind, title };
+      queueMicrotask(() => emit({ type: "ui_prompt_start", reason: "ui_prompt", kind, ...(title ? { title } : {}) }));
+    }
+    const finish = () => {
+      if (--depth > 0) return;
+      depth = 0;
+      const prompt = active ?? { kind, title };
+      active = undefined;
+      queueMicrotask(() => emit({
+        type: "ui_prompt_end", reason: "ui_prompt", kind: prompt.kind,
+        ...(prompt.title ? { title: prompt.title } : {}),
+      }));
+    };
+    try {
+      return run().finally(finish);
+    } catch (err) {
+      finish();
+      throw err;
+    }
+  };
+  /** The mode's own dialog. An abort signal closes it with `cancelValue`
+   *  (TUI + RPC alike). In TUI mode a human can answer through `waiting`;
+   *  in RPC mode nobody ever does. */
+  const localDialog = <T>(kind: string, cancelValue: T, opts?: { signal?: AbortSignal }): Promise<T> =>
+    new Promise<T>((resolve) => {
+      if (opts?.signal?.aborted) {
+        resolve(cancelValue);
+        return;
+      }
+      const waiter: FakeDialogWaiter = {
+        kind,
+        answer: (value) => {
+          settle(value);
+        },
+      };
+      const settle = (value: T): void => {
+        opts?.signal?.removeEventListener("abort", onAbort);
+        const index = waiting.indexOf(waiter);
+        if (index >= 0) waiting.splice(index, 1);
+        resolve(value);
+      };
+      const onAbort = () => settle(cancelValue);
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      signals.push(opts?.signal);
+      waiting.push(waiter);
+    });
+  const local = {
+    select: (title: string, _options: string[], opts?: { signal?: AbortSignal }) => localDialog<string | undefined>("select", undefined, opts),
+    confirm: (_title: string, _message: string, opts?: { signal?: AbortSignal }) => localDialog<boolean>("confirm", false, opts),
+    input: (_title: string, _placeholder?: string, opts?: { signal?: AbortSignal }) => localDialog<string | undefined>("input", undefined, opts),
+    editor: () => localDialog<string | undefined>("editor", undefined),
+    notify: () => undefined,
+  };
+  const wrap = (kind: string, title: (args: unknown[]) => string | undefined, run: (args: unknown[]) => Promise<unknown>) =>
+    (...args: unknown[]) => {
+      calls.push({ kind, args });
+      return withPrompt(kind, title(args), () => run(args));
+    };
+  const ui = {
+    ...local,
+    select: wrap("select", (a) => a[0] as string, (a) => local.select(a[0] as string, a[1] as string[], a[2] as { signal?: AbortSignal } | undefined)),
+    confirm: wrap("confirm", (a) => a[0] as string, (a) => local.confirm(a[0] as string, a[1] as string, a[2] as { signal?: AbortSignal } | undefined)),
+    input: wrap("input", (a) => a[0] as string, (a) => local.input(a[0] as string, a[1] as string | undefined, a[2] as { signal?: AbortSignal } | undefined)),
+    editor: wrap("editor", (a) => a[0] as string, (a) => local.editor()),
+    custom: wrap("custom", () => undefined, () => localDialog<undefined>("custom", undefined)),
+  };
+  ctx.ui = ui;
+  return { ctx, ui, calls, waiting, signals };
+}
+
+/** Frames the Pi sent to one owner after `from`, decoded. */
+function ownerFramesAfter(peer: string, from: number): Array<{ peer: string; inner: { type: string; [k: string]: unknown } }> {
+  return relayRef.current!.send.mock.calls.slice(from)
+    .map((c) => c[0] as string)
+    .map(decodeSentCt)
+    .filter((d) => d.peer === peer);
+}
+
+const flushMicrotasks = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+describe("plan/190: interactive Pi dialogs reach the remote client", () => {
+  const APP_PEER_ID = "owner190__12345678";
+
+  beforeEach(async () => {
+    _resetInnerSigStateForTest();
+    vi.clearAllMocks();
+    _knownPeers.length = 0;
+    _addedPeers.length = 0;
+    _removedPeers.length = 0;
+    _consumeCalls.length = 0;
+    _tokenStatus = "ok";
+    relayRef.current = null;
+    relayInstances.length = 0;
+    _defaultConnectImpl = async () => undefined;
+    const qr = await import("./pairing/qr.js");
+    (qr.qrSession.consumeToken as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      (token: string) => { _consumeCalls.push(token); return _tokenStatus; },
+    );
+    const stop = captureHandler("remote-pi stop");
+    await stop("", makeMockCtx());
+  });
+
+  /** Bring up the session of the photo: relay on, one owner attached, the
+   *  harness `pi` bound so `ctx.ui` is the runner-wrapped object. */
+  async function pairedSession(mode: "tui" | "rpc"): Promise<ReturnType<typeof fakePiHost>> {
+    const h = captureEventHarness();
+    const host = fakePiHost(h, mode);
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+    return host;
+  }
+
+  /** Frames the Pi sent to the owner since `from`, decoded. */
+  const ownerFrames = (from: number) => ownerFramesAfter(APP_PEER_ID, from);
+
+  /** The one interactive request the owner received since `from`. */
+  const requestSent = (from: number, method: string) =>
+    ownerFrames(from).find((d) => d.inner.type === "extension_ui_request" && d.inner["method"] === method)!.inner;
+
+  /** The app answers over the real relay path. */
+  const appAnswers = (response: Record<string, unknown>) =>
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, { type: "extension_ui_response", ...response }));
+
+  const waitingFlag = () => _getRoomMetaForTest()?.waiting_for_input;
+
+  test("plan/190 photo path: a foreign ctx.ui.confirm in before_agent_start, after a compaction, reaches the paired app and its answer resolves the call", async () => {
+    const h = captureEventHarness();
+    const host = fakePiHost(h, "tui");
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+
+    // The session of the photo: session start, compaction, then the turn.
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+    h.handler("session_before_compact")({ type: "session_before_compact" }, host.ctx);
+    h.handler("session_compact")(
+      { type: "session_compact", compactionEntry: { summary: "s", tokensBefore: 292_504 } },
+      host.ctx,
+    );
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    // pi-multimodal-proxy extensions/vision-proxy.ts:3443, inside its
+    // before_agent_start handler (:3202).
+    const answer = host.ui.confirm(
+      "Save downloaded video?",
+      '"Mistral 5 Nano is HERE and It Runs on Your 12GB+ GPUs"\n\n22.2 MB — save to your Downloads folder?',
+    ) as Promise<boolean>;
+    await flushMicrotasks();
+
+    const requests = ownerFramesAfter(APP_PEER_ID, sendsBefore)
+      .filter((d) => d.inner.type === "extension_ui_request" && d.inner["method"] !== "notify");
+    expect(requests).toHaveLength(1);
+    const request = requests[0]!.inner;
+    expect(request).toMatchObject({
+      type: "extension_ui_request",
+      id: expect.stringMatching(/^rpui-/),
+      method: "confirm",
+      title: "Save downloaded video?",
+      message: '"Mistral 5 Nano is HERE and It Runs on Your 12GB+ GPUs"\n\n22.2 MB — save to your Downloads folder?',
+    });
+    // Plan/145: like every owner-bound broadcast, the frame carries the
+    // delivery-ledger stamp, so a phone that loses it can ask for a replay.
+    expect(typeof request["seq"]).toBe("number");
+    expect("ask" in request).toBe(false);
+
+    // The phone answers No.
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "extension_ui_response", id: request["id"] as string, confirmed: false,
+    }));
+    await expect(answer).resolves.toBe(false);
+
+    // The desktop dialog is closed through its own signal and the phone
+    // sheet gets its terminal notify.
+    expect(host.waiting).toHaveLength(0);
+    const dismiss = ownerFramesAfter(APP_PEER_ID, sendsBefore)
+      .filter((d) => d.inner.type === "extension_ui_request" && d.inner["method"] === "notify");
+    expect(dismiss.some((d) => d.inner["id"] === request["id"])).toBe(true);
+    expect(_getRoomMetaForTest()?.waiting_for_input).toBe(false);
+  });
+
+  test("plan/190 R2 terminal: the desktop answer wins and dismisses the sheet on the phone", async () => {
+    const host = await pairedSession("tui");
+    const before = relayRef.current!.send.mock.calls.length;
+    const answer = host.ui.confirm("Save downloaded video?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    const { id } = requestSent(before, "confirm");
+
+    host.waiting[0]!.answer(false); // the desktop user picks No
+    await expect(answer).resolves.toBe(false);
+
+    const dismiss = ownerFrames(before).find(
+      (d) => d.inner.type === "extension_ui_request" && d.inner["method"] === "notify" && d.inner["id"] === id,
+    );
+    expect(dismiss).toBeDefined();
+    expect(_uiMirrorPendingForTest()).toEqual([]);
+    expect(waitingFlag()).toBe(false);
+  });
+
+  test("plan/190 R3 headless: a dialog with no terminal is answered from the app and the desktop side is closed", async () => {
+    const host = await pairedSession("rpc");
+    const before = relayRef.current!.send.mock.calls.length;
+    const answer = host.ui.confirm("Save downloaded video?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    const { id } = requestSent(before, "confirm");
+    expect(waitingFlag()).toBe(true);
+
+    appAnswers({ id, confirmed: true });
+    await expect(answer).resolves.toBe(true);
+
+    // The RPC dialog behind it was told to close (its pending map entry
+    // in Pi's rpc-mode is cleaned up by that abort).
+    expect(host.signals.at(-1)?.aborted).toBe(true);
+    await flushMicrotasks();
+    expect(waitingFlag()).toBe(false);
+  });
+
+  test("plan/190 R3 headless: an editor prompt, which has no signal to close, still releases the waiting flag", async () => {
+    const host = await pairedSession("rpc");
+    const before = relayRef.current!.send.mock.calls.length;
+    const answer = host.ui.editor("Notes", "draft") as Promise<string | undefined>;
+    await flushMicrotasks();
+    const { id } = requestSent(before, "editor");
+    expect(waitingFlag()).toBe(true);
+
+    appAnswers({ id, value: "revised" });
+    await expect(answer).resolves.toBe("revised");
+
+    // No ui_prompt_end will ever come for this one: the mirror itself
+    // releases the flag, so the phone does not show "waiting" forever.
+    expect(waitingFlag()).toBe(false);
+  });
+
+  test("plan/190 R1: a dialog that opened before the app attached is replayed on attach and answered from the phone", async () => {
+    const h = captureEventHarness();
+    const host = fakePiHost(h, "tui");
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+
+    // The agent asks while the app is closed: the desktop dialog opens.
+    const answer = host.ui.confirm("Save downloaded video?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    expect(_uiMirrorPendingForTest()).toEqual(["Save downloaded video?"]);
+    expect(host.waiting).toHaveLength(1);
+
+    // The app connects.
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+    let request: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      request = relayRef.current!.send.mock.calls
+        .map((c) => c[0] as string)
+        .map(decodeSentCt)
+        .find((d) => d.peer === APP_PEER_ID && d.inner.type === "extension_ui_request" && d.inner["method"] === "confirm")
+        ?.inner;
+      expect(request).toBeDefined();
+    }, { timeout: 2000 });
+    expect(request).toMatchObject({ title: "Save downloaded video?", message: "22.2 MB?" });
+
+    appAnswers({ id: request!["id"], confirmed: false });
+    await expect(answer).resolves.toBe(false);
+    // The desktop dialog that waited all along is closed.
+    expect(host.waiting).toHaveLength(0);
+  });
+
+  test("plan/190 R1: session_sync replays an open dialog to the asking owner", async () => {
+    const host = await pairedSession("tui");
+    void host.ui.select("Pick provider", ["zai", "anthropic"]);
+    await flushMicrotasks();
+
+    const before = relayRef.current!.send.mock.calls.length;
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, { type: "session_sync", id: "sync-190" }));
+    await vi.waitFor(() => {
+      expect(ownerFrames(before).some((d) => d.inner.type === "session_history")).toBe(true);
+    }, { timeout: 2000 });
+    expect(ownerFrames(before).find((d) => d.inner.type === "extension_ui_request" && d.inner["method"] === "select")?.inner)
+      .toMatchObject({ title: "Pick provider", options: ["zai", "anthropic"] });
+    void host.ui; // the dialog stays open for the desktop
+  });
+
+  test("plan/190 R4: a headless dialog nobody can see is cancelled after the grace period and the error is logged", async () => {
+    _setUiMirrorUnattendedMsForTest(40);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const host = await pairedSession("rpc");
+      // The only viewer leaves before the dialog opens.
+      relayRef.current!.emit("message", JSON.stringify({ type: "peer_offline", peer: APP_PEER_ID }));
+      await vi.waitFor(() => expect(_getActivePeerCountForTest()).toBe(0), { timeout: 2000 });
+
+      const answer = host.ui.confirm("Save downloaded video?", "22.2 MB?") as Promise<boolean>;
+      await flushMicrotasks();
+      expect(_uiMirrorPendingForTest()).toEqual(["Save downloaded video?"]);
+
+      // Nobody came: answered with the cancel value, and said so.
+      await expect(answer).resolves.toBe(false);
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(
+        '"Save downloaded video?" (confirm) was cancelled automatically',
+      ));
+      expect(_uiMirrorPendingForTest()).toEqual([]);
+      expect(waitingFlag()).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  test("plan/190 R4: an app that attaches within the grace period stops the auto-cancel", async () => {
+    _setUiMirrorUnattendedMsForTest(2_000);
+    const h = captureEventHarness();
+    const host = fakePiHost(h, "rpc");
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+
+    const answer = host.ui.confirm("Save downloaded video?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+
+    // Past the grace period the dialog is still open: an owner is attached.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(_uiMirrorPendingForTest()).toEqual(["Save downloaded video?"]);
+
+    const request = relayRef.current!.send.mock.calls
+      .map((c) => c[0] as string)
+      .map(decodeSentCt)
+      .find((d) => d.peer === APP_PEER_ID && d.inner.type === "extension_ui_request" && d.inner["method"] === "confirm")!.inner;
+    appAnswers({ id: request["id"], confirmed: true });
+    await expect(answer).resolves.toBe(true);
+  });
+
+  test("plan/190: a session replacement moves the hook to the new ctx.ui and the old one passes dialogs through", async () => {
+    const h = captureEventHarness();
+    const first = fakePiHost(h, "tui");
+    captureHandler("remote-pi");
+    await _connectForTest(first.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+    h.handler("session_start")({ type: "session_start" }, first.ctx);
+
+    // switch_session / new / fork: the SDK tears the old session down and
+    // emits session_start for the replacement, with a NEW ctx.ui.
+    await h.handler("session_shutdown")({ type: "session_shutdown", reason: "new" }, first.ctx);
+    expect(_getState()).toBe("idle");
+    const second = fakePiHost(h, "tui");
+    h.handler("session_start")({ type: "session_start" }, second.ctx);
+    await _connectForTest(second.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-2", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+
+    const before = relayRef.current!.send.mock.calls.length;
+    const inNew = second.ui.confirm("New session?", "yes/no") as Promise<boolean>;
+    await flushMicrotasks();
+    const request = requestSent(before, "confirm");
+    expect(request).toMatchObject({ title: "New session?" });
+    appAnswers({ id: request["id"], confirmed: true });
+    await expect(inNew).resolves.toBe(true);
+
+    // The outgoing session's ctx.ui is not the runner's any more. Its
+    // wrapper is disposed, so a late caller gets the plain local dialog.
+    const beforeOld = relayRef.current!.send.mock.calls.length;
+    const inOld = first.ui.confirm("Old session?", "yes/no") as Promise<boolean>;
+    await flushMicrotasks();
+    expect(ownerFrames(beforeOld).filter((d) => d.inner.type === "extension_ui_request")).toHaveLength(0);
+    expect(first.waiting).toHaveLength(1);
+    first.waiting[0]!.answer(false);
+    await expect(inOld).resolves.toBe(false);
+  });
+
+  test("plan/190: a ui_prompt_end that arrives while a mirrored dialog still blocks keeps the waiting flag", async () => {
+    const h = captureEventHarness();
+    const host = fakePiHost(h, "tui");
+    captureHandler("remote-pi");
+    await _connectForTest(host.ctx);
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+    h.handler("session_start")({ type: "session_start" }, host.ctx);
+
+    const before = relayRef.current!.send.mock.calls.length;
+    const answer = host.ui.confirm("Save?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    expect(waitingFlag()).toBe(true);
+
+    // A stale end (a dialog dismissed an instant earlier still has its
+    // ui_prompt_end in the microtask queue) must not say "not waiting".
+    h.handler("ui_prompt_end")({ type: "ui_prompt_end", reason: "ui_prompt", kind: "select" }, host.ctx);
+    expect(waitingFlag()).toBe(true);
+
+    const { id } = requestSent(before, "confirm");
+    appAnswers({ id, cancelled: true });
+    await expect(answer).resolves.toBe(false);
+    await flushMicrotasks();
+    expect(waitingFlag()).toBe(false);
+  });
+
+  test("plan/190 R5: an older app's answer shapes resolve a mirrored dialog (older app + new extension)", async () => {
+    const host = await pairedSession("tui");
+    // The app before plan/190 has Submit and Cancel on a plain confirm.
+    const before = relayRef.current!.send.mock.calls.length;
+    const yes = host.ui.confirm("Save?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    appAnswers({ id: requestSent(before, "confirm")["id"], confirmed: true });
+    await expect(yes).resolves.toBe(true);
+
+    const cancel = host.ui.confirm("Save?", "22.2 MB?") as Promise<boolean>;
+    await flushMicrotasks();
+    appAnswers({ id: requestSent(before + 1, "confirm")["id"], cancelled: true });
+    await expect(cancel).resolves.toBe(false);
+  });
+
+  test("plan/190: a late answer for a dialog that is already resolved gets a terminal notify instead of silence", async () => {
+    await pairedSession("tui");
+    const before = relayRef.current!.send.mock.calls.length;
+    appAnswers({ id: "rpui-already-gone", confirmed: true });
+    await vi.waitFor(() => {
+      expect(ownerFrames(before).some(
+        (d) => d.inner.type === "extension_ui_request" && d.inner["method"] === "notify" && d.inner["id"] === "rpui-already-gone",
+      )).toBe(true);
+    }, { timeout: 2000 });
+  });
+
+  test("plan/190: a pi-ask flow answer still reaches the pi-ask bridge, untouched by the mirror", async () => {
+    captureHandler("remote-pi");
+    await _connectForTest(makeMockCtx("/tmp/remote-pi-190-ask"));
+    relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
+      type: "pair_request", id: "req-1", token: "test-token", device_name: "Phone",
+    }));
+    await vi.waitFor(() => expect(_getState()).toBe("paired"), { timeout: 2000 });
+    // After pairing: install the events-bus pi so the bridge exists (the
+    // factory that paired bound a bus-less pi), as the plan/137 tests do.
+    const h = captureEventHarness();
+    h.emitBus("@eko24ive/pi-ask:started", {
+      version: 1,
+      flowId: "tool:tc_190",
+      toolCallId: "tc_190",
+      source: "tool",
+      title: "Direction",
+      questions: [
+        { id: "goal", label: "Goal", prompt: "What's the goal?", type: "single", required: true, options: [{ value: "a", label: "Alpha" }] },
+      ],
+    });
+    let submitted: unknown;
+    (h.pi.events as unknown as { on(name: string, cb: (d: unknown) => void): () => void })
+      .on("@eko24ive/pi-ask:submit", (data) => { submitted = data; });
+
+    appAnswers({ id: "tool:tc_190", cancelled: true });
+    await vi.waitFor(() => expect(submitted).toBeDefined(), { timeout: 2000 });
+    expect(submitted).toMatchObject({ version: 1, requestId: "tool:tc_190", flowId: "tool:tc_190", response: { kind: "cancel" } });
   });
 });

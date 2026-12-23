@@ -23,6 +23,12 @@ const double _kMax = 0.95;
 /// the [ChatViewModel] clears the pending request (removing this sheet from the
 /// tree) and relays the answer to pi-ask through the bridge.
 ///
+/// Plan/190 — a plain request (no `ask` envelope) is a dialog of another
+/// extension, mirrored by the Pi extension: confirm, select, input, editor.
+/// A plain `confirm` is a yes/no question, so it offers `No` and `Yes` like
+/// the terminal does. A plain `editor` starts from its `prefill`, because the
+/// text to edit is the point of that dialog.
+///
 /// Validation follows pi-ask's rules: for non-multi questions a custom text and
 /// a selected value can't be combined, so custom text wins when present.
 class ExtensionUiSheet extends StatefulWidget {
@@ -74,6 +80,26 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
 
   AskEnrichmentWire? get _ask => widget.request.ask;
 
+  /// Plan/190 — a plain `confirm` (no `ask` envelope) is answered with
+  /// `No` / `Yes`. Every pi-ask flow and every other method keeps the
+  /// `Cancel` / `Submit` pair it had.
+  bool get _isPlainConfirm =>
+      _ask == null && widget.request.method == ExtensionUiMethod.confirm;
+
+  @override
+  void initState() {
+    super.initState();
+    _applyPrefill();
+  }
+
+  /// Plan/190 — the plain editor edits its `prefill`; every other method
+  /// starts empty, so a previous request's text never leaks into this one.
+  void _applyPrefill() {
+    _textController.text = widget.request.method == ExtensionUiMethod.editor
+        ? (widget.request.prefill ?? '')
+        : '';
+  }
+
   @override
   void didUpdateWidget(covariant ExtensionUiSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -93,6 +119,7 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
       setState(() {
         _submitting = false;
         _awaitHint = false;
+        if (widget.request.id != oldWidget.request.id) _applyPrefill();
       });
     }
   }
@@ -188,17 +215,23 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
     };
   }
 
-  Future<void> _submit() async {
+  /// [confirmed] is the plain confirm's answer: `true` for Yes (the
+  /// default), `false` for No. Ignored by every other method.
+  Future<void> _submit({bool confirmed = true}) async {
     if (!_canSubmit || _submitting) return;
     setState(() {
       _submitting = true;
       _awaitHint = false;
     });
     _armSubmitTimeout();
-    await widget.onRespond(_buildResponse());
+    await widget.onRespond(_buildResponse(confirmed: confirmed));
     // The modal stays open until the ChatViewModel clears the pending request
     // on the `completed` dismiss notify (or surfaces an error for retry).
   }
+
+  /// Plan/190 — `No` on a plain confirm. It is an answer (`confirmed: false`),
+  /// not a dismissal: the caller asked a yes/no question.
+  Future<void> _answerNo() => _submit(confirmed: false);
 
   Future<void> _cancel() async {
     if (_submitting) return;
@@ -219,7 +252,7 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
     );
   }
 
-  ExtensionUiResponse _buildResponse() {
+  ExtensionUiResponse _buildResponse({bool confirmed = true}) {
     final id = widget.request.id;
     final ask = _ask;
     if (ask != null) {
@@ -280,7 +313,10 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
       ),
       ExtensionUiMethod.input || ExtensionUiMethod.editor =>
         ExtensionUiResponse(id: id, value: _textController.text),
-      ExtensionUiMethod.confirm => ExtensionUiResponse(id: id, confirmed: true),
+      ExtensionUiMethod.confirm => ExtensionUiResponse(
+        id: id,
+        confirmed: confirmed,
+      ),
       ExtensionUiMethod.notify => ExtensionUiResponse(id: id, cancelled: true),
     };
   }
@@ -758,10 +794,9 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
               border: const OutlineInputBorder(),
             ),
           ),
-          ExtensionUiMethod.confirm => Text(
-            'Please confirm.',
-            style: text.titleMedium,
-          ),
+          // Plan/190 — the question is the title plus [message] above; the
+          // answers are the No / Yes buttons, as in the terminal.
+          ExtensionUiMethod.confirm => const SizedBox.shrink(),
           // ChatViewModel consumes notify requests without opening this
           // sheet. Keep the defensive enum branch empty; [message] above
           // already renders it once if this path ever becomes reachable.
@@ -813,8 +848,10 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
                 children: [
                   Expanded(
                     child: OutlinedButton(
-                      onPressed: _submitting ? null : _cancel,
-                      child: const Text('Cancel'),
+                      onPressed: _submitting
+                          ? null
+                          : (_isPlainConfirm ? _answerNo : _cancel),
+                      child: Text(_isPlainConfirm ? 'No' : 'Cancel'),
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -827,7 +864,7 @@ class _ExtensionUiSheetState extends State<ExtensionUiSheet> {
                               height: 18,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : const Text('Submit'),
+                          : Text(_isPlainConfirm ? 'Yes' : 'Submit'),
                     ),
                   ),
                 ],

@@ -42,6 +42,19 @@ ExtensionUiRequest _degradedInput() => ExtensionUiRequest(
   placeholder: 'Describe the goal',
 );
 
+// ── Plan/190 — plain dialogs of other extensions (no ask envelope) ──────────
+
+/// The dialog of the owner's photo: pi-multimodal-proxy asks whether to keep
+/// an analysed video. The extension mirrors it as a plain `confirm`.
+ExtensionUiRequest _plainConfirm(String id) => ExtensionUiRequest(
+  id: id,
+  method: ExtensionUiMethod.confirm,
+  title: 'Save downloaded video?',
+  message:
+      '"Mistral 5 Nano is HERE and It Runs on Your 12GB+ GPUs"\n\n'
+      '22.2 MB — save to your Downloads folder?',
+);
+
 void main() {
   Future<void> pumpSheet(
     WidgetTester tester, {
@@ -455,4 +468,161 @@ void main() {
     expect(find.text('Add note'), findsOneWidget);
     expect(submitEnabled(tester), isFalse);
   });
+
+  // ── Plan/190 — plain dialogs of other extensions ──────────────────────────
+
+  testWidgets(
+    'plan/190 R1: a plain confirm shows the question with No and Yes, plus a cancel action',
+    (tester) async {
+      await pumpSheet(tester, request: _plainConfirm('rpui-1'));
+
+      expect(find.text('Save downloaded video?'), findsOneWidget);
+      expect(find.textContaining('22.2 MB'), findsOneWidget);
+      expect(
+        find.textContaining('Mistral 5 Nano is HERE'),
+        findsOneWidget,
+        reason: 'the whole question is on screen',
+      );
+      expect(find.widgetWithText(FilledButton, 'Yes'), findsOneWidget);
+      expect(find.widgetWithText(OutlinedButton, 'No'), findsOneWidget);
+      expect(find.byTooltip('Cancel'), findsOneWidget);
+      expect(find.text('Submit'), findsNothing);
+      expect(find.text('Please confirm.'), findsNothing);
+    },
+  );
+
+  testWidgets('plan/190 R2: Yes answers confirmed true', (tester) async {
+    final sent = <ExtensionUiResponse>[];
+    await pumpSheet(
+      tester,
+      request: _plainConfirm('rpui-yes'),
+      onRespond: (r) async => sent.add(r),
+    );
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Yes'));
+    await tester.pump();
+
+    expect(sent.single.toJson(), {
+      'type': 'extension_ui_response',
+      'id': 'rpui-yes',
+      'confirmed': true,
+    });
+    // No optimistic close: the sheet spins until the terminal notify.
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+  });
+
+  testWidgets('plan/190 R2: No answers confirmed false, it is not a dismissal', (
+    tester,
+  ) async {
+    final sent = <ExtensionUiResponse>[];
+    await pumpSheet(
+      tester,
+      request: _plainConfirm('rpui-no'),
+      onRespond: (r) async => sent.add(r),
+    );
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'No'));
+    await tester.pump();
+
+    expect(sent.single.toJson(), {
+      'type': 'extension_ui_response',
+      'id': 'rpui-no',
+      'confirmed': false,
+    });
+  });
+
+  testWidgets('plan/190 R2: the close button cancels the dialog outright', (
+    tester,
+  ) async {
+    final sent = <ExtensionUiResponse>[];
+    await pumpSheet(
+      tester,
+      request: _plainConfirm('rpui-x'),
+      onRespond: (r) async => sent.add(r),
+    );
+
+    await tester.tap(find.byTooltip('Cancel'));
+    await tester.pump();
+
+    expect(sent.single.toJson(), {
+      'type': 'extension_ui_response',
+      'id': 'rpui-x',
+      'cancelled': true,
+    });
+  });
+
+  testWidgets(
+    'plan/190 R1: a plain select lists the options and submits the chosen one',
+    (tester) async {
+      final sent = <ExtensionUiResponse>[];
+      await pumpSheet(
+        tester,
+        request: ExtensionUiRequest(
+          id: 'rpui-sel',
+          method: ExtensionUiMethod.select,
+          title: 'Pick provider',
+          options: ['zai', 'anthropic'],
+        ),
+        onRespond: (r) async => sent.add(r),
+      );
+      // The title sits in the header and, for a select, once more in the body
+      // so a long question is never cut off by the header's single line.
+      expect(find.text('Pick provider'), findsNWidgets(2));
+      expect(find.text('zai'), findsOneWidget);
+      expect(find.text('anthropic'), findsOneWidget);
+      expect(submitEnabled(tester), isFalse);
+
+      await tester.tap(find.text('anthropic'));
+      await tester.pump();
+      expect(submitEnabled(tester), isTrue);
+
+      await tester.tap(submitButton());
+      await tester.pump();
+      expect(sent.single.toJson(), {
+        'type': 'extension_ui_response',
+        'id': 'rpui-sel',
+        'value': 'anthropic',
+      });
+    },
+  );
+
+  testWidgets('plan/190 R1: a plain editor starts with its prefill', (
+    tester,
+  ) async {
+    final sent = <ExtensionUiResponse>[];
+    await pumpSheet(
+      tester,
+      request: ExtensionUiRequest(
+        id: 'rpui-edit',
+        method: ExtensionUiMethod.editor,
+        title: 'Notes',
+        prefill: 'draft text',
+      ),
+      onRespond: (r) async => sent.add(r),
+    );
+
+    // The prefill is the text to edit, so Submit is possible at once.
+    expect(find.text('draft text'), findsOneWidget);
+    expect(submitEnabled(tester), isTrue);
+
+    await tester.tap(submitButton());
+    await tester.pump();
+    expect(sent.single.toJson(), {
+      'type': 'extension_ui_response',
+      'id': 'rpui-edit',
+      'value': 'draft text',
+    });
+  });
+
+  testWidgets(
+    'plan/190 R5: a pi-ask flow keeps Cancel and Submit (older extension + new app)',
+    (tester) async {
+      await pumpSheet(tester, request: _richRequest());
+
+      expect(find.widgetWithText(OutlinedButton, 'Cancel'), findsOneWidget);
+      expect(submitButton(), findsOneWidget);
+      expect(find.text('Yes'), findsNothing);
+      expect(find.text('No'), findsNothing);
+    },
+  );
 }
