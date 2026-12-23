@@ -839,6 +839,11 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
       ext.meshJoinGeneration += 1;
       ext.extensionUiBridge?.dispose();
       ext.extensionUiBridge = null;
+      // Plan/190 — drop mirrored dialogs and their auto-cancel timers with
+      // the session. Not armed while the runtime is idle, so there is no
+      // live prompt to tell the app about.
+      ext.uiMirror?.dispose();
+      ext.uiMirror = null;
       ext.lastCtx = null;
       ext.lastEventCtx = null;
       return Promise.resolve();
