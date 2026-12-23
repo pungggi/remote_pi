@@ -350,12 +350,43 @@ No new dependency on either side.
    - **flutter test**: 1509 passed in 4 of 6 runs. In the other 2 runs one
      test outside this plan failed after its fixed sleep
      (`agent_done.text reconciliation heals a lost tail of a live turn`).
-     It passes alone (4 of 4). Not checked against the base. Open.
+     Item 13 (below) found four more tests of that class and fixed the five.
    - **npm run typecheck**: clean.
    - **npm test**: 2166 passed, 22 failed, 35 skipped. The base of the
      round (`302bdf19`), run in the same folder, shows 2156, 21, 35. The
      11 more tests are those of M4 and M6. No failing test is in this
      plan's tests or in `peer_channel.test.ts`.
+
+   These numbers were measured under load, in a worktree while other
+   sessions ran on the same machine. The same head was measured a second
+   time with nothing else running, on `5f09b4f6`, the commits of PR #203
+   (`abc57771`) before they were cherry-picked. Both runs are real
+   (2026-12-23). The second one holds for the PR:
+
+   - **npm test**: 129 files, 2188 passed, 35 skipped, 0 failed.
+   - **flutter test**: 1509 passed, 3 of 3 runs.
+
+   Item 13, five tests that asserted after a fixed sleep while the writer's
+   chain (Hive I/O) or a flush timer was still pending (2026-12-23, under
+   load again). Each waits for what it asserts now. None is on a path that
+   plan/189 changed:
+
+   - `sync_service_test.dart`, lost-tail reconciliation (a1a76ccf).
+   - `sync_service_test.dart`, retention-cap eviction (76020f84).
+   - `sync_ledger_test.dart`, in-order stamped chunks (4d55148d).
+   - `sync_service_attachment_test.dart`, the M7 app-kill test. This one is
+     plan/189's own: it slept inside its 60 ms no-echo window (85efd832).
+   - `history_merge_regression_test.dart`, multi-block merge (875cabdd).
+
+   Proof, files alone: 30 of 30, 30 of 30, 29 of 29 and 30 of 30. The
+   attachment file's 30th run was aborted by a flutter tool crash (three
+   `flutter test` in one project at once), not by a test. Full suite on the
+   final head: 1511 passed, 6 of 6 runs.
+
+   Round 3 (F1, F2, F3, F5, F6), same day, under load: `npm run typecheck`
+   clean. `npm test` 2173 passed, 22 failed, 35 skipped; 20 of the 22 are
+   in the base list, the other 2 pass alone. `flutter analyze`: the same 4
+   infos. `flutter test` 1511 passed, 6 of 6 runs.
 
 ## Known limits
 
@@ -365,6 +396,16 @@ No new dependency on either side.
 - **A repeated id is remembered, not deduplicated for good.** The router
   remembers the last 2048 accepted ids of the process (M6). A repeat past
   that bound, or after an extension restart, is a new send.
+- **Only a phone Stop gives queued messages back (review, F4).**
+  `_takeEchoedUnstarted` (`main.ts:1584`) has one caller, the phone's
+  `cancel` (`main.ts:7437`). A Stop in the TUI or from the mesh lets
+  `turn_end` hand the follow-ups to the SDK queue (`_maybeDrainFollowUp`,
+  `main.ts:2009`). That is the TUI's own behaviour.
+- **Every parked image is in memory (review, F7).** The
+  `parked_attachments` box is not lazy (`boxes.dart:104`), so the parked
+  images of every session stay in RAM. Each `activate` and each session
+  clear scans the whole box (`boxes.dart:193`). The box holds only
+  attachments the Pi has not taken.
 - **`notDelivered` is not retried by itself.** The phone cannot tell a lost
   frame from a lost echo. Sending again on its own could double the message,
   so the user decides with one tap.
