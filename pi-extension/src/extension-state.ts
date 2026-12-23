@@ -124,6 +124,8 @@ export type HeldUserMessage = {
   images?: WireImage[];
   /** Delivered as a steer (into a running turn) instead of a fresh turn. */
   shouldSteer: boolean;
+  /** Plan/109 one-shot model override that rides with a fresh-turn message. */
+  model?: { provider: string; id: string };
 };
 
 export type AndroidQueuedItem = QueuedMessageItem & { editable: true };

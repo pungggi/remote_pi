@@ -3613,6 +3613,66 @@ describe("multi-channel broadcast (W2D)", () => {
       ext.agentRunActive = false;
     });
 
+    describe("M8: a one-shot model override obeys the SDK gate and carries its images", () => {
+      const OVERRIDE = { provider: "test-prov", id: "test-model" };
+      const setModel = vi.fn(async () => true);
+
+      /** A ctx with a registry that knows the override, plus the live probe. */
+      function overrideCtx(state: () => "idle" | "streaming" | "compacting"): void {
+        _sdkProbe(state);
+        Object.assign(ext.lastEventCtx as object, {
+          modelRegistry: {
+            refresh: async () => undefined,
+            find: (provider: string, id: string) =>
+              provider === OVERRIDE.provider && id === OVERRIDE.id
+                ? { provider, id, name: "Test Model" }
+                : undefined,
+          },
+          getModel: () => ({ provider: "orig", id: "orig-model", name: "Orig" }),
+        });
+      }
+
+      async function pairedWithModels() {
+        const { harness, sendUserMessage } = await paired();
+        setModel.mockClear();
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined, setModel });
+        return { harness, sendUserMessage };
+      }
+
+      test("a message with an override that arrives while the SDK compacts is held, then sent with its model and images", async () => {
+        const { sendUserMessage } = await pairedWithModels();
+        overrideCtx(() => "compacting");
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        appMessage({ id: "ov-held", text: "use the other model", images: IMAGES, model: OVERRIDE });
+        await tick();
+
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(setModel).not.toHaveBeenCalled();
+        expect(ext.heldUserMessages.map((h) => h.id)).toEqual(["ov-held"]);
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+
+        overrideCtx(() => "idle");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        expect(setModel).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenCalledWith(content("use the other model"), { deliverAs: "steer" });
+        expect(ext.heldUserMessages).toEqual([]);
+        // Echoed once, at acceptance.
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(1);
+      });
+
+      test("an override with images on an idle SDK hands over the images, not the text alone", async () => {
+        const { sendUserMessage } = await pairedWithModels();
+        overrideCtx(() => "idle");
+
+        appMessage({ id: "ov-image", text: "describe it", images: IMAGES, model: OVERRIDE });
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+
+        expect(sendUserMessage).toHaveBeenCalledWith(content("describe it"), { deliverAs: "steer" });
+        expect(_getCurrentTurnIdForTest()).toBe("ov-image");
+      });
+    });
+
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {
       const { sendUserMessage } = await paired();
       _sdkProbe(() => "compacting");

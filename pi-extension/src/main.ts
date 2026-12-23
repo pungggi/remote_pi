@@ -1482,6 +1482,27 @@ function _armHeldFlush(): void {
   ext.heldFlushTimer.unref?.();
 }
 
+/** Plan/189 — accept a message now and keep it for the SDK. `echo` is false
+ *  for a message that was echoed already (a hand-over that found the SDK busy
+ *  again). A one-shot model override rides along until the message is sent. */
+function _holdUserMessage(msg: ClientUserMessage, shouldSteer: boolean, echo: boolean): void {
+  ext.heldUserMessages.push({
+    id: msg.id,
+    text: msg.text,
+    ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
+    ...(msg.model && !shouldSteer ? { model: msg.model } : {}),
+    shouldSteer,
+  });
+  if (echo) _echoUserMessage(msg, shouldSteer);
+  _armHeldFlush();
+}
+
+/** Tell the sender, or every owner when the message was held (no channel). */
+function _replyError(sender: PlainPeerChannel | null, error: ServerMessage): void {
+  if (sender) sender.send(error);
+  else _broadcastToActive(error);
+}
+
 function _forgetHeldUserMessages(): void {
   if (ext.heldFlushTimer !== null) clearTimeout(ext.heldFlushTimer);
   ext.heldFlushTimer = null;
@@ -1500,13 +1521,21 @@ function _retryRefusedHandOffs(): void {
   ext.heldFlushAttempts = 0;
   const held = ext.heldUserMessages;
   ext.heldUserMessages = [];
-  for (const item of held) {
+  for (const [index, item] of held.entries()) {
     const msg: ClientUserMessage = {
       type: "user_message",
       id: item.id,
       text: item.text,
       ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+      ...(item.model ? { model: item.model } : {}),
     };
+    if (item.model && !item.shouldSteer) {
+      // A one-shot model switch is async: whatever was held behind it waits
+      // until it has handed its message over, to keep the order.
+      ext.heldUserMessages = held.slice(index + 1);
+      void _sendWithModelOverride(null, msg, false).finally(_retryRefusedHandOffs);
+      return;
+    }
     _handOffUserMessage(null, msg, item.shouldSteer, false);
   }
   _maybeDrainQueuedItem();
@@ -5896,8 +5925,9 @@ async function _revertModelOverride(): Promise<void> {
  * replied to the sender (model not in registry / no auth / agent rejected).
  */
 async function _sendWithModelOverride(
-  sender: PlainPeerChannel,
+  sender: PlainPeerChannel | null,
   msg: ClientUserMessage,
+  echo = true,
 ): Promise<void> {
   const override = msg.model;
   if (!override || !ext.pi) return;
@@ -5909,7 +5939,7 @@ async function _sendWithModelOverride(
     // unhandled rejection with no reply to the client. Catch it here instead.
     reg = ctx?.modelRegistry ?? (await ensureModelRegistry());
   } catch (err) {
-    sender.send({
+    _replyError(sender, {
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
@@ -5922,7 +5952,7 @@ async function _sendWithModelOverride(
   try { await reg.refresh(); } catch { /* malformed models.json — best effort */ }
   const chosen = reg.find(override.provider, override.id);
   if (!chosen) {
-    sender.send({
+    _replyError(sender, {
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
@@ -5936,11 +5966,11 @@ async function _sendWithModelOverride(
     ok = await ext.pi.setModel(chosen as FullSdkModel);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    sender.send({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `setModel failed: ${detail}` });
+    _replyError(sender, { type: "error", code: "internal_error", in_reply_to: msg.id, message: `setModel failed: ${detail}` });
     return;
   }
   if (!ok) {
-    sender.send({ type: "error", code: "no_auth", in_reply_to: msg.id, message: `no auth configured for ${override.provider}/${override.id}` });
+    _replyError(sender, { type: "error", code: "no_auth", in_reply_to: msg.id, message: `no auth configured for ${override.provider}/${override.id}` });
     return;
   }
   // Explicitly broadcast the temp model so the app header shows it for the
@@ -5954,22 +5984,29 @@ async function _sendWithModelOverride(
   // Remember the original to restore at turn_end (only the first override in
   // a turn sets the target — later overrides share the same revert).
   if (ext.pendingModelRevert === null && orig) ext.pendingModelRevert = orig as FullSdkModel;
+  // Plan/189 — the SDK may have started compacting while the registry and the
+  // model switch were awaited. The model stays switched (it reverts at the
+  // turn's end); the message waits for the SDK like every other send.
+  if (!_sdkAcceptsPrompts()) {
+    _holdUserMessage({ ...msg, model: undefined }, false, echo);
+    return;
+  }
   // Inject the message, starting a new turn (this path is only reached when
   // !shouldSteer — overrides during a running turn are ignored upstream).
   const previousTurnId = ext.currentTurnId;
   ext.currentTurnId = msg.id;
   const wake = _wakeAgent(
-    msg.text,
+    contentFromUserMessage(msg),
     `app user_message id=${msg.id} (override ${override.provider}/${override.id})`,
     "steer",
   );
   if (!wake.ok) {
     ext.currentTurnId = previousTurnId;
     await _revertModelOverride();
-    sender.send({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `Agent rejected incoming message: ${wake.detail}` });
+    _replyError(sender, { type: "error", code: "internal_error", in_reply_to: msg.id, message: `Agent rejected incoming message: ${wake.detail}` });
     return;
   }
-  _echoUserMessage(msg, false);
+  if (echo) _echoUserMessage(msg, false);
 }
 
 /**
@@ -7297,6 +7334,11 @@ export function _routeClientMessageFrom(
       // Plan/109 — one-shot model override: send this message with a different
       // model (new turn only; model is ignored while steering a running turn).
       if (msg.model && !shouldSteer) {
+        // Plan/189 — gated like every other send (see below).
+        if (!_sdkAcceptsPrompts()) {
+          _holdUserMessage(msg, false, true);
+          break;
+        }
         void _sendWithModelOverride(sender, msg);
         break;
       }
@@ -7306,14 +7348,7 @@ export function _routeClientMessageFrom(
       // echo confirms the phone's bubble, so its no-echo timeout cannot eat
       // it) and hand it over as soon as the SDK is ready again.
       if (!_sdkAcceptsPrompts()) {
-        ext.heldUserMessages.push({
-          id: msg.id,
-          text: msg.text,
-          ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
-          shouldSteer,
-        });
-        _echoUserMessage(msg, shouldSteer);
-        _armHeldFlush();
+        _holdUserMessage(msg, shouldSteer, true);
         break;
       }
       _handOffUserMessage(sender, msg, shouldSteer, true);
