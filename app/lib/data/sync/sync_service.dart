@@ -2067,7 +2067,12 @@ class SyncService extends Service {
           id,
           (seq, existing) => existing != null
               // `copyWith(ts: null)` keeps the stored ts — the fallback above.
-              ? existing.copyWith(pending: false, ts: acceptedAt)
+              // Review F6 — a row that was confirmed already keeps its time:
+              // the echo of a repeated id is not a new acceptance.
+              ? existing.copyWith(
+                  pending: false,
+                  ts: existing.pending ? acceptedAt : null,
+                )
               : MessageRecord(
                   id: id,
                   seq: seq,

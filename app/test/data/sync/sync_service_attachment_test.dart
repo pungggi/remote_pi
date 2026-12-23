@@ -826,6 +826,28 @@ void main() {
       },
     );
 
+    test(
+      'F6: the echo of a repeated id does not re-stamp a confirmed row',
+      () async {
+        final s = await setup();
+        await s.sync.sendMessage('twice confirmed', images: const [_image]);
+        final id = userMessages(s.ch).single.id;
+        final first = DateTime.fromMillisecondsSinceEpoch(1_000_000);
+
+        s.ch.push(UserInput(id: id, text: 'twice confirmed', ts: 1_000_000));
+        await _settle();
+        expect(messages(s.epk).single.ts, first, reason: 'the Pi accepts it once');
+
+        // The phone did not see the echo and sent it again. The extension
+        // echoes the id a second time, with a new time of its own.
+        s.ch.push(UserInput(id: id, text: 'twice confirmed', ts: 2_000_000));
+        await _settle();
+        expect(messages(s.epk).single.ts, first, reason: 'a confirmed row keeps its time');
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
+
     test('R4: discarding a parked attachment is final', () async {
       final s = await setup();
       await s.sync.sendMessage('changed my mind', images: const [_image]);
