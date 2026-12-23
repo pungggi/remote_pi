@@ -10,6 +10,10 @@
 // another install to compare versions. It is a manual tool: not part of the
 // build or the test run.
 //
+// Parts A to G call the SDK the way the extension used to and does now.
+// Part X runs the built extension itself against the real SDK, so it needs
+// `pnpm build` first and is skipped without `dist/`.
+//
 // It runs fully isolated: a temporary agent dir and cwd, in-memory settings
 // and session, no tools, no discovered extension, a fake provider that
 // answers locally. Nothing under the real ~/.pi is read or written.
@@ -110,9 +114,10 @@ const IMAGE = {
 const content = (text) => [{ type: "text", text }, IMAGE];
 
 /** One isolated session with a logging inline extension. */
-async function run(name, hooks = {}) {
+async function run(name, hooks = {}, extraFactories = []) {
   console.log(`\n=== ${name} ===`);
   let piRef = null;
+  const errors = [];
   const fired = new Set();
   // A hook fires once per session, so one that starts another run cannot loop.
   const once = (key, fn) => (...args) => {
@@ -180,7 +185,7 @@ async function run(name, hooks = {}) {
     cwd: scratch,
     agentDir: scratch,
     settingsManager: SettingsManager.inMemory(settings),
-    extensionFactories: [factory],
+    extensionFactories: [...extraFactories, factory],
     noExtensions: true,
     noSkills: true,
     noPromptTemplates: true,
@@ -196,6 +201,10 @@ async function run(name, hooks = {}) {
     tools: [],
     noTools: "all",
   });
+  // What every host does at startup (the RPC host is what the daemon
+  // runs): it binds the extension runtime and emits `session_start`, which
+  // is where the extension captures its ctx for the gate.
+  await session.bindExtensions({ mode: "rpc" });
   await session.setModel({
     id: "fake",
     provider: "probe189",
@@ -209,7 +218,10 @@ async function run(name, hooks = {}) {
     baseUrl: "http://127.0.0.1:9",
   });
   // The host's listener: the ONLY place the SDK reports a refused prompt.
-  session.extensionRunner.onError((err) => say(`!! EXT-ERROR event=${err.event} error=${short(err.error)}`));
+  session.extensionRunner.onError((err) => {
+    errors.push(String(err.error));
+    say(`!! EXT-ERROR event=${err.event} error=${short(err.error)}`);
+  });
   const unsubscribe = session.subscribe((ev) => {
     if (ev.type !== "agent_settled" && ev.type !== "compaction_end") return;
     say(`session-event ${ev.type}${ev.reason ? " reason=" + ev.reason : ""}${ev.errorMessage ? " error=" + short(ev.errorMessage) : ""}`);
@@ -223,7 +235,17 @@ async function run(name, hooks = {}) {
       )
       .join(" , ");
   const tail = () => `end: pending=${session.pendingMessageCount} idle=${session.isIdle} userRows=${userRows()}`;
-  return { session, pi: () => piRef, say, tail, done: () => { unsubscribe(); session.dispose(); } };
+  return {
+    session,
+    pi: () => piRef,
+    say,
+    tail,
+    errors,
+    done: () => {
+      unsubscribe();
+      session.dispose();
+    },
+  };
 }
 
 function hold(predicate) {
@@ -378,6 +400,131 @@ await compactionCase("F4 hand over while a manual compaction runs: refused", nul
   holdSummarizer: true,
   midCompaction: (r) => r.pi().sendUserMessage(content("F4-during-compaction"), { deliverAs: "steer" }),
 });
+
+// X. The real extension (built) against the real SDK. This is the hand-off
+//    the extension performs, with its own ctx probe and queues, not a copy
+//    of it. Needs `pnpm build` first.
+const distEntry = join(here, "..", "dist", "index.js");
+if (!existsSync(distEntry)) {
+  console.log("\n(skipped X, the extension end to end: build first with `pnpm build`)");
+} else {
+  // The extension writes its own state under REMOTE_PI_HOME: keep it in the
+  // scratch dir, and set it BEFORE the modules compute their paths.
+  process.env.REMOTE_PI_HOME = join(scratch, "piper-home");
+  const dist = join(here, "..", "dist");
+  const { ext, resetExtensionState } = await import(
+    pathToFileURL(join(dist, "extension-state.js")).href
+  );
+  const main = await import(pathToFileURL(join(dist, "main.js")).href);
+  const entry = (await import(pathToFileURL(distEntry).href)).default;
+  const OWNER = "ownerA__1234567890";
+  const wireImage = { data: IMAGE.data, mime: IMAGE.mimeType };
+
+  /** A channel that only records what the extension sends its owner. */
+  const recordingChannel = (frames) =>
+    new Proxy({}, {
+      get: (target, key) =>
+        key in target
+          ? target[key]
+          : key === "send"
+            ? (frame) => frames.push(frame)
+            : () => undefined,
+    });
+
+  async function withOwner(name, body) {
+    resetExtensionState();
+    const r = await run(name, {}, [entry]);
+    const frames = [];
+    ext.activePeers.set(OWNER, recordingChannel(frames));
+    ext.heldFlushPollMs = 20;
+    const route = (msg) => main._routeClientMessageFrom(recordingChannel([]), msg, {});
+    const echoes = (id) => frames.filter((f) => f.type === "user_message" && f.id === id).length;
+    const replyTo = (id) =>
+      frames
+        .filter((f) => f.in_reply_to === id && (f.text !== undefined || f.delta !== undefined))
+        .map((f) => f.text ?? f.delta)
+        .join("");
+    try {
+      await body({ r, ext, frames, route, echoes, replyTo });
+    } finally {
+      resetExtensionState();
+      r.done();
+    }
+  }
+
+  await withOwner(
+    "X1 extension end to end: a follow-up with an image while the run is active",
+    async ({ r, ext, route, echoes, replyTo }) => {
+      const release = hold((t) => t.includes("X1-primary"));
+      route({ type: "user_message", id: "m1", text: "X1-primary" });
+      await sleep(40);
+      route({
+        type: "user_message",
+        id: "m2",
+        text: "then this",
+        streaming_behavior: "followUp",
+        images: [wireImage],
+      });
+      await sleep(10);
+      r.say(`while running: parked=${ext.pendingFollowUps.length} echoes(m2)=${echoes("m2")}`);
+      release();
+      await sleep(300);
+      r.say(`after the turn: parked=${ext.pendingFollowUps.length} echoes(m2)=${echoes("m2")} reply(m2)=${short(replyTo("m2"))}`);
+      r.say(`refused by the SDK: ${r.errors.filter((e) => e.includes("processing")).length}`);
+      r.say(r.tail());
+    },
+  );
+
+  await withOwner(
+    "X2 extension end to end: a text follow-up while the run is active",
+    async ({ r, ext, route, echoes, replyTo }) => {
+      const release = hold((t) => t.includes("X2-primary"));
+      route({ type: "user_message", id: "m1", text: "X2-primary" });
+      await sleep(40);
+      route({ type: "user_message", id: "m2", text: "text follow-up", streaming_behavior: "followUp" });
+      await sleep(10);
+      release();
+      await sleep(300);
+      r.say(`after the turn: parked=${ext.pendingFollowUps.length} echoes(m2)=${echoes("m2")} reply(m2)=${short(replyTo("m2"))}`);
+      r.say(`refused by the SDK: ${r.errors.filter((e) => e.includes("processing")).length}`);
+      r.say(r.tail());
+    },
+  );
+
+  await withOwner(
+    "X3 extension end to end: a message with an image during a manual compaction",
+    async ({ r, ext, frames, route, echoes, replyTo }) => {
+      route({ type: "user_message", id: "c1", text: "earlier one" });
+      await sleep(120);
+      route({ type: "user_message", id: "c2", text: "earlier two" });
+      await sleep(120);
+      const release = hold(() => true);
+      const compacting = r.session.compact().then(
+        () => "compact() resolved",
+        (err) => `compact() rejected: ${err.message}`,
+      );
+      await sleep(30);
+      const probeCtx = ext.lastEventCtx ?? ext.lastCtx;
+      let probeValue = "n/a";
+      try {
+        probeValue = `isIdle=${typeof probeCtx?.isIdle === "function" ? probeCtx.isIdle() : "missing"} signal=${probeCtx?.signal ? "yes" : "none"}`;
+      } catch (err) {
+        probeValue = `threw: ${err.message.slice(0, 60)}`;
+      }
+      r.say(`gate sees: ${probeValue} (ctx keys: ${Object.keys(probeCtx ?? {}).join(",")})`);
+      route({ type: "user_message", id: "m3", text: "during compaction", images: [wireImage] });
+      await sleep(10);
+      r.say(`during compaction: held=${ext.heldUserMessages.length} echoes(m3)=${echoes("m3")} idle=${r.session.isIdle}`);
+      release();
+      r.say("  -> " + (await compacting));
+      await sleep(400);
+      r.say(`after compaction: held=${ext.heldUserMessages.length} echoes(m3)=${echoes("m3")} reply(m3)=${short(replyTo("m3"))}`);
+      r.say(`refused by the SDK: ${r.errors.filter((e) => e.includes("compaction")).length}`);
+      r.say(r.tail());
+      void frames;
+    },
+  );
+}
 
 console.log("\n# done");
 rmSync(scratch, { recursive: true, force: true });

@@ -83,10 +83,11 @@ Probed with an in-memory session and a fake provider, on 1.10.0 (the CI
 lockfile) and 1.11.0 (the install). The event traces are identical. Line
 numbers are `dist/core/agent-session.js` of 1.11.0.
 
-Reproduce with `node scripts/sdk-prompt-gate-probe.mjs` in `pi-extension/`.
-Pass the path of another install to compare versions. The probe is a manual
-tool: it is not part of the build or the test run, and it writes nothing
-under the real `~/.pi`.
+Reproduce with `node scripts/sdk-prompt-gate-probe.mjs` in `pi-extension/`
+(after `pnpm build`, for the part that runs the extension itself). Pass the
+path of another install to compare versions. The probe is a manual tool: it
+is not part of the build or the test run, and it writes nothing under the
+real `~/.pi`.
 
 - **Steer and follow-up carry images.** `_queueSteer` (L1973) and
   `_queueFollowUp` (L1988) push the images next to the text. The run loop
@@ -104,6 +105,12 @@ under the real `~/.pi`.
   at call time. Streaming has a signal, compaction has none.
 - **Rejections are invisible to extensions.** The runtime catches the
   promise and reports `event: "send_user_message"` to the host only (L2965).
+- **The built extension was run against the real SDK too.** With one owner
+  attached, a follow-up with an image sent while a run was active was parked,
+  handed over at `agent_end` and run with its image (`ack(then this;img=1)`).
+  A message submitted during a manual compaction was held by the gate, which
+  read `isIdle=false signal=none` on the real ctx, and delivered after it.
+  Zero refusals reached the host in both cases.
 
 ## Rules
 
