@@ -16,51 +16,25 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
-- **Attachments while a turn is running (plan/189)** (app + pi-extension).
-  The phone could not attach an image while the session showed `working…`:
-  the paperclip was grey for the whole turn. A follow-up with an image was
-  refused with `unsupported_followup_image`, and the app then dropped it
-  after its no-echo timeout.
-  - **pi-extension: a follow-up keeps its image.** It is queued behind the
-    running turn with the attachment and handed over when the turn ends.
-    Steer and normal sends already carried images and are unchanged.
-  - **pi-extension: a captionless steer is acknowledged.** An image sent
-    without text gets its `steer_consumed` when the SDK starts its row, so
-    the `steering…` label clears when the image is taken, not at the end of
-    the run.
-  - **app: the paperclip works while Working and Waiting.** The attachment
-    waits in the composer as `Pending` and says how it will leave (steer or
+- **Attachments while a turn is running (plan/189, app part)**. Before, the
+  paperclip was grey for the whole turn.
+  - **The paperclip works while Working and Waiting.** The attachment waits
+    in the composer as `Pending` and says how it will leave (steer or
     follow-up). The mode is decided when the user presses send, so a turn
     that ends while the picker is open makes it a normal message.
-  - **app: nothing is dropped.** An attachment the Pi has not accepted stays
-    listed above the composer until it leaves. It goes out by itself when
-    the relay is back, or as the first message after the turn when an older
+  - **Nothing is dropped.** An attachment the Pi has not accepted stays
+    listed above the composer until it leaves. It goes out by itself when the
+    relay is back, or as the first message after the turn when an older
     extension cannot follow up with it. When the Pi does not confirm or
     refuses it, the row says why and offers "send again" and "discard".
-  - **app: a parked attachment survives an app kill.** It is kept in a new
-    durable box, `parked_attachments`, with every image, and read back when
-    its session opens. A send that was on the wire when the app died is
-    still parked from its transcript row, which keeps the first image only.
-  - **app: Stop gives an attachment back.** When the Pi takes back a
-    follow-up on Stop, its attachment returns to the composer with the
-    reason. Text that did not run goes back to the composer as well
-    (`SharedTextInbox`, plan/104): never lost.
-  - **pi-extension: Stop returns what it had queued.** Echoed follow-ups
-    and messages held for a compaction do not run behind the user's back.
-    The new server message is `queued_returned`. A relay drop keeps them.
-  - **pi-extension: nothing is handed to an SDK that refuses it.** A manual
-    compaction makes the SDK drop a prompt without telling the extension.
-    The message is echoed, held, and handed over when the SDK takes prompts
-    again: in order, and behind a turn that started meanwhile. A failed
-    compaction publishes `working=false`. A one-shot model override waits
-    the same way and keeps its images.
-  - **pi-extension: "send again" is confirmed.** The app repeats an
-    attachment under the same id. The extension echoes that id again and
-    does not hand it to the SDK a second time.
-  - **Compatibility**: additive. An older extension with the new app
-    degrades to queue-until-turn-end. An older app with the new extension
-    ignores `queued_returned` and leaves the returned bubbles in the
-    transcript, as before.
+  - **A parked attachment survives an app kill.** It is kept in a new durable
+    box, `parked_attachments`, with every image, and read back when its
+    session opens. A send that was on the wire when the app died is still
+    parked from its transcript row, which keeps the first image only.
+  - **Stop gives an attachment back.** When the Pi takes back a follow-up on
+    Stop, its attachment returns to the composer with the reason. Text that
+    did not run goes back to the composer as well (`SharedTextInbox`,
+    plan/104): never lost.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
@@ -155,6 +129,62 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **Dialogs of other Pi extensions reach the phone (plan/190, app part)**. A
+  plain confirm shows the question with `No` and `Yes`; the close button
+  still cancels it. A multi-line prompt starts with its existing text.
+  - **Needs remote-pi 0.10.20 or later on the computer.** With an older
+    extension nothing changes, and `ask_user` cards work as before.
+- **A cleaned-up offline session no longer stays or comes back as a second
+  tile** (plans 148 and 158 regression, app part). `RoomInfo.copyWith`, `==`
+  and `hashCode` ignored `keeper`. A room-meta update or a local rename on a
+  keeper mirror (the sessions listed under "Unknown provider") turned it into
+  a plain cached room, which `RoomEnded` then kept as a duplicate next to the
+  live session.
+  - **No resurrection**: `RoomEnded` now persists the removal of a keeper
+    mirror, so a cold start no longer restores it.
+  - **No re-add**: `deleteCachedRoom` also drops the room from the live set,
+    so the next rooms snapshot cannot add it straight back.
+  - **Needs remote-pi 0.10.19 or later on the computer** for the other half
+    of the fix: the keeper releases the room before answering
+    `forget_room_request`. With an older extension the tile can stay until
+    the keeper's next sweep.
+
+## [0.10.20] - 2026-12-23
+
+Release of the extension only (`pi-extension`). The app keeps its own
+version line.
+
+### Added
+
+- **Attachments while a turn is running (plan/189, pi-extension part)**. The
+  phone could not attach an image while the session showed `working`: a
+  follow-up with an image was refused with `unsupported_followup_image`, and
+  the app then dropped it after its no-echo timeout.
+  - **A follow-up keeps its image.** It is queued behind the running turn
+    with the attachment and handed over when the turn ends. Steer and normal
+    sends already carried images and are unchanged.
+  - **A captionless steer is acknowledged.** An image sent without text gets
+    its `steer_consumed` when the SDK starts its row, so the `steering` label
+    clears when the image is taken, not at the end of the run.
+  - **Stop returns what it had queued.** Echoed follow-ups and messages held
+    for a compaction do not run behind the user's back. The new server
+    message is `queued_returned`. A relay drop keeps them.
+  - **Nothing is handed to an SDK that refuses it.** A manual compaction
+    makes the SDK drop a prompt without telling the extension. The message is
+    echoed, held, and handed over when the SDK takes prompts again: in order,
+    and behind a turn that started meanwhile. A failed compaction publishes
+    `working=false`. A one-shot model override waits the same way and keeps
+    its images.
+  - **"Send again" is confirmed.** The app repeats an attachment under the
+    same id. The extension echoes that id again and does not hand it to the
+    SDK a second time.
+  - **Compatibility**: additive. An older extension with the new app degrades
+    to queue-until-turn-end. An older app with the new extension ignores
+    `queued_returned` and leaves the returned bubbles in the transcript, as
+    before.
+
+### Fixed
+
 - **Messages are no longer lost between the phone and the agent (plan/189,
   pi-extension)**. `pi.sendUserMessage()` reports a refused prompt to its
   host only, never to the extension. The extension echoed messages as
@@ -170,10 +200,10 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the SDK takes prompts again. The queue drains use the same gate.
   - **A failed manual compaction** left the room `working` for good on an
     idle Pi. `session_compact_failed` now closes the bracket.
-- **Dialogs of other Pi extensions reach the phone (plan/190)**. A
-  `confirm`, `select`, `input` or `editor` that any extension opens (for
-  example pi-multimodal-proxy's "Save downloaded video?") showed only in the
-  desktop terminal. From the phone the session looked stuck.
+- **Dialogs of other Pi extensions reach the phone (plan/190, pi-extension
+  part)**. A `confirm`, `select`, `input` or `editor` that any extension opens
+  (for example pi-multimodal-proxy's "Save downloaded video?") showed only in
+  the desktop terminal. From the phone the session looked stuck.
   - **Before**: only pi-ask's `ask_user` was forwarded. Every other dialog
     published a "waiting" flag without a card, so the phone could not answer.
   - **Now**: the Pi extension mirrors every such dialog to the paired app.
@@ -186,20 +216,6 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     or syncs.
   - **Compatibility**: no wire change. An older app answers with the buttons
     it already has, and `ask_user` keeps its rich card.
-- **A cleaned-up offline session no longer stays or comes back as a second
-  tile** (plans 148 and 158 regression, app part). `RoomInfo.copyWith`, `==`
-  and `hashCode` ignored `keeper`. A room-meta update or a local rename on a
-  keeper mirror (the sessions listed under "Unknown provider") turned it into
-  a plain cached room, which `RoomEnded` then kept as a duplicate next to the
-  live session.
-  - **No resurrection**: `RoomEnded` now persists the removal of a keeper
-    mirror, so a cold start no longer restores it.
-  - **No re-add**: `deleteCachedRoom` also drops the room from the live set,
-    so the next rooms snapshot cannot add it straight back.
-  - **Needs remote-pi 0.10.19 or later on the computer** for the other half
-    of the fix: the keeper releases the room before answering
-    `forget_room_request`. With an older extension the tile can stay until
-    the keeper's next sweep.
 
 ## [0.10.19] - 2026-12-22
 
