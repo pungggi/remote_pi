@@ -567,9 +567,17 @@ export class PlainPeerChannel implements PeerChannel {
     // stuck. Responses are idempotent at the pi-ask level (an active flow
     // accepts it; a resolved flow answers flow_not_found), so they bypass
     // the dedupe. Streaming state (chunks/echoes) keeps full dedupe.
+    //
+    // Plan/189 (M6): a `user_message` sent again under its id is a "send
+    // again" after a lost echo (the app repeats an attachment under the same
+    // id on purpose, so one echo confirms one message). Dropped here, the
+    // retry got no answer at all and the phone could never confirm it. It
+    // reaches the router, which knows the ids this session accepted: it
+    // confirms the repeat with the echo again and does not hand it to the
+    // SDK a second time.
     const type = rec.type;
     const id = typeof rec.id === "string" ? rec.id : undefined;
-    if (type !== "extension_ui_response") {
+    if (type !== "extension_ui_response" && type !== "user_message") {
       // With a policy the seen-id LRU lives there (it survives channel
       // re-creation); without one, in this channel. An empty or missing id
       // reaches the local LRU, which ignores it — as before.

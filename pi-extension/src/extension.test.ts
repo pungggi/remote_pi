@@ -233,6 +233,7 @@ const {
   _getPendingSteerIdsForTest,
   _restartSupervisorCommand,
   _routeClientMessageFrom,
+  _resetSessionForNewForTest,
   _deliverMeshMessageToAgentForTest,
   _activateMeshDeliveryOwnerForTest,
   _disposeActiveMeshDeliveryOwnerForTest,
@@ -3775,6 +3776,138 @@ describe("multi-channel broadcast (W2D)", () => {
 
         expect(ext.pendingFollowUps).toHaveLength(1);
         expect(framesSince(mark).some((f) => f.type === "queued_returned")).toBe(false);
+      });
+    });
+
+    describe("M6: a message sent again under a known id is confirmed, not run twice", () => {
+      const cancelFrom = (id: string) => relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "cancel", id, target_id: "turn" })).toString("base64"),
+      }));
+      const handedOver = (sendUserMessage: ReturnType<typeof vi.fn>) =>
+        sendUserMessage.mock.calls.map((c) => c[0] as unknown);
+      const originsFor = (id: string) =>
+        ext.messageOrigins.pending.filter((origin) => origin.id === id);
+
+      test("the echo was lost: the same message sent again is echoed again, quietly, and handed to the SDK only once", async () => {
+        const { sendUserMessage } = await paired();
+        const mark = relayRef.current!.send.mock.calls.length;
+        const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          appMessage({ id: "msg-sent-twice", text: "only once", images: IMAGES });
+          await tick();
+          expect(sendUserMessage).toHaveBeenCalledTimes(1);
+          expect(originsFor("msg-sent-twice")).toHaveLength(1);
+
+          // The relay dropped with the echo, the app's bubble timed out, and
+          // the user sent the message again under its own id.
+          appMessage({ id: "msg-sent-twice", text: "only once", images: IMAGES });
+          await tick();
+
+          expect(sendUserMessage).toHaveBeenCalledTimes(1);
+          const echoes = framesSince(mark).filter((f) => f.type === "user_message");
+          expect(echoes).toHaveLength(2);
+          expect(echoes[1]).toMatchObject({ id: "msg-sent-twice", text: "only once", images: IMAGES });
+          // Nothing is refused either: it did run, the first time.
+          expect(framesSince(mark).some((f) => f.type === "error")).toBe(false);
+          // A repeat is an answer, not a fault.
+          expect(errors).not.toHaveBeenCalled();
+          expect(warnings).not.toHaveBeenCalled();
+          // One origin entry per id: a second one could link the id to a
+          // later user row that happens to have the same text (plan/178).
+          expect(originsFor("msg-sent-twice")).toHaveLength(1);
+        } finally {
+          errors.mockRestore();
+          warnings.mockRestore();
+        }
+      });
+
+      test("a repeated steer is confirmed again as the steer it was", async () => {
+        const { harness, sendUserMessage } = await paired();
+        const turnId = await seedWorkingTurn(harness);
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        appMessage({ id: "msg-steer-again", text: "look here", streaming_behavior: "steer" });
+        // Sent again without the mode, as a retry after the turn ended is.
+        appMessage({ id: "msg-steer-again", text: "look here" });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        const echoes = framesSince(mark).filter((f) => f.type === "user_message");
+        expect(echoes.map((f) => f.streaming_behavior)).toEqual(["steer", "steer"]);
+        expect(_getCurrentTurnIdForTest()).toBe(turnId);
+      });
+
+      test("an attachment a Stop returned runs when the user sends it again under its id", async () => {
+        // M2: the Pi returned the queued follow-up, the app put the attachment
+        // back in the composer, and the user sends it again. Same id, a new
+        // send: the id left the remembered ones with the return.
+        const { harness, sendUserMessage } = await paired();
+        ext.lastEventCtx = { abort: vi.fn() } as never;
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        await tick();
+        expect(ext.handledMessageIds.has("msg-followup-image")).toBe(true);
+        cancelFrom("cancel-m6");
+        await tick();
+        harness.handler("turn_end")({ type: "turn_end", turnIndex: 0, timestamp: 0 });
+        harness.handler("agent_end")({ type: "agent_end" });
+        await tick();
+        expect(sendUserMessage).not.toHaveBeenCalled();
+        expect(ext.handledMessageIds.has("msg-followup-image")).toBe(false);
+
+        appMessage({ id: "msg-followup-image", text: "then also look at this", images: IMAGES });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(handedOver(sendUserMessage)).toEqual([content("then also look at this")]);
+      });
+
+      test("a first send the SDK refused is not remembered: the next send of that id is handed over", async () => {
+        const { sendUserMessage } = await paired();
+        const mark = relayRef.current!.send.mock.calls.length;
+        sendUserMessage.mockImplementationOnce(() => {
+          throw new Error("Agent is already processing. Specify streamingBehavior");
+        });
+
+        appMessage({ id: "msg-refused-once", text: "try me" });
+        await tick();
+        expect(framesSince(mark).some((f) => f.type === "error")).toBe(true);
+
+        appMessage({ id: "msg-refused-once", text: "try me" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2);
+      });
+
+      test("the remembered ids stay bounded and outlive a session switch", async () => {
+        const { sendUserMessage } = await paired();
+        for (let i = 0; i < 2050; i++) appMessage({ id: `msg-many-${i}`, text: `t${i}` });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2050);
+        expect(ext.handledMessageIds.size).toBe(2048);
+
+        // The newest is remembered. The oldest fell off the bounded list, so
+        // it is a send again.
+        appMessage({ id: "msg-many-2049", text: "t2049" });
+        appMessage({ id: "msg-many-0", text: "t0" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2051);
+
+        // Another session starts, from the app: what the last one accepted is
+        // still remembered. It must never run in this one, and a late replay
+        // must not run twice.
+        _resetSessionForNewForTest("x-m6");
+        appMessage({ id: "msg-many-2049", text: "t2049" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2051);
+
+        // The same when the SDK starts another session (new, fork, resume).
+        captureEventHandler("session_start")({ type: "session_start" }, { isIdle: () => true });
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined });
+        appMessage({ id: "msg-many-2049", text: "t2049" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2051);
       });
     });
 

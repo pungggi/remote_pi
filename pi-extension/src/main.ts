@@ -1313,11 +1313,55 @@ function _republishRoomMeta(): void {
 }
 
 
-function _echoUserMessage(msg: ClientUserMessage, forceSteer = false): void {
+/** Plan/189 (M6) — how many accepted message ids are remembered. The same
+ *  bound as the transport's replay LRU (`SEEN_IDS_PER_PEER`), whose job for
+ *  `user_message` this set took over. A send that comes again follows its
+ *  first send by seconds or minutes (a lost echo, then the user's tap), and
+ *  the set is NOT cleared on a session switch: what one session accepted must
+ *  never run in the next, and a late replay must not run twice. */
+const _HANDLED_MESSAGE_MAX = 2048;
+
+/** Plan/189 (M6) — note an accepted message id with the steer flag its echo
+ *  carried, newest last. The oldest ids go when the set grows past its bound. */
+function _rememberHandledMessage(
+  msg: ClientUserMessage,
+  forceSteer: boolean,
+): void {
+  const ids = ext.handledMessageIds;
+  ids.delete(msg.id);
+  ids.set(msg.id, forceSteer || msg.streaming_behavior === "steer");
+  while (ids.size > _HANDLED_MESSAGE_MAX) {
+    const oldest = ids.keys().next();
+    if (oldest.done) break;
+    ids.delete(oldest.value);
+  }
+}
+
+function _echoUserMessage(
+  msg: ClientUserMessage,
+  forceSteer = false,
+  repeat = false,
+): void {
   // Plan/178 — this is the one place every accepted app message passes
   // through, with its id. Note it, so that the row the SDK persists for it
   // can be given that id when history is served.
+  //
+  // Plan/189 (M6) — not for a repeat: the id was noted when it was accepted.
+  // A second entry for it could link the id to a later user row that happens
+  // to have the same text.
+  if (repeat) {
+    _broadcastUserMessage(msg, forceSteer);
+    return;
+  }
   trackOrigin(ext.messageOrigins, msg.id, msg.text);
+  // Plan/189 (M6) — accepted. A send that repeats this id is confirmed again
+  // and never handed to the SDK a second time.
+  _rememberHandledMessage(msg, forceSteer);
+  _broadcastUserMessage(msg, forceSteer);
+}
+
+/** The echo frame itself: what every owner renders for the message. */
+function _broadcastUserMessage(msg: ClientUserMessage, forceSteer: boolean): void {
   // Plan/127 — echo the inbound streaming_behavior (steer | followUp) so
   // every owner renders the matching bubble. `forceSteer` (queued-message
   // drain) coerces to steer for back-compat.
@@ -1535,6 +1579,9 @@ function _announceReturnedMessages(taken: EchoedUnstarted): void {
     ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
   }));
   if (items.length === 0) return;
+  // Plan/189 (M6) — none of these ran, and the app gives them back to the
+  // user, who may send one again under its own id. That is a new send.
+  for (const item of items) ext.handledMessageIds.delete(item.id);
   _broadcastToActive({ type: "queued_returned", reason: "stopped", items });
 }
 
@@ -7358,6 +7405,14 @@ export function _routeClientMessageFrom(
       // steer, follow-up or a fresh turn. Until now a follow-up with an image
       // was rejected with `unsupported_followup_image`, and the phone dropped
       // it after its no-echo timeout.
+
+      // Plan/189 (M6) — this id was accepted before: the phone did not see
+      // the echo and the user sent the message again. Confirm it again, as
+      // what it was, and do not run it twice.
+      if (ext.handledMessageIds.has(msg.id)) {
+        _echoUserMessage(msg, ext.handledMessageIds.get(msg.id) === true, true);
+        break;
+      }
 
       // Plan/127 — follow-up while busy: hold the message and drain it on
       // turn_end so its turn is attributed to this id (not the running one).
