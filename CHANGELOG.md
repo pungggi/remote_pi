@@ -110,6 +110,22 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **Dialogs of other Pi extensions reach the phone (plan/190)**. A
+  `confirm`, `select`, `input` or `editor` that any extension opens (for
+  example pi-multimodal-proxy's "Save downloaded video?") showed only in the
+  desktop terminal. From the phone the session looked stuck.
+  - **Before**: only pi-ask's `ask_user` was forwarded. Every other dialog
+    published a "waiting" flag without a card, so the phone could not answer.
+  - **Now**: the Pi extension mirrors every such dialog to the paired app.
+    The first answer wins. The app's answer closes the terminal dialog, and
+    an answer at the terminal closes the card on the phone.
+  - **Headless**: a session without a terminal gets the dialog as a card too.
+    A dialog nobody can see is cancelled after 10 minutes, and the reason goes
+    to the log.
+  - **Late app**: a dialog that is still open is shown when the app connects
+    or syncs.
+  - **Compatibility**: no wire change. An older app answers with the buttons
+    it already has, and `ask_user` keeps its rich card.
 - **A cleaned-up offline session no longer stays or comes back as a second
   tile** (plans 148 and 158 regression, app part). `RoomInfo.copyWith`, `==`
   and `hashCode` ignored `keeper`. A room-meta update or a local rename on a
