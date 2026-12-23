@@ -37,9 +37,29 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
     the relay is back, or as the first message after the turn when an older
     extension cannot follow up with it. When the Pi does not confirm or
     refuses it, the row says why and offers "send again" and "discard".
-  - **Compatibility**: no wire field changed. An older extension with the
-    new app degrades to queue-until-turn-end. An older app with the new
-    extension is unaffected.
+  - **app: a parked attachment survives an app kill.** It is kept in a new
+    durable box, `parked_attachments`, with every image, and read back when
+    its session opens. A send that was on the wire when the app died is
+    still parked from its transcript row, which keeps the first image only.
+  - **app: Stop gives an attachment back.** When the Pi takes back a
+    follow-up on Stop, its attachment returns to the composer with the
+    reason. Text that did not run is removed.
+  - **pi-extension: Stop returns what it had queued.** Echoed follow-ups
+    and messages held for a compaction do not run behind the user's back.
+    The new server message is `queued_returned`. A relay drop keeps them.
+  - **pi-extension: nothing is handed to an SDK that refuses it.** A manual
+    compaction makes the SDK drop a prompt without telling the extension.
+    The message is echoed, held, and handed over when the SDK takes prompts
+    again: in order, and behind a turn that started meanwhile. A failed
+    compaction publishes `working=false`. A one-shot model override waits
+    the same way and keeps its images.
+  - **pi-extension: "send again" is confirmed.** The app repeats an
+    attachment under the same id. The extension echoes that id again and
+    does not hand it to the SDK a second time.
+  - **Compatibility**: additive. An older extension with the new app
+    degrades to queue-until-turn-end. An older app with the new extension
+    ignores `queued_returned` and leaves the returned bubbles in the
+    transcript, as before.
 - **Start Pi or AGY with a model, and ask a device what it can start**
   (plan/173 A1+A2, pi-extension + app protocol). `open_terminal_request` and
   `start_session_request` take `agent` (`pi` | `agy`, default `pi`) and an
