@@ -1,12 +1,15 @@
 // Plan/31 — record roundtrips + volatile runtime wipe on boot.
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
+import 'package:app/data/local/records/parked_attachment_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
 import 'package:app/data/local/records/session_index_record.dart';
 import 'package:app/domain/session_state.dart';
+import 'package:app/protocol/protocol.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 
@@ -192,6 +195,82 @@ void main() {
       );
       final back = RuntimeRecord.fromJson(r.toJson());
       expect(back, r);
+    });
+
+    test('ParkedAttachmentRecord survives roundtrip (plan/189)', () {
+      const r = ParkedAttachmentRecord(
+        epk: 'epk1',
+        room: 'main',
+        id: 'cli_1',
+        text: 'look',
+        images: [
+          MessageImage(data: 'QUJD', mime: 'image/jpeg'),
+          MessageImage(data: 'REVG', mime: 'image/jpeg'),
+        ],
+        behavior: UserMessageStreamingBehavior.followUp,
+        status: PendingAttachmentStatus.notDelivered,
+        detail: 'The turn was stopped.',
+        order: 42,
+      );
+      // Hive hands back Map<dynamic, dynamic>, like this JSON roundtrip.
+      final asHive = jsonDecode(jsonEncode(r.toJson())) as Map;
+      final back = ParkedAttachmentRecord.fromJson(asHive);
+      expect(back, r);
+      expect(back?.images, hasLength(2), reason: 'every image, in order');
+
+      // A normal send has no mode; no reason means no detail key.
+      const plain = ParkedAttachmentRecord(
+        epk: 'epk1',
+        room: 'main',
+        id: 'cli_2',
+        text: '',
+        images: [MessageImage(data: 'QUJD', mime: 'image/jpeg')],
+        behavior: null,
+        status: PendingAttachmentStatus.waitingForConnection,
+        order: 1,
+      );
+      expect(ParkedAttachmentRecord.fromJson(plain.toJson()), plain);
+    });
+
+    test('ParkedAttachmentRecord drops a row of another shape (plan/189)', () {
+      const good = ParkedAttachmentRecord(
+        epk: 'epk1',
+        room: 'main',
+        id: 'cli_1',
+        text: 'look',
+        images: [MessageImage(data: 'QUJD', mime: 'image/jpeg')],
+        behavior: null,
+        status: PendingAttachmentStatus.notDelivered,
+        order: 1,
+      );
+      final json = good.toJson();
+      expect(ParkedAttachmentRecord.fromJson(null), isNull);
+      expect(ParkedAttachmentRecord.fromJson('text'), isNull);
+      // A status or a mode a later build stopped knowing, or a damaged image.
+      expect(
+        ParkedAttachmentRecord.fromJson({...json, 'status': 'teleported'}),
+        isNull,
+      );
+      // A mode a later build stopped knowing still carries the attachment:
+      // it goes as a normal message.
+      expect(
+        ParkedAttachmentRecord.fromJson({...json, 'behavior': 'sideways'})?.id,
+        'cli_1',
+      );
+      expect(
+        ParkedAttachmentRecord.fromJson({
+          ...json,
+          'images': [
+            {'mime': 'image/jpeg'},
+          ],
+        }),
+        isNull,
+      );
+      // An unknown key of a newer build does not lose the attachment.
+      expect(
+        ParkedAttachmentRecord.fromJson({...json, 'source': 'share'}),
+        good,
+      );
     });
   });
 

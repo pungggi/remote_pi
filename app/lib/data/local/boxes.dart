@@ -32,6 +32,7 @@
 //                                 leaves, is delivered or is discarded)
 //   VOLATILE runtime  (wiped@boot)  key = <epk>:<roomId>   → RuntimeRecord
 
+import 'package:app/data/local/records/parked_attachment_record.dart';
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
@@ -44,6 +45,13 @@ const String _kLastOpened = 'last_opened';
 const String _kDelegationQueue = 'delegation_queue';
 const String _kManagerAudit = 'manager_audit';
 const String _kParkedAttachments = 'parked_attachments';
+
+/// Plan/189 — a record in `parked_attachments` holds image bytes (about 0.2
+/// to 2 MB per image), a thousand times a row of the other boxes. Rewrite the
+/// file as soon as a handful of superseded or removed records has piled up,
+/// not after the default 60.
+bool _compactParkedAttachments(int entries, int deletedEntries) =>
+    deletedEntries > 4;
 
 /// Facade over the v2 Hive boxes. A single instance is shared by the
 /// [SyncService] (writer) and the read repositories (readers) so they observe
@@ -92,7 +100,10 @@ class LocalBoxes {
     await Hive.openBox<dynamic>(_kManagerAudit);
     // Plan/189 — attachments the Pi has not taken wait here, so an OS kill
     // does not lose what the user picked.
-    await Hive.openBox<dynamic>(_kParkedAttachments);
+    await Hive.openBox<dynamic>(
+      _kParkedAttachments,
+      compactionStrategy: _compactParkedAttachments,
+    );
     final runtime = await Hive.openBox<dynamic>(_kRuntime);
     await runtime.clear(); // VOLATILE — zero on boot (#3)
   }
@@ -167,10 +178,57 @@ class LocalBoxes {
   /// Hive-less tests (plain ViewModel tests never init storage).
   bool get isParkedAttachmentsBoxOpen => Hive.isBoxOpen(_kParkedAttachments);
 
-  /// Plan/189 — parked attachment sends, one record per message id (a
-  /// `Map` with the session, the text, every image and why it waits).
-  /// Durable.
+  /// Plan/189 — parked attachment sends, one [ParkedAttachmentRecord] per
+  /// message id. Durable, so an OS kill does not lose a picked attachment.
   Box<dynamic> parkedAttachmentsBox() => Hive.box<dynamic>(_kParkedAttachments);
+
+  /// Plan/189 — keep [record] (a new park, or a new reason for a parked one).
+  void putParkedAttachment(ParkedAttachmentRecord record) {
+    if (!isParkedAttachmentsBoxOpen) return;
+    parkedAttachmentsBox().put(record.id, record.toJson());
+  }
+
+  /// Plan/189 — the parked attachments of `(epk, roomId)`, in the order they
+  /// were parked. A row that is not a parked attachment is dropped.
+  List<ParkedAttachmentRecord> parkedAttachments(String epk, String roomId) {
+    if (!isParkedAttachmentsBoxOpen) return const [];
+    final box = parkedAttachmentsBox();
+    final key = sessionKey(epk, roomId);
+    final out = <ParkedAttachmentRecord>[];
+    for (final entry in box.toMap().entries) {
+      final record = ParkedAttachmentRecord.fromJson(entry.value);
+      if (record == null) {
+        box.delete(entry.key);
+        continue;
+      }
+      if (LocalBoxes.sessionKey(record.epk, record.room) == key) {
+        out.add(record);
+      }
+    }
+    out.sort((a, b) => a.order.compareTo(b.order));
+    return out;
+  }
+
+  /// Plan/189 — the attachment left, was delivered, or was discarded.
+  void forgetParkedAttachment(String id) {
+    if (!isParkedAttachmentsBoxOpen) return;
+    parkedAttachmentsBox().delete(id);
+  }
+
+  /// Plan/189 — the session is gone, and with it what it still held.
+  void forgetParkedAttachments(String epk, String roomId) {
+    if (!isParkedAttachmentsBoxOpen) return;
+    final box = parkedAttachmentsBox();
+    final key = sessionKey(epk, roomId);
+    for (final entry in box.toMap().entries) {
+      final record = ParkedAttachmentRecord.fromJson(entry.value);
+      final same =
+          record != null &&
+          LocalBoxes.sessionKey(record.epk, record.room) == key;
+      // A row that is not a parked attachment goes with the others.
+      if (record == null || same) box.delete(entry.key);
+    }
+  }
 
   /// Plan/141 — durable key in [notifyPrefsBox]: `true` once the proactive
   /// POST_NOTIFICATIONS ask has been made on this install. SHARED by both

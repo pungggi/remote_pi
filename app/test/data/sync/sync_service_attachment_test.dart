@@ -605,6 +605,182 @@ void main() {
       },
     );
 
+    /// What the durable box holds for a session right now (Plan/189, M7).
+    /// The box is shared by every test of this file, so count per session.
+    int parkedRows(String epk) =>
+        LocalBoxes().parkedAttachments(epk, 'main').length;
+
+    /// The OS kills the app: the process and its memory are gone, only the
+    /// boxes on disk remain. `initForTest` re-opens them. The app starts
+    /// with no relay: a new service is on the session, and offline.
+    Future<({ConnectionManager conn, _FakeChannel ch, SyncService sync})>
+    restart(String epk) async {
+      await Hive.close();
+      await LocalBoxes.initForTest(_dir.path);
+      final ch = _FakeChannel();
+      final conn = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: _FakeStorage(),
+        emitDebounce: Duration.zero,
+      );
+      final sync = SyncService(
+        conn,
+        LocalBoxes(),
+        pendingSendTimeout: _noEchoWindow,
+        parkedSendDelay: _turnEndDelay,
+      );
+      await sync.activate(epk, 'main');
+      return (conn: conn, ch: ch, sync: sync);
+    }
+
+    /// The relay comes back for a restarted service.
+    Future<void> goOnline(
+      ({ConnectionManager conn, _FakeChannel ch, SyncService sync}) after,
+      String epk,
+    ) async {
+      after.conn.adopt(
+        after.ch,
+        PeerRecord(
+          remoteEpk: epk,
+          sessionName: 'Pi',
+          relayUrl: 'ws://localhost',
+          pairedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
+      await _settle();
+    }
+
+    test(
+      'M7: a parked attachment survives an app kill: a new SyncService on the same storage lists it, whole and in order',
+      () async {
+        final s = await setup(pendingSendTimeout: _noEchoWindow);
+        const second = MessageImage(data: 'aW1nMg==', mime: 'image/jpeg');
+        await s.sync.sendMessage('two pages', images: const [_image, second]);
+        await _settle();
+        await s.sync.sendMessage('and one more', images: const [_image]);
+        await Future<void>.delayed(_noEchoWindow * 2 + _settleDuration);
+        await _settle();
+        final ids = s.sync.pendingAttachments.map((a) => a.id).toList();
+        expect(ids, hasLength(2));
+        expect(parkedRows(s.epk), 2);
+        s.conn.dispose();
+        s.sync.dispose();
+
+        final after = await restart(s.epk);
+
+        final parked = after.sync.pendingAttachments;
+        expect(parked.map((a) => a.id), ids);
+        expect(parked.first.text, 'two pages');
+        expect(parked.first.images, const [_image, second], reason: 'every image');
+        expect(parked.map((a) => a.status), everyElement(PendingAttachmentStatus.notDelivered));
+        expect(parked.first.detail, isNotEmpty);
+        expect(parkedRows(s.epk), 2);
+
+        // One tap sends it again, whole, under its own id.
+        await goOnline(after, s.epk);
+        expect(
+          after.sync.pendingAttachments,
+          hasLength(2),
+          reason: 'not delivered: it stays until the user decides',
+        );
+        await after.sync.retryPendingAttachment(ids.first);
+        await _settle();
+        final sent = userMessages(after.ch).single;
+        expect(sent.id, ids.first);
+        expect(sent.images, hasLength(2));
+        expect(after.sync.pendingAttachments.map((a) => a.id), [ids[1]]);
+        after.conn.dispose();
+        after.sync.dispose();
+      },
+    );
+
+    test(
+      'M7: an attachment that waited for the relay still leaves by itself after an app kill',
+      () async {
+        // No channel when the user pressed send: nothing was written to the
+        // transcript, so the durable row is the only memory of the send.
+        final ch = _FakeChannel();
+        final conn = ConnectionManager(
+          factory: (_, _) async => ch,
+          storage: _FakeStorage(),
+        );
+        final sync = SyncService(conn, LocalBoxes());
+        final epk = 'epk_189_kill_${++_counter}';
+        await sync.activate(epk, 'main');
+        await sync.sendMessage('typed in a dead spot', images: const [_image]);
+        await _settle();
+        expect(parkedRows(epk), 1);
+        conn.dispose();
+        sync.dispose();
+
+        final after = await restart(epk);
+        final parked = after.sync.pendingAttachments.single;
+        expect(parked.text, 'typed in a dead spot');
+        expect(parked.images, const [_image]);
+        expect(parked.status, PendingAttachmentStatus.waitingForConnection);
+        expect(after.ch.sent, isEmpty, reason: 'no relay yet');
+
+        // It leaves when the relay is back, like before the kill.
+        await goOnline(after, epk);
+        final sent = userMessages(after.ch).single;
+        expect(sent.text, 'typed in a dead spot');
+        expect(sent.images, hasLength(1));
+
+        // The Pi's echo confirms it: nothing stays parked, in memory or on disk.
+        after.ch.push(
+          UserInput(
+            id: sent.id,
+            text: 'typed in a dead spot',
+            image: WireImage(data: _image.data, mime: _image.mime),
+          ),
+        );
+        await _settle();
+        expect(after.sync.pendingAttachments, isEmpty);
+        expect(parkedRows(epk), 0);
+        after.conn.dispose();
+        after.sync.dispose();
+      },
+    );
+
+    test(
+      'M7: a parked attachment leaves no durable row once it leaves, is discarded, or its session is cleared',
+      () async {
+        // It leaves: a retry puts it on the wire and its echo confirms it.
+        final s = await setup(pendingSendTimeout: _noEchoWindow);
+        await s.sync.sendMessage('no echo', images: const [_image]);
+        await Future<void>.delayed(_noEchoWindow * 2 + _settleDuration);
+        await _settle();
+        final id = s.sync.pendingAttachments.single.id;
+        expect(parkedRows(s.epk), 1);
+        await s.sync.retryPendingAttachment(id);
+        await _settle();
+        expect(parkedRows(s.epk), 0);
+        s.ch.push(UserInput(id: id, text: 'no echo'));
+        await _settle();
+        expect(parkedRows(s.epk), 0);
+
+        // It is discarded.
+        await s.sync.sendMessage('discarded', images: const [_image]);
+        await Future<void>.delayed(_noEchoWindow * 2 + _settleDuration);
+        await _settle();
+        await s.sync.discardPendingAttachment(s.sync.pendingAttachments.single.id);
+        await _settle();
+        expect(s.sync.pendingAttachments, isEmpty);
+        expect(parkedRows(s.epk), 0);
+
+        // Its session is cleared.
+        await s.sync.sendMessage('then a new chat', images: const [_image]);
+        await Future<void>.delayed(_noEchoWindow * 2 + _settleDuration);
+        await _settle();
+        expect(parkedRows(s.epk), 1);
+        await s.sync.clearActiveSession();
+        await _settle();
+        expect(parkedRows(s.epk), 0);
+        s.conn.dispose();
+        s.sync.dispose();
+      },
+    );
+
     test('R4: discarding a parked attachment is final', () async {
       final s = await setup();
       await s.sync.sendMessage('changed my mind', images: const [_image]);

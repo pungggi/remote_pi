@@ -16,6 +16,7 @@ import 'dart:typed_data';
 
 import 'package:app/data/local/boxes.dart';
 import 'package:app/data/local/records/message_record.dart';
+import 'package:app/data/local/records/parked_attachment_record.dart';
 import 'package:app/data/local/records/runtime_record.dart';
 import 'package:app/data/local/records/session_index_record.dart';
 import 'package:app/data/sync/sync_events.dart';
@@ -249,11 +250,16 @@ class SyncService extends Service {
   final Map<String, _AttachmentSend> _attachmentSends = {};
 
   /// Plan/189 — parked attachment sends (the Pi has not accepted them), per
-  /// session key, oldest first. In memory like the composer draft: they
-  /// survive a session switch and backgrounding. After an app restart the
-  /// ones whose optimistic row is still pending in the box are parked again
-  /// by [_reapPendingRow].
+  /// session key, oldest first. They survive a session switch and
+  /// backgrounding in this map, and an app kill in the durable
+  /// `parked_attachments` box: every park is written there and [activate]
+  /// reads them back. A send that was on the wire when the app died is still
+  /// parked again from its pending row by [_reapPendingRow] (first image).
   final Map<String, List<_AttachmentSend>> _parkedAttachments = {};
+
+  /// Plan/189 — the order given to the last park written to the durable box.
+  /// Rises with the clock and never repeats inside a process.
+  int _parkOrder = 0;
   Timer? _turnEndSendTimer;
   final StreamController<List<PendingAttachment>> _pendingAttachmentsController =
       StreamController<List<PendingAttachment>>.broadcast();
@@ -763,9 +769,12 @@ class SyncService extends Service {
     _activeEpk = epk;
     _activeRoomId = room;
     await _loadIndex();
+    _writeRuntime();
+    // Plan/189 — the composer now shows this session's parked attachments
+    // (those this process does not hold in memory come from the durable
+    // box), and anything that only waited for a connection leaves if there
+    // is one.
     _restoreParked(epk, room);
-    _writeRuntime(); this session's parked attachments,
-    // and anything that only waited for a connection leaves if there is one.
     _emitPendingAttachments();
     _sendParkedWhenReady();
   }
@@ -1067,6 +1076,57 @@ class SyncService extends Service {
     // the send, so check now.
     if (status == PendingAttachmentStatus.queuedUntilTurnEnd) {
       _scheduleTurnEndSends();
+    }
+  }
+
+  /// Plan/189 (M7) — write a park to the durable box, in the composer's
+  /// order. A park the OS kill would have lost is on disk from here on.
+  void _persistParked(_AttachmentSend parked) {
+    final status = parked.status;
+    if (status == null) return;
+    final now = DateTime.now().microsecondsSinceEpoch;
+    _parkOrder = _parkOrder < now ? now : _parkOrder + 1;
+    _boxes.putParkedAttachment(
+      ParkedAttachmentRecord(
+        epk: parked.epk,
+        room: parked.room,
+        id: parked.id,
+        text: parked.text,
+        images: parked.images,
+        behavior: parked.behavior,
+        status: status,
+        detail: parked.detail,
+        order: _parkOrder,
+      ),
+    );
+  }
+
+  void _forgetPersistedParked(String id) =>
+      _boxes.forgetParkedAttachment(id);
+
+  /// Plan/189 (M7) — read this session's parked attachments back from the
+  /// durable box, as they were when the app died. The memory of this process
+  /// is the newer one: it wins for an id it already holds.
+  void _restoreParked(String epk, String room) {
+    final list = _parkedAttachments.putIfAbsent(
+      LocalBoxes.sessionKey(epk, room),
+      () => <_AttachmentSend>[],
+    );
+    for (final record in _boxes.parkedAttachments(epk, room)) {
+      if (_parkOrder < record.order) _parkOrder = record.order;
+      if (list.any((s) => s.id == record.id)) continue;
+      list.add(
+        _AttachmentSend(
+          epk: record.epk,
+          room: record.room,
+          id: record.id,
+          text: record.text,
+          images: record.images,
+          behavior: record.behavior,
+          status: record.status,
+          detail: record.detail,
+        ),
+      );
     }
   }
 
@@ -1650,7 +1710,7 @@ class SyncService extends Service {
     if (_parkedAttachments.remove(LocalBoxes.sessionKey(epk, room)) != null) {
       _emitPendingAttachments();
     }
-    _forgetPersistedParkedOfSession(LocalBoxes.sessionKey(epk, room));
+    _boxes.forgetParkedAttachments(epk, room);
     // Plan/111 — reset truncation state on session clear.
     if (_truncated) {
       _truncated = false;
