@@ -62,6 +62,23 @@ late Directory _dir;
 Future<void> _settle() =>
     Future<void>.delayed(const Duration(milliseconds: 30));
 
+/// Plan/189 review, item 13: waits until [ready] holds (10 ms steps, 5 s
+/// limit). The writer's chain is Hive I/O, and the rows of a turn or of a
+/// history merge land one write at a time. A fixed 30 ms read the box before
+/// they had.
+Future<void> _until(
+  bool Function() ready, [
+  Duration limit = const Duration(seconds: 5),
+]) async {
+  final deadline = DateTime.now().add(limit);
+  while (!ready()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException('condition not reached within $limit');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
 void main() {
   setUpAll(() async {
     _dir = Directory.systemTemp.createTempSync('rp_v2_sync_');
@@ -1467,6 +1484,14 @@ void main() {
       // Only part of the answer streamed through (frames lost).
       s.ch.push(AgentChunk(inReplyTo: 'u1', delta: 'the final answ'));
       s.ch.push(AgentDone(inReplyTo: 'u1', text: 'the final answer'));
+      // Plan/189 review, item 13: the streamed part and the healed tail are
+      // two rows behind the echo's on the writer's chain, each a Hive write.
+      // A fixed 30 ms read the box before either had landed.
+      String assistantText() => messages(s.epk)
+          .where((m) => m.role == MsgRole.assistant)
+          .map((m) => m.text)
+          .join();
+      await _until(() => assistantText() == 'the final answer');
       await _settle();
 
       final texts = messages(s.epk)
