@@ -4049,6 +4049,66 @@ describe("multi-channel broadcast (W2D)", () => {
         expect(setModel).toHaveBeenCalledTimes(1);
       });
 
+      test("F2: a held message that a relay stop drops gives its id back, so the send again runs", async () => {
+        await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-then-relay-stop", text: "try again" });
+        await tick();
+        expect(ext.heldUserMessages).toHaveLength(1);
+
+        await _stopForTest(makeMockCtx());
+        expect(ext.handledMessageIds.has("held-then-relay-stop")).toBe(false);
+
+        // The relay is back and the user sends the message again under its id.
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "idle");
+        appMessage({ id: "held-then-relay-stop", text: "try again" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(sendUserMessage).toHaveBeenLastCalledWith("try again", { deliverAs: "steer" });
+      });
+
+      test("F2: a follow-up and a held message that a new session drops give their ids back", async () => {
+        const { harness, sendUserMessage } = await paired();
+        await seedWorkingTurn(harness);
+        parkFollowUpWithImage();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-then-new-session", text: "after the new chat" });
+        await tick();
+        expect(ext.pendingFollowUps).toHaveLength(1);
+        expect(ext.heldUserMessages).toHaveLength(1);
+
+        _resetSessionForNewForTest("x-f2");
+        expect(ext.handledMessageIds.has("msg-followup-image")).toBe(false);
+        expect(ext.handledMessageIds.has("held-then-new-session")).toBe(false);
+
+        _sdkProbe(() => "idle");
+        appMessage({ id: "msg-followup-image", text: "then also look at this", images: IMAGES });
+        appMessage({ id: "held-then-new-session", text: "after the new chat" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2);
+      });
+
+      test("F2: a held message whose handoff the SDK refuses gives its id back", async () => {
+        const { sendUserMessage } = await paired();
+        _sdkProbe(() => "compacting");
+        appMessage({ id: "held-then-refused", text: "no model today" });
+        await tick();
+        sendUserMessage.mockImplementationOnce(() => {
+          throw new Error("No API key found");
+        });
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        _sdkProbe(() => "idle");
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        expect(framesSince(mark).some((f) => f.type === "error")).toBe(true);
+        expect(ext.handledMessageIds.has("held-then-refused")).toBe(false);
+
+        appMessage({ id: "held-then-refused", text: "no model today" });
+        await tick();
+        expect(sendUserMessage).toHaveBeenCalledTimes(2);
+      });
+
 
     });
 

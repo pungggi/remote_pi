@@ -1553,6 +1553,14 @@ function _holdUserMessage(
   _armHeldFlush();
 }
 
+/** Review F2 — messages the phone was told are accepted will not run after
+ *  all: the relay stopped, another session started, or the handoff was
+ *  refused. Forget their ids. The next send under such an id must run, not
+ *  be confirmed as delivered. Ids of messages that did run stay. */
+function _forgetHandledMessages(items: readonly { id: string }[]): void {
+  for (const item of items) ext.handledMessageIds.delete(item.id);
+}
+
 /** Tell the sender, or every owner when the message was held (no channel). */
 function _replyError(sender: PlainPeerChannel | null, error: ServerMessage): void {
   if (sender) sender.send(error);
@@ -1591,7 +1599,7 @@ function _announceReturnedMessages(taken: EchoedUnstarted): void {
   if (items.length === 0) return;
   // Plan/189 (M6) — none of these ran, and the app gives them back to the
   // user, who may send one again under its own id. That is a new send.
-  for (const item of items) ext.handledMessageIds.delete(item.id);
+  _forgetHandledMessages(items);
   _broadcastToActive({ type: "queued_returned", reason: "stopped", items });
 }
 
@@ -3149,6 +3157,8 @@ function _goIdle(byeReason?: import("./protocol/types.js").ByeReason): void {
   ext.waitingBridgeFlow = false;
   ext.pendingReceivedImagePreviews.length = 0;
   ext.pendingSteers = [];
+  // Review F2 — none of these runs now: their ids go with them.
+  _forgetHandledMessages([...ext.pendingFollowUps, ...ext.heldUserMessages]);
   ext.pendingFollowUps = [];
   // Plan/189 — a stop ends this remote session: nothing held is handed over later.
   _forgetHeldUserMessages();
@@ -8071,6 +8081,8 @@ function _resetSessionForNew(inReplyTo: string): void {
   ext.messageBuffer = [];
   ext.historyIndex = null; // new session rotates to a new `.jsonl`; drop the cache
   ext.pendingSteers = [];
+  // Review F2 — none of these runs in this session: their ids go with them.
+  _forgetHandledMessages([...ext.pendingFollowUps, ...ext.heldUserMessages]);
   ext.pendingFollowUps = [];
   // Plan/189 — another session: nothing held may cross into it.
   _forgetHeldUserMessages();
