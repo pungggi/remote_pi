@@ -83,6 +83,11 @@ Probed with an in-memory session and a fake provider, on 1.10.0 (the CI
 lockfile) and 1.11.0 (the install). The event traces are identical. Line
 numbers are `dist/core/agent-session.js` of 1.11.0.
 
+Reproduce with `node scripts/sdk-prompt-gate-probe.mjs` in `pi-extension/`.
+Pass the path of another install to compare versions. The probe is a manual
+tool: it is not part of the build or the test run, and it writes nothing
+under the real `~/.pi`.
+
 - **Steer and follow-up carry images.** `_queueSteer` (L1973) and
   `_queueFollowUp` (L1988) push the images next to the text. The run loop
   delivers them, and the user row keeps its image.
