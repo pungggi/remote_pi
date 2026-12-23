@@ -284,7 +284,8 @@ No new dependency on either side.
    - **flutter analyze**: 4 infos, all present on `main` before this
      plan (`protocol.dart`, `chat_page.dart`, `font_scale.dart`,
      `home_viewmodel.dart`). 0 new.
-   - **flutter test**: 1489 passed, 0 failed. 26 of them are new.
+   - **flutter test**: 1490 passed, 0 failed. 27 of them are new (composer
+     10, data 14, ViewModel 3).
    - **npm run typecheck**: clean.
    - **npm test**: 2111 passed, 15 failed, 35 skipped. The 15 also fail on
      the untouched base on this machine (run twice before any change).
