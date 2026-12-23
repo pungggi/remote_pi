@@ -3262,11 +3262,11 @@ describe("multi-channel broadcast (W2D)", () => {
   //    L1988) push them next to the text and the run loop drains them.
   //  - `agent_end` fires while the run is still active (`_isAgentRunActive`
   //    only drops in `_emitAgentSettled`, L787). A plain `prompt()` there is
-  //    rejected by `_queuePrompt` (L1862) and the message is lost; with a
+  //    rejected by `_queuePrompt` (L1861) and the message is lost; with a
   //    deliverAs it is queued and runs before the run settles.
-  //  - `prompt()` throws while a manual compaction runs (L1790). The handler
+  //  - `prompt()` throws while a manual compaction runs (L1791). The handler
   //    `session_compact` is emitted BEFORE the compaction state is cleared
-  //    (L2490 vs L2503), so even that handler is too early to hand off.
+  //    (L2495 vs L2511), so even that handler is too early to hand off.
   //  - `pi.sendUserMessage()` returns void; an async rejection is reported
   //    only to the host's error listener (L2965), never to extensions.
   describe("plan/189: attachments while a turn is running", () => {

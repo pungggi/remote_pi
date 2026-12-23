@@ -1336,10 +1336,10 @@ function _handOffUserMessage(
 // it. Two such moments exist (agent-session.js, 1.11.0):
 //
 //  - a manual compaction (`/compact`, RPC, `ctx.compact()`): `prompt()` throws
-//    "Cannot submit a prompt while compaction is in progress" (L1790) until
+//    "Cannot submit a prompt while compaction is in progress" (L1791) until
 //    the compaction is over;
 //  - the `session_compact` handler itself: the SDK emits it BEFORE it clears
-//    the compaction state (L2490 vs L2503), so a handoff from there is dropped
+//    the compaction state (L2495 vs L2511), so a handoff from there is dropped
 //    the same way.
 //
 // A message handed over in that window was echoed to the phone as accepted
