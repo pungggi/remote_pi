@@ -1417,6 +1417,8 @@ async function _deliverImageUserMessage(
   );
   if (!wake.ok) {
     if (seededTurnId) ext.currentTurnId = previousTurnId;
+    // Review F2 — nothing ran: the id must not swallow a retry.
+    ext.handledMessageIds.delete(msg.id);
     const error: ServerMessage = {
       type: "error",
       code: "internal_error",
@@ -1460,6 +1462,8 @@ function _handOffUserMessage(
   const wake = _wakeAgent(msg.text, `app user_message id=${msg.id}`, "steer");
   if (!wake.ok) {
     if (seededTurnId) ext.currentTurnId = previousTurnId;
+    // Review F2 — nothing ran: the id must not swallow a retry.
+    ext.handledMessageIds.delete(msg.id);
     const error: ServerMessage = {
       type: "error",
       code: "internal_error",
@@ -6091,6 +6095,12 @@ async function _sendWithModelOverride(
   echo = true,
 ): Promise<void> {
   const override = msg.model;
+  // Review F2 — a refusal here means nothing runs: the id must not swallow
+  // a retry.
+  const refuse = (error: ServerMessage): void => {
+    ext.handledMessageIds.delete(msg.id);
+    _replyError(sender, error);
+  };
   if (!override || !ext.pi) return;
   const ctx = (ext.lastEventCtx ?? ext.lastCtx) as ActionCtx | null;
   let reg: ActionModelRegistry;
@@ -6100,7 +6110,7 @@ async function _sendWithModelOverride(
     // unhandled rejection with no reply to the client. Catch it here instead.
     reg = ctx?.modelRegistry ?? (await ensureModelRegistry());
   } catch (err) {
-    _replyError(sender, {
+    refuse({
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
@@ -6113,7 +6123,7 @@ async function _sendWithModelOverride(
   try { await reg.refresh(); } catch { /* malformed models.json — best effort */ }
   const chosen = reg.find(override.provider, override.id);
   if (!chosen) {
-    _replyError(sender, {
+    refuse({
       type: "error",
       code: "internal_error",
       in_reply_to: msg.id,
@@ -6127,11 +6137,11 @@ async function _sendWithModelOverride(
     ok = await ext.pi.setModel(chosen as FullSdkModel);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    _replyError(sender, { type: "error", code: "internal_error", in_reply_to: msg.id, message: `setModel failed: ${detail}` });
+    refuse({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `setModel failed: ${detail}` });
     return;
   }
   if (!ok) {
-    _replyError(sender, { type: "error", code: "no_auth", in_reply_to: msg.id, message: `no auth configured for ${override.provider}/${override.id}` });
+    refuse({ type: "error", code: "no_auth", in_reply_to: msg.id, message: `no auth configured for ${override.provider}/${override.id}` });
     return;
   }
   // Explicitly broadcast the temp model so the app header shows it for the
@@ -6164,7 +6174,7 @@ async function _sendWithModelOverride(
   if (!wake.ok) {
     ext.currentTurnId = previousTurnId;
     await _revertModelOverride();
-    _replyError(sender, { type: "error", code: "internal_error", in_reply_to: msg.id, message: `Agent rejected incoming message: ${wake.detail}` });
+    refuse({ type: "error", code: "internal_error", in_reply_to: msg.id, message: `Agent rejected incoming message: ${wake.detail}` });
     return;
   }
   if (echo) _echoUserMessage(msg, false);
@@ -7490,6 +7500,12 @@ export function _routeClientMessageFrom(
         _echoUserMessage(msg, ext.handledMessageIds.get(msg.id) === true, true);
         break;
       }
+      // Review F1 — noted here, before the first await. An attachment on an
+      // idle Pi awaits its preview and a model override awaits its switch
+      // before they are echoed: a repeat inside that window must not reach
+      // the SDK twice. A refused handoff takes the id back out, so that a
+      // retry can run.
+      _rememberHandledMessage(msg, shouldSteer);
 
       // Plan/189 (M4c) — what arrived earlier still waits for the SDK, so it
       // goes first. Flush it now; what has to keep waiting, this message

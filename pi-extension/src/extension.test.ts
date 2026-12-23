@@ -4001,6 +4001,57 @@ describe("multi-channel broadcast (W2D)", () => {
       });
     });
 
+    describe("review round 3: the M6 window, dropped sends, and a Stop inside a handoff", () => {
+      const cancelFrom = (id: string) => relayRef.current!.emit("message", JSON.stringify({
+        peer: OWNER,
+        ct: Buffer.from(JSON.stringify({ type: "cancel", id, target_id: "turn" })).toString("base64"),
+      }));
+      const OVERRIDE = { provider: "test-prov", id: "test-model" };
+      function overrideCtx(): void {
+        ext.lastEventCtx ??= {} as never;
+        Object.assign(ext.lastEventCtx as object, {
+          modelRegistry: {
+            refresh: async () => undefined,
+            find: (provider: string, id: string) =>
+              provider === OVERRIDE.provider && id === OVERRIDE.id
+                ? { provider, id, name: "Test Model" }
+                : undefined,
+          },
+          getModel: () => ({ provider: "orig", id: "orig-model", name: "Orig" }),
+        });
+      }
+
+      test("F1: the same attachment id twice, before the first echo, reaches the SDK once", async () => {
+        const { sendUserMessage } = await paired();
+        const mark = relayRef.current!.send.mock.calls.length;
+
+        appMessage({ id: "img-twice", text: "look", images: IMAGES });
+        appMessage({ id: "img-twice", text: "look", images: IMAGES });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        // Both sends are answered with the echo.
+        expect(framesSince(mark).filter((f) => f.type === "user_message")).toHaveLength(2);
+      });
+
+      test("F1: the same id twice, while a model override is awaited, reaches the SDK once", async () => {
+        const { sendUserMessage } = await paired();
+        const setModel = vi.fn(async () => true);
+        _setPiForTest({ sendUserMessage, sendMessage: () => undefined, setModel });
+        overrideCtx();
+
+        appMessage({ id: "ov-twice", text: "use the other model", model: OVERRIDE });
+        appMessage({ id: "ov-twice", text: "use the other model", model: OVERRIDE });
+        await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        await tick();
+
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        expect(setModel).toHaveBeenCalledTimes(1);
+      });
+
+
+    });
+
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {
       const { sendUserMessage } = await paired();
       _sdkProbe(() => "compacting");
