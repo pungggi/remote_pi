@@ -88,6 +88,71 @@ class QueuedMsg {
   int get hashCode => Object.hash(id, text, editable, createdAt);
 }
 
+/// Plan/189 — why the phone still holds an attachment the Pi has not
+/// accepted. Protocol-free like [QueuedMsg]: the SyncService queue owns the
+/// sends, the composer only shows them.
+enum PendingAttachmentStatus {
+  /// No channel when the user pressed send. It leaves when the relay is back.
+  waitingForConnection,
+
+  /// The Pi runs an extension that cannot follow up with an attachment. It
+  /// leaves as a new turn when the turn ends.
+  queuedUntilTurnEnd,
+
+  /// The Pi did not confirm the send, refused it, or the turn was stopped.
+  /// It stays until the user sends it again or discards it.
+  notDelivered,
+}
+
+/// Plan/189 — an attachment send the Pi has not accepted, shown above the
+/// composer until it leaves. [id] is the message id and stays the same over
+/// every attempt, so the echo of any attempt confirms the one message.
+class PendingAttachment {
+  final String id;
+  final String text;
+  final List<MessageImage> images;
+  final PendingAttachmentStatus status;
+
+  /// For [PendingAttachmentStatus.notDelivered]: what happened, in the
+  /// user's words (the Pi's own reason when it gave one).
+  final String? detail;
+
+  const PendingAttachment({
+    required this.id,
+    required this.text,
+    required this.images,
+    required this.status,
+    this.detail,
+  });
+
+  /// True when the send leaves without the user: as soon as the relay is
+  /// back, or as soon as the turn ends.
+  bool get leavesByItself =>
+      status == PendingAttachmentStatus.waitingForConnection ||
+      status == PendingAttachmentStatus.queuedUntilTurnEnd;
+
+  @override
+  bool operator ==(Object other) =>
+      other is PendingAttachment &&
+      other.id == id &&
+      other.text == text &&
+      _sameImages(other.images, images) &&
+      other.status == status &&
+      other.detail == detail;
+
+  // Element-wise: two builds of one parked send hold equal image lists.
+  static bool _sameImages(List<MessageImage> a, List<MessageImage> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(id, text, Object.hashAll(images), status, detail);
+}
+
 class UserMsg extends ChatMessage {
   final String text;
   final UserMsgStatus status;

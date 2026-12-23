@@ -633,6 +633,11 @@ class ChatPage extends StatelessWidget {
       queuedMessages: isReady ? state.queuedMessages : const [],
       onSetQueued: vm.queueMessage,
       onClearQueued: vm.clearQueuedMessage,
+      // Plan/189 — attachments the Pi has not accepted, listed above the
+      // composer. The SyncService queue owns them; the page only forwards.
+      pendingAttachments: isReady ? state.pendingAttachments : const [],
+      onRetryPendingAttachment: vm.retryPendingAttachment,
+      onDiscardPendingAttachment: vm.discardPendingAttachment,
       // Plan/29 — hold-to-talk voice input. The VM is route-scoped (bound in
       // app_router alongside ChatViewModel); InputBar listens to it directly,
       // so a read() is enough here.

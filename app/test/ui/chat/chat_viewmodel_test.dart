@@ -976,4 +976,105 @@ void main() {
       conn.dispose();
     },
   );
+
+  test(
+    'plan/189 R2: parked attachments reach the chat state',
+    () async {
+      final ch = _FakeChannel();
+      final storage = _FakeStorage();
+      final conn = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: storage,
+      );
+      final boxes = LocalBoxes();
+      final sync = SyncService(conn, boxes);
+      final read = SessionReadRepository(boxes);
+      final prefs = Preferences(_FakeSecureStorage());
+      const room = 'p189';
+      await prefs.setSelectedPeerEpk(_peer.remoteEpk);
+      await prefs.setSelectedRoom(epk: _peer.remoteEpk, roomId: room);
+
+      conn.adopt(ch, _peer);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final vm = ChatViewModel(read, sync, conn, prefs, storage);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect((vm.state as ChatReady).pendingAttachments, isEmpty);
+
+      // The Pi refuses the attachment: the composer lists it as pending.
+      const image = MessageImage(data: 'aW1n', mime: 'image/png');
+      await vm.sendMessage('look', images: const [image]);
+      final id = ch.sent.whereType<UserMessage>().last.id;
+      ch.push(
+        ErrorMessage(
+          inReplyTo: id,
+          code: 'internal_error',
+          message: 'Agent rejected incoming message: no model',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final parked = (vm.state as ChatReady).pendingAttachments;
+      expect(parked, hasLength(1));
+      expect(parked.single.id, id);
+      expect(parked.single.images, const [image]);
+      expect(parked.single.status, PendingAttachmentStatus.notDelivered);
+
+      // The composer's discard reaches the queue.
+      vm.discardPendingAttachment(id);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect((vm.state as ChatReady).pendingAttachments, isEmpty);
+
+      vm.dispose();
+      sync.dispose();
+      conn.dispose();
+    },
+  );
+
+  test(
+    'plan/189 R3: an attachment sent through the ViewModel while working keeps the turn running and rides the wire',
+    () async {
+      final ch = _FakeChannel();
+      final storage = _FakeStorage();
+      final conn = ConnectionManager(
+        factory: (_, _) async => ch,
+        storage: storage,
+      );
+      final boxes = LocalBoxes();
+      final sync = SyncService(conn, boxes);
+      final read = SessionReadRepository(boxes);
+      final prefs = Preferences(_FakeSecureStorage());
+      const room = 'p189b';
+      await prefs.setSelectedPeerEpk(_peer.remoteEpk);
+      await prefs.setSelectedRoom(epk: _peer.remoteEpk, roomId: room);
+
+      conn.adopt(ch, _peer);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final vm = ChatViewModel(read, sync, conn, prefs, storage);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      ch.push(UserInput(id: 'run-1', text: 'primary'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(vm.isWorking, isTrue);
+
+      const image = MessageImage(data: 'aW1n', mime: 'image/png');
+      await vm.sendMessage(
+        'steer pic',
+        images: const [image],
+        streamingBehavior: UserMessageStreamingBehavior.steer,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final sent = ch.sent.whereType<UserMessage>().last;
+      expect(sent.streamingBehavior, UserMessageStreamingBehavior.steer);
+      expect(sent.images?.single.data, image.data);
+      // A steer does not start a turn of its own.
+      expect(vm.cancelTargetId, 'run-1');
+      expect((vm.state as ChatReady).pendingAttachments, isEmpty);
+
+      vm.dispose();
+      sync.dispose();
+      conn.dispose();
+    },
+  );
 }

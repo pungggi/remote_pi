@@ -40,6 +40,8 @@ class ChatViewModel extends ViewModel<ChatState> {
   StreamSubscription<StreamingMessage?>? _streamingSub;
   StreamSubscription<bool>? _workingSub;
   StreamSubscription<List<QueuedMsg>>? _queuedSub;
+  // Plan/189 — attachment sends the Pi has not accepted (the SyncService queue).
+  StreamSubscription<List<PendingAttachment>>? _pendingAttachmentsSub;
   StreamSubscription<SessionEvent>? _eventSub;
   StreamSubscription<ExtensionUiRequest>? _uiReqSub;
   StreamSubscription<Map<String, List<RoomInfo>>>? _roomsSub;
@@ -67,6 +69,7 @@ class ChatViewModel extends ViewModel<ChatState> {
   StreamingMessage? _streaming;
   bool _working = false;
   List<QueuedMsg> _queuedMessages = const [];
+  List<PendingAttachment> _pendingAttachments = const [];
   // Plan/129 — the pending ask_user request itself now lives in the
   // SyncService (durable SSOT — SyncService.currentExtensionUiRequest) and is
   // read live in [_compose]. We only track the submit-result error here.
@@ -89,6 +92,7 @@ class ChatViewModel extends ViewModel<ChatState> {
     _streamingSub = _sync.streamingStream.listen(_onStreaming);
     _workingSub = _sync.workingStream.listen(_onWorking);
     _queuedSub = _sync.queuedStream.listen(_onQueued);
+    _pendingAttachmentsSub = _sync.pendingAttachmentsStream.listen(_onPendingAttachments);
     _eventSub = _sync.events.listen(_onEvent);
     _uiReqSub = _sync.extensionUiRequestStream.listen(_onExtensionUiRequest);
     // Plan/111 — track session history truncation state.
@@ -164,6 +168,19 @@ class ChatViewModel extends ViewModel<ChatState> {
       (isWorking ? 'working' : null);
 
   List<QueuedMsg> get queuedMessages => _queuedMessages;
+
+  /// Plan/189 — attachments the Pi has not accepted, waiting in the composer.
+  List<PendingAttachment> get pendingAttachments => _pendingAttachments;
+
+  /// Plan/189 — drop a parked attachment for good (the X on its row).
+  void discardPendingAttachment(String id) {
+    unawaited(_sync.discardPendingAttachment(id));
+  }
+
+  /// Plan/189 — send a parked attachment again now (the retry on its row).
+  void retryPendingAttachment(String id) {
+    unawaited(_sync.retryPendingAttachment(id));
+  }
   String? get queuedText =>
       _queuedMessages.isEmpty ? null : _queuedMessages.first.text;
 
@@ -230,6 +247,9 @@ class ChatViewModel extends ViewModel<ChatState> {
     _streaming = _sync.streaming;
     _working = _sync.isWorking;
     _queuedMessages = _sync.queuedMessages;
+    // Plan/189 — seeded after activate() for the same reason: it is this
+    // session's list, not the previous chat's.
+    _pendingAttachments = _sync.pendingAttachments;
     _msgsSub = _read.watchMessages(epk, roomId).listen(_onMessages);
     _runtimeSub = _read.watchRuntime(epk, roomId).listen(_onRuntime);
 
@@ -347,6 +367,11 @@ class ChatViewModel extends ViewModel<ChatState> {
 
   void _onQueued(List<QueuedMsg> messages) {
     _queuedMessages = messages;
+    _recompute();
+  }
+
+  void _onPendingAttachments(List<PendingAttachment> pending) {
+    _pendingAttachments = pending;
     _recompute();
   }
 
@@ -472,6 +497,7 @@ class ChatViewModel extends ViewModel<ChatState> {
       pendingUiError: _pendingUiError,
       truncated: _truncated,
       askRecovery: _needsAskRecovery,
+      pendingAttachments: _pendingAttachments,
     );
   }
 
@@ -547,6 +573,7 @@ class ChatViewModel extends ViewModel<ChatState> {
     _streaming = null;
     _working = false;
     _queuedMessages = const [];
+    _pendingAttachments = const [];
     _recompute();
     await _sync.clearActiveSession();
   }
@@ -572,6 +599,7 @@ class ChatViewModel extends ViewModel<ChatState> {
     _streamingSub?.cancel();
     _workingSub?.cancel();
     _queuedSub?.cancel();
+    _pendingAttachmentsSub?.cancel();
     _eventSub?.cancel();
     _uiReqSub?.cancel();
     _truncatedSub?.cancel();

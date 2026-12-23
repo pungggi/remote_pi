@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/data/share/composer_draft.dart';
@@ -69,6 +70,18 @@ class InputBar extends StatefulWidget {
   final void Function(String text)? onSetQueued;
   final void Function(String id)? onClearQueued;
 
+  /// Plan/189 — attachment sends of this session that the Pi has not
+  /// accepted. Each is listed above the composer until it leaves. Empty in
+  /// tests that do not care.
+  final List<PendingAttachment> pendingAttachments;
+
+  /// Plan/189 — send a parked attachment again now. Null hides the retry
+  /// control (it is only offered for a send that will not leave by itself).
+  final void Function(String id)? onRetryPendingAttachment;
+
+  /// Plan/189 — drop a parked attachment for good (the X on its row).
+  final void Function(String id)? onDiscardPendingAttachment;
+
   /// Plan/29 — voice-input ViewModel. When null the mic falls back to the
   /// legacy [onStartAudio] tap (and existing tests pump InputBar without it).
   final VoiceInputViewModel? voice;
@@ -82,7 +95,8 @@ class InputBar extends StatefulWidget {
   final AttachmentViewModel? attachment;
 
   /// Plan/30 — open the Camera/Gallery sheet. Null disables the attach
-  /// button (offline/streaming); vision/has-image gating is internal.
+  /// button (offline); an attachment already waiting greys it. It stays
+  /// usable while a turn is working or the agent waits for input (plan/189).
   final VoidCallback? onOpenAttach;
 
   /// Plan/30-followup — paste an image from the clipboard (e.g. a
@@ -119,6 +133,9 @@ class InputBar extends StatefulWidget {
     this.queuedMessages = const [],
     this.onSetQueued,
     this.onClearQueued,
+    this.pendingAttachments = const [],
+    this.onRetryPendingAttachment,
+    this.onDiscardPendingAttachment,
     this.voice,
     this.onVoiceHint,
     this.attachment,
@@ -429,16 +446,26 @@ class _InputBarState extends State<InputBar> {
     // pi-multimodal-proxy) add image support to text-only models WITHOUT
     // flipping that flag (fallback mode routes images to a vision model),
     // so the gate was unreliable and hid a working feature. The button now
-    // gates only on channel availability, not streaming, and no image
-    // already attached.
+    // gates only on channel availability and no image already attached.
+    // Plan/189: NOT on the session status any more. While the turn is
+    // working (or the agent waits for input) the attachment simply waits in
+    // the composer like anywhere else, and leaves as steer, follow-up or a
+    // normal message, whichever the state is when the user presses send.
     final hasImage = attachState is AttachmentAttached;
     final hasContent = !_empty || hasImage;
     final attachEnabled =
         widget.onOpenAttach != null &&
         canInteract &&
-        !widget.streaming &&
         !showStrip &&
         !hasImage;
+
+    // Plan/189 — an attachment waits in the composer as "pending" and says
+    // how it will leave while a turn is running.
+    final attachmentStatus = !widget.streaming
+        ? 'Pending'
+        : _steerMode == _SteerMode.followUp
+        ? 'Pending · follows the running turn'
+        : 'Pending · steers the running turn';
 
     final showQuickActions =
         _empty &&
@@ -482,6 +509,17 @@ class _InputBarState extends State<InputBar> {
                 _AttachmentPreview(
                   images: attachState.images,
                   onRemoveAt: widget.attachment!.removeImageAt,
+                  status: attachmentStatus,
+                ),
+              // Plan/189 — attachments the Pi has not accepted, oldest first.
+              for (final parked in widget.pendingAttachments)
+                _PendingAttachmentRow(
+                  key: ValueKey('pending-attachment-${parked.id}'),
+                  attachment: parked,
+                  onRetry: parked.leavesByItself
+                      ? null
+                      : widget.onRetryPendingAttachment,
+                  onDiscard: widget.onDiscardPendingAttachment,
                 ),
               for (final item in widget.queuedMessages)
                 _QueuedMessagePreview(
@@ -1020,10 +1058,10 @@ class _ModelSendSheet extends StatelessWidget {
 }
 
 /// Plan/30 — the attach (paperclip) button. Always visible; greyed + inert
-/// when [enabled] is false (offline/streaming, or an image is already
-/// attached). A text-only model no longer greys it — runtime packages (e.g.
+/// when [enabled] is false (offline, or an image is already attached). A
+/// text-only model no longer greys it — runtime packages (e.g.
 /// pi-multimodal-proxy) can add image support without flipping the declared
-/// vision flag.
+/// vision flag. Plan/189: a working or waiting session no longer greys it.
 class _AttachButton extends StatelessWidget {
   const _AttachButton({required this.enabled, required this.onTap});
 
@@ -1055,33 +1093,241 @@ class _AttachButton extends StatelessWidget {
 
 /// Plan/30 — the composer image preview: rounded thumbnails with an "X"
 /// each to discard before sending (decision #4). Plan/105: renders N pages
-/// for a shared PDF in a horizontal scroll.
+/// for a shared PDF in a horizontal scroll. Plan/189: a status line above
+/// the thumbnails says the attachment is pending, and how it will leave
 class _AttachmentPreview extends StatelessWidget {
-  const _AttachmentPreview({required this.images, required this.onRemoveAt});
+  const _AttachmentPreview({
+    required this.images,
+    required this.onRemoveAt,
+    this.status,
+  });
 
   final List<PickedImage> images;
   final void Function(int index) onRemoveAt;
 
+  /// Plan/189 — "Pending", with how the attachment will be delivered while
+  /// a turn is running. Null shows no line.
+  final String? status;
+
   @override
   Widget build(BuildContext context) {
+    final status = this.status;
     return Padding(
       key: const Key('attach-preview'),
       padding: const EdgeInsets.only(left: 4, bottom: 10),
-      child: SizedBox(
-        height: 84,
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              for (var i = 0; i < images.length; i++)
-                _AttachmentThumb(
-                  key: ValueKey('attach-thumb-$i'),
-                  image: images[i],
-                  onRemove: () => onRemoveAt(i),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (status != null) ...[
+            Row(
+              key: const Key('attach-status-row'),
+              children: [
+                Icon(LucideIcons.clock, size: 12, color: context.colors.muted2),
+                const SizedBox(width: 5),
+                Text(
+                  status,
+                  key: const Key('attach-status'),
+                  style: TextStyle(
+                    fontFamily: kMonoFamily,
+                    fontSize: 11,
+                    color: context.colors.muted2,
+                  ),
                 ),
-            ],
+              ],
+            ),
+            const SizedBox(height: 6),
+          ],
+          // The thumbnail's discard "X" sits 4px above the thumbnail, so
+          // the strip keeps that room below the status line.
+          SizedBox(
+            height: 88,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (var i = 0; i < images.length; i++)
+                      _AttachmentThumb(
+                        key: ValueKey('attach-thumb-$i'),
+                        image: images[i],
+                        onRemove: () => onRemoveAt(i),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Plan/189 — one attachment the Pi has not accepted, listed above the
+/// composer until it leaves: what it is, why it is still here, and whether
+/// the user can send it again. An attachment that leaves by itself (when the
+/// relay is back, when the turn ends) offers no retry, only a discard.
+class _PendingAttachmentRow extends StatelessWidget {
+  const _PendingAttachmentRow({
+    super.key,
+    required this.attachment,
+    required this.onDiscard,
+    this.onRetry,
+  });
+
+  final PendingAttachment attachment;
+  final void Function(String id)? onRetry;
+  final void Function(String id)? onDiscard;
+
+  String get _status => switch (attachment.status) {
+    PendingAttachmentStatus.waitingForConnection =>
+      'Waiting for the relay. Sent as soon as Pi is reachable.',
+    PendingAttachmentStatus.queuedUntilTurnEnd =>
+      'Queued for after the turn. Sent when the turn ends.',
+    PendingAttachmentStatus.notDelivered =>
+      'Not delivered: ${attachment.detail ?? 'Pi did not confirm the send.'}',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final retry = onRetry;
+    final discard = onDiscard;
+    final notDelivered =
+        attachment.status == PendingAttachmentStatus.notDelivered;
+    final tint = notDelivered ? colors.warning : colors.accent;
+    final label = attachment.text.trim();
+    return Padding(
+      key: const Key('pending-attachment'),
+      padding: const EdgeInsets.only(left: 4, right: 4, bottom: 10),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+        decoration: BoxDecoration(
+          color: tint.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: tint.withValues(alpha: 0.35)),
         ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _ParkedThumbnail(image: attachment.images.first),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (label.isNotEmpty) ...[
+                    Text(
+                      label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: colors.text,
+                        fontFamily: kMonoFamily,
+                        fontSize: 12,
+                        height: 1.25,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                  ],
+                  Text(
+                    _status,
+                    key: const Key('pending-attachment-status'),
+                    style: TextStyle(
+                      color: tint,
+                      fontFamily: kMonoFamily,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (retry != null) ...[
+              const SizedBox(width: 4),
+              SizedBox(
+                width: 28,
+                height: 28,
+                child: IconButton(
+                  key: const Key('pending-attachment-retry'),
+                  tooltip: 'Send again',
+                  padding: EdgeInsets.zero,
+                  iconSize: 16,
+                  splashRadius: 16,
+                  onPressed: () => retry(attachment.id),
+                  icon: Icon(LucideIcons.refreshCw, color: tint),
+                ),
+              ),
+            ],
+            const SizedBox(width: 2),
+            SizedBox(
+              width: 28,
+              height: 28,
+              child: IconButton(
+                key: const Key('pending-attachment-discard'),
+                tooltip: 'Discard attachment',
+                padding: EdgeInsets.zero,
+                iconSize: 16,
+                splashRadius: 16,
+                onPressed: discard == null
+                    ? null
+                    : () => discard(attachment.id),
+                icon: Icon(LucideIcons.x, color: colors.muted2),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Plan/189 — the first image of a parked attachment, from its base64 form.
+/// Bytes the decoder cannot read show the plain image glyph instead.
+class _ParkedThumbnail extends StatelessWidget {
+  const _ParkedThumbnail({required this.image});
+
+  final MessageImage image;
+
+  @override
+  Widget build(BuildContext context) {
+    Uint8List? bytes;
+    try {
+      bytes = base64Decode(image.data);
+    } on FormatException {
+      bytes = null;
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: 44,
+        height: 44,
+        child: bytes == null
+            ? ColoredBox(
+                color: context.colors.inputFill,
+                child: Icon(
+                  LucideIcons.image,
+                  size: 18,
+                  color: context.colors.muted2,
+                ),
+              )
+            : Image.memory(
+                bytes,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, _, _) => ColoredBox(
+                  color: context.colors.inputFill,
+                  child: Icon(
+                    LucideIcons.image,
+                    size: 18,
+                    color: context.colors.muted2,
+                  ),
+                ),
+              ),
       ),
     );
   }

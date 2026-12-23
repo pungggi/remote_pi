@@ -91,6 +91,11 @@ class ChatReady extends ChatState {
   /// no other state change (nothing else fires while the agent is blocked).
   final bool askRecovery;
 
+  /// Plan/189 — attachment sends of this session that the Pi has not
+  /// accepted. Listed above the composer until they leave (see
+  /// `PendingAttachment`). Identity compared, like [queuedMessages].
+  final List<PendingAttachment> pendingAttachments;
+
   String? get queuedText =>
       queuedMessages.isEmpty ? null : queuedMessages.first.text;
 
@@ -110,6 +115,7 @@ class ChatReady extends ChatState {
     this.pendingUiError,
     this.truncated = false,
     this.askRecovery = false,
+    this.pendingAttachments = const [],
   });
 
   ChatReady copyWith({
@@ -135,6 +141,7 @@ class ChatReady extends ChatState {
     bool clearPendingUiError = false,
     bool? truncated,
     bool? askRecovery,
+    List<PendingAttachment>? pendingAttachments,
   }) =>
       ChatReady(
         messages: messages ?? this.messages,
@@ -162,6 +169,7 @@ class ChatReady extends ChatState {
             : (pendingUiError ?? this.pendingUiError),
         truncated: truncated ?? this.truncated,
         askRecovery: askRecovery ?? this.askRecovery,
+        pendingAttachments: pendingAttachments ?? this.pendingAttachments,
       );
 
   @override
@@ -181,7 +189,20 @@ class ChatReady extends ChatState {
       other.pendingUiRequest == pendingUiRequest &&
       other.pendingUiError == pendingUiError &&
       other.truncated == truncated &&
-      other.askRecovery == askRecovery;
+      other.askRecovery == askRecovery &&
+      _samePendingAttachments(other.pendingAttachments, pendingAttachments);
+
+  // Element-wise: the queue emits a fresh list for every change, equal or not.
+  static bool _samePendingAttachments(
+    List<PendingAttachment> a,
+    List<PendingAttachment> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   @override
   int get hashCode => Object.hash(
@@ -200,6 +221,7 @@ class ChatReady extends ChatState {
         pendingUiError,
         truncated,
         askRecovery,
+        Object.hashAll(pendingAttachments),
       );
 }
 
