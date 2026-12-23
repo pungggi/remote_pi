@@ -3578,6 +3578,41 @@ describe("multi-channel broadcast (W2D)", () => {
       expect(updates).toHaveLength(1);
     });
 
+    test("R4: a failed AUTOMATIC compaction on an idle Pi closes the working bracket", async () => {
+      // The SDK emits turn_end/agent_end BEFORE it compacts automatically, so
+      // nothing closes the working=true that session_before_compact opened.
+      const { harness } = await paired();
+      for (const reason of ["threshold", "overflow", "auto"]) {
+        ext.agentRunActive = false;
+        harness.handler("session_before_compact")({ type: "session_before_compact" });
+        await tick();
+        expect(ext.myRoomMeta?.working).toBe(true);
+
+        harness.handler("session_compact_failed")({
+          type: "session_compact_failed",
+          reason,
+          aborted: false,
+        });
+        await tick();
+        expect(ext.myRoomMeta?.working, reason).toBe(false);
+      }
+    });
+
+    test("R4: a failed automatic compaction inside a live run leaves working to the run", async () => {
+      const { harness } = await paired();
+      harness.handler("session_before_compact")({ type: "session_before_compact" });
+      await tick();
+      ext.agentRunActive = true;
+      harness.handler("session_compact_failed")({
+        type: "session_compact_failed",
+        reason: "threshold",
+        aborted: false,
+      });
+      await tick();
+      expect(ext.myRoomMeta?.working).toBe(true);
+      ext.agentRunActive = false;
+    });
+
     test("R4: a stop forgets held messages, so none is handed into a later session", async () => {
       const { sendUserMessage } = await paired();
       _sdkProbe(() => "compacting");

@@ -4399,10 +4399,15 @@ export function onSessionCompact(event: SessionCompactEvent): void {
 /** Plan/189 — `session_before_compact` opened a `working` bracket. A manual
  *  compaction runs no turn, so when it fails nothing closed the bracket: the
  *  room stayed "working" for good, the app offered follow-ups to an idle Pi
- *  and parked them for a turn end that never came. Auto compaction
- *  (`threshold`, `overflow`) fails inside a run, which still owns the flag. */
+ *  and parked them for a turn end that never came. Automatic compaction
+ *  (`threshold`, `overflow`) runs after `agent_end`, so it leaves the same
+ *  stuck bracket unless a run is still live. */
 export function onSessionCompactFailed(event: { reason?: unknown }): void {
-  if (event?.reason !== "manual") return;
+  // The SDK compacts automatically AFTER agent_end (it already emitted turn_end
+  // and our timer cleared the run), so an auto failure on an idle Pi leaves the
+  // same stuck bracket. Only a run that is still live may keep the flag: its
+  // own turn_end closes it, and a retry turn raises it again at turn_start.
+  if (event?.reason !== "manual" && ext.agentRunActive) return;
   _publishWorking(false);
   // The SDK cleared its compaction state before this event: retry now.
   _retryRefusedHandOffs();
