@@ -95,6 +95,10 @@ App side (`app/`):
   question needs `No` and `Yes`.
 - **Plain editor drops its prefill.** `extension_ui_sheet.dart:749-757`
   shows an empty field, so the prefilled text cannot be edited.
+- **Requests were never dropped.** The app already opens a sheet for a plain
+  request and ships `value / confirmed / cancelled` back
+  (`sync_service.dart:761-789`, `extension_ui_sheet.dart:277-284`). That
+  part needed no change beyond the two points above.
 
 Candidate (a) of the brief is confirmed: the dialog is a `confirm` of
 another extension and that method is not forwarded. Candidates (b), (c)
@@ -184,10 +188,10 @@ construction: nothing new is sent.
 
 ## Steps with acceptance criteria
 
-1. **Failing test for the photo path**
-   - A foreign extension calls the runner-wrapped `ctx.ui.confirm` inside
-     `before_agent_start`, after a compaction, with an owner attached.
-   - Expected before the fix: no `extension_ui_request` reaches the owner.
+1. **Failing test for the photo path** (commit `7bf5c19d`, red)
+   - A foreign extension calls the runner-wrapped `ctx.ui.confirm` after a
+     compaction, with an owner attached.
+   - Before the fix: no `extension_ui_request` reaches the owner.
 2. **Mirror module**
    - Each method sends its frame with the right payload and no `ask`
      envelope.
@@ -199,13 +203,14 @@ construction: nothing new is sent.
    - Unattended headless: auto-cancel after the grace period, cancelled by
      an attaching owner.
    - `hasUI` false installs nothing. A frozen object installs nothing and
-     reports why.
+     reports why. A half-installed hook is rolled back.
 3. **Wiring**
    - `session_start`, `agent_start`, `turn_start` and relay start install
-     the hook once per `ctx.ui` object.
+     the hook once per `ctx.ui` object. A session replacement moves it.
    - A response for an unknown `rpui-` id answers with a terminal notify.
    - A late owner and a `session_sync` replay open prompts.
-   - `waiting_for_input` falls after a prompt answered from the phone.
+   - `waiting_for_input` falls after a prompt answered from the phone, also
+     for an editor, which has no signal to close.
 4. **App**
    - A plain confirm renders title and message with `No` and `Yes`.
    - `No` sends `confirmed: false`; the close button sends `cancelled`.
@@ -213,17 +218,115 @@ construction: nothing new is sent.
 5. **Verification**
    - `npm test` green, `npm run typecheck` clean.
    - `flutter analyze`: no new issues. `flutter test`: green.
+   - **Run vitest outside a Piper headless worker.** A worker inherits
+     `REMOTE_PI_DAEMON`, `REMOTE_PI_START_MODEL`, `PI_MODEL` and related
+     variables. They leak into vitest and fail about 14 unrelated tests in
+     `extension.test.ts` (model defaults, daemon auto-start). With those
+     variables cleared for the test process, the same suite is green.
+
+## Tests
+
+Every rule has tests named after it.
+
+`pi-extension/src/extension_ui_mirror.test.ts` (unit, 30 tests):
+
+- **R1**: confirm, select, input and editor each reach the client with their
+  question and no `ask` envelope. A session without a relay room passes every
+  dialog through untouched. Nothing is installed without a dialog-capable UI.
+  Installing twice yields the same mirror.
+- **R2**: the app's answer returns to the waiting call. Cancel returns the
+  cancel value and never waits. `No` is an answer, not a dismissal. First
+  answer wins.
+- **R3**: terminal, desktop answer wins. Terminal, app answer wins and the
+  desktop dialog is closed through its signal. Terminal, a prompt the app
+  never saw stays answerable. Headless, a local dialog that never resolves
+  does not block the app's answer. Editor without a signal. The caller's own
+  abort signal and options still reach the local dialog.
+- **R4**: unattended headless prompt is cancelled after the grace period and
+  reported. An attaching owner cancels the auto-cancel. A terminal session is
+  never auto-cancelled. A frozen UI object installs nothing and reports why.
+  A half-installed hook is rolled back.
+- **R5**: frames carry only the wire fields that existed before. pi-ask ids
+  and envelopes are left to the bridge. An older app's answer shapes resolve
+  the call.
+
+`pi-extension/src/extension.test.ts`, describe
+"plan/190: interactive Pi dialogs reach the remote client" (13 tests):
+
+- **Photo path**: "plan/190 photo path: a foreign ctx.ui.confirm in
+  before_agent_start, after a compaction, reaches the paired app and its
+  answer resolves the call". It failed before the fix. This is also the
+  "after a compaction" test of R3.
+- **R1**: a dialog that opened before the app attached is replayed on attach.
+  `session_sync` replays an open dialog.
+- **R2**: the desktop answer wins and dismisses the sheet on the phone.
+- **R3**: headless dialog answered from the app. Headless editor prompt still
+  releases the waiting flag.
+- **R4**: unattended dialog cancelled after the grace period with a logged
+  error. An app attaching within the grace period stops the auto-cancel.
+- **R5**: an older app's answer shapes resolve a mirrored dialog.
+- **Robustness**: session replacement moves the hook. A stale `ui_prompt_end`
+  keeps the waiting flag. A late answer gets a terminal notify. A pi-ask
+  answer still reaches the pi-ask bridge.
+
+`app/test/ui/chat/extension_ui_sheet_test.dart` (7 tests) and
+`app/test/ui/chat/extension_ui_viewmodel_test.dart` (3 tests):
+
+- **R1**: a plain confirm shows the question with No and Yes, plus a cancel
+  action. A plain select lists the options and submits the chosen one. A
+  plain editor starts with its prefill. A plain confirm opens the sheet.
+- **R2**: Yes answers `confirmed: true`. No answers `confirmed: false`. The
+  close button cancels. Cancel on a plain select ships `cancelled: true`.
+- **R4**: a dialog the desktop answered closes the sheet, also when the
+  terminal notify arrives first.
+- **R5**: a pi-ask flow keeps Cancel and Submit (older extension + new app).
 
 ## DoD
 
-- [ ] The photo path has a test that failed before the fix.
-- [ ] Each rule R1 to R5 has a test named after it.
+- [x] The photo path has a test that failed before the fix.
+- [x] Each rule R1 to R5 has a test named after it.
 - [ ] From the phone, with a terminal attached: the dialog appears as a
       card, either side can answer, the other side closes.
 - [ ] From the phone, headless: the dialog appears as a card and the answer
       continues the session.
-- [ ] CHANGELOG entries under Unreleased (root and app).
-- [ ] No version bump, no tag, no release.
+- [x] CHANGELOG entries under Unreleased (root and app).
+- [x] No version bump, no tag, no release.
+- [x] No file changed outside the worktree.
+
+## Verification
+
+Run on 2026-12-23 in the worktree, vitest with the headless-worker variables
+cleared (see step 5):
+
+| Check | Result |
+|---|---|
+| `npm run typecheck` | clean |
+| `npm test` (vitest, 129 files) | 2155 passed, 35 skipped, 3 timed out at 5 s |
+| `entry_lazy`, `supervisor`, `e2e` in isolation | 119 passed, 0 failed |
+| `flutter analyze` | 4 infos, all in files this plan does not touch |
+| `flutter test` | 1473 passed |
+
+The three timeouts are the known flaky files under a full parallel run
+(`entry_lazy`, `supervisor`, `e2e`). Each passes alone.
+
+**Real Pi runtime check.** The installed Pi 1.11.0 ran in RPC mode with an
+isolated agent dir and two probe extensions: one installs the mirror, the
+other plays pi-multimodal-proxy and calls `ctx.ui`. The probes are not part
+of the repo. Results:
+
+- **Shared object**: the second extension got the same `ctx.ui`, and its
+  `confirm` was writable. The wrapper was reached.
+- **Confirm**: the request was `{type, id, method, title, message}`. The
+  app's `confirmed: false` resolved the real RPC dialog to `false`, Pi
+  emitted `ui_prompt_end`, and the dismiss notify went out.
+- **Select, input, editor**: the chosen option, `undefined` after a cancel,
+  and the edited text. The editor produced no `ui_prompt_end`, which is why
+  the mirror releases the waiting flag itself.
+- **Headless hang, reproduced**: Pi's RPC stream still printed the four
+  `extension_ui_request` frames that `rpc_child.ts` ignores.
+
+Not verified: anything on a real phone or with a real terminal. See the
+pull request for the list.
 
 ## Limitations
 
@@ -253,3 +356,7 @@ construction: nothing new is sent.
   model and a late app learn why a step was skipped.
 - **Option descriptions** for `select`, as an additive field, once Pi's
   `select` offers more than labels.
+- **Test isolation for headless workers**: clear `REMOTE_PI_DAEMON`,
+  `REMOTE_PI_START_MODEL` and the `PI_*` variables in
+  `pi-extension/src/test_home_setup.ts`, the way PR #196 did for
+  `REMOTE_PI_DIRECT_CONFIG`.
