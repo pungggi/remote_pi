@@ -416,6 +416,19 @@ No new dependency on either side.
   the turn is one of those calls.
 - **UI strings are English literals**, like the rest of `InputBar`.
 
+## Device check
+
+- **2026-12-23, 16:44 CET: the owner confirms point 1 on the phone, on the
+  compatibility path.** App 1.6.9 talked to a computer that still ran
+  remote-pi 0.10.19. A photo (1568 x 2090, 100-degree rotation) was attached
+  in the app and arrived in the running session as an image. With that
+  extension a follow-up with an image leaves as the first message after the
+  turn (see Compatibility).
+- **Not yet checked on a device**: the same send against remote-pi 0.10.20
+  (a follow-up with its image while the turn runs), the dialog card with
+  `No` and `Yes` (plan/190), airplane mode, and an app restart with a parked
+  attachment.
+
 ## DoD
 
 - [x] Each rule R1 to R5 has a failing test first, then passes.
@@ -425,7 +438,8 @@ No new dependency on either side.
       untouched base shows on this machine (see step 5).
 - [x] `CHANGELOG.md` and `app/assets/CHANGELOG.md` have an entry under
       Unreleased.
-- [ ] Manual check on the phone (see the PR).
+- [ ] Manual check on the phone: point 1 is confirmed on the compatibility
+      path (see Device check). The other checks are open.
 
 ## Next plans
 
