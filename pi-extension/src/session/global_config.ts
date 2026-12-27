@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ipcAddress, usesNamedPipe } from "./ipc.js";
+import { ipcAddress } from "./ipc.js";
 
 const HOME_PI_PIPER = join((process.env["REMOTE_PI_HOME"] || homedir()), ".pi", "piper");
 const SESSIONS_DIR = join(HOME_PI_PIPER, "sessions");
@@ -80,16 +80,4 @@ export function listSessions(): string[] {
   } catch {
     return [];
   }
-}
-
-/**
- * Heuristic: a session has an existing broker socket FILE (POSIX only). On
- * Windows the broker is a named pipe with no file to stat, so this returns
- * false — the authoritative liveness check there is a connect-probe
- * (`leader_election.tryConnect` / `client.supervisorOnline`), not this. Only
- * legacy `session/wizard.ts` consumes this.
- */
-export function sessionHasSock(name: string): boolean {
-  if (usesNamedPipe()) return false;
-  return existsSync(sessionSockPath(name));
 }
