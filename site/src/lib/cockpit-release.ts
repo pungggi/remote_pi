@@ -119,8 +119,24 @@ export type ManifestLoad = {
   live: boolean;
 };
 
-/** Narrow an untrusted JSON payload to the contract before trusting it. */
-function isManifest(d: unknown): d is CockpitManifest {
+type BaseArtifact = {
+  platform: string;
+  arch: string;
+  format: string;
+  url: string;
+  sha256: string;
+  size: number;
+};
+
+type BaseManifest = {
+  version: string;
+  date: string;
+  notes: string;
+  artifacts: BaseArtifact[];
+};
+
+/** Narrow an untrusted JSON payload to the shared release-manifest contract. */
+export function isReleaseManifest<M extends BaseManifest>(d: unknown): d is M {
   if (!d || typeof d !== "object") return false;
   const m = d as Record<string, unknown>;
   if (
@@ -146,6 +162,26 @@ function isManifest(d: unknown): d is CockpitManifest {
 }
 
 /**
+ * Load a release manifest at request time (no build-time caching — manifests
+ * are published independently of site deploys). On any failure (network,
+ * non-200, malformed) returns the fallback mock so pages degrade gracefully.
+ */
+export async function loadReleaseManifest<M extends BaseManifest>(
+  url: string,
+  fallback: M,
+): Promise<{ manifest: M; live: boolean }> {
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error(`manifest responded ${res.status}`);
+    const data: unknown = await res.json();
+    if (!isReleaseManifest<M>(data)) throw new Error("manifest shape invalid");
+    return { manifest: data, live: true };
+  } catch {
+    return { manifest: fallback, live: false };
+  }
+}
+
+/**
  * Load the release manifest. Fetches the live VPS endpoint at request time
  * (no build-time caching — the manifest is published independently of the
  * site deploy, so a static snapshot would go stale or freeze the page in
@@ -153,15 +189,7 @@ function isManifest(d: unknown): d is CockpitManifest {
  * returns the mock so the page degrades gracefully instead of crashing.
  */
 export async function loadCockpitManifest(): Promise<ManifestLoad> {
-  try {
-    const res = await fetch(MANIFEST_URL, { cache: "no-store" });
-    if (!res.ok) throw new Error(`manifest responded ${res.status}`);
-    const data: unknown = await res.json();
-    if (!isManifest(data)) throw new Error("manifest shape invalid");
-    return { manifest: data, live: true };
-  } catch {
-    return { manifest: MOCK_MANIFEST, live: false };
-  }
+  return loadReleaseManifest(MANIFEST_URL, MOCK_MANIFEST);
 }
 
 /**

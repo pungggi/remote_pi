@@ -11,6 +11,8 @@
    to APP_MOCK_MANIFEST — same shape — whenever the fetch fails.
    =========================================================== */
 
+import { loadReleaseManifest } from "./cockpit-release";
+
 export type AppPlatform = "android";
 export type AppArch = "universal";
 export type AppFormat = "apk";
@@ -73,32 +75,6 @@ export type AppManifestLoad = {
   live: boolean;
 };
 
-/** Narrow an untrusted JSON payload to the contract before trusting it. */
-function isAppManifest(d: unknown): d is AppManifest {
-  if (!d || typeof d !== "object") return false;
-  const m = d as Record<string, unknown>;
-  if (
-    typeof m.version !== "string" ||
-    typeof m.date !== "string" ||
-    typeof m.notes !== "string" ||
-    !Array.isArray(m.artifacts)
-  ) {
-    return false;
-  }
-  return m.artifacts.every((raw) => {
-    if (!raw || typeof raw !== "object") return false;
-    const a = raw as Record<string, unknown>;
-    return (
-      typeof a.platform === "string" &&
-      typeof a.arch === "string" &&
-      typeof a.format === "string" &&
-      typeof a.url === "string" &&
-      typeof a.sha256 === "string" &&
-      typeof a.size === "number"
-    );
-  });
-}
-
 /**
  * Load the app release manifest. Fetches the live host endpoint at request
  * time (no build-time caching — the manifest is published independently of
@@ -107,13 +83,5 @@ function isAppManifest(d: unknown): d is AppManifest {
  * returns the mock so the page degrades gracefully instead of crashing.
  */
 export async function loadAppManifest(): Promise<AppManifestLoad> {
-  try {
-    const res = await fetch(APP_MANIFEST_URL, { cache: "no-store" });
-    if (!res.ok) throw new Error(`manifest responded ${res.status}`);
-    const data: unknown = await res.json();
-    if (!isAppManifest(data)) throw new Error("manifest shape invalid");
-    return { manifest: data, live: true };
-  } catch {
-    return { manifest: APP_MOCK_MANIFEST, live: false };
-  }
+  return loadReleaseManifest(APP_MANIFEST_URL, APP_MOCK_MANIFEST);
 }
