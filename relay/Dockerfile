@@ -12,7 +12,7 @@ COPY src ./src
 # the container with "couldn't read .../migrations/001_mesh_versions.sql".
 COPY migrations ./migrations
 
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # ── Runtime stage ──────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
