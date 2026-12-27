@@ -258,7 +258,7 @@ describe("_npmShimTarget (plan/40 — parse the .cmd shim)", () => {
     // Mimic the npm-generated shim layout: <dir>\pi.cmd + <dir>\node_modules\…\cli.js
     const rel = join("node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
     const target = join(tmp, rel);
-    require("node:fs").mkdirSync(join(target, ".."), { recursive: true });
+    mkdirSync(join(target, ".."), { recursive: true });
     writeFileSync(target, "// cli\n");
     const shim = join(tmp, "pi.cmd");
     // The relevant line of a real npm cmd shim (forward-slash dp0 segment varies;
@@ -301,7 +301,7 @@ describe("resolvePiSpawn (plan/40 — directly-spawnable target)", () => {
     try {
       const rel = join("node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
       const target = join(tmp, rel);
-      require("node:fs").mkdirSync(join(target, ".."), { recursive: true });
+      mkdirSync(join(target, ".."), { recursive: true });
       writeFileSync(target, "// cli\n");
       const shim = join(tmp, "pi.cmd");
       writeFileSync(shim, `"%_prog%" "%dp0%\\${rel}" %*\r\n`);

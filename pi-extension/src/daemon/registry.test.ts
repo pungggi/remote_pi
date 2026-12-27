@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -91,14 +91,14 @@ describe("loadRegistry / saveRegistry", () => {
   test("malformed JSON tolerated (returns empty)", () => {
     const path = registryPath();
     mkdirSync(join(testHome, ".pi", "piper"), { recursive: true });
-    require("node:fs").writeFileSync(path, "{not-json");
+    writeFileSync(path, "{not-json");
     expect(loadRegistry()).toEqual({ daemons: [] });
   });
 
   test("unknown shape tolerated", () => {
     const path = registryPath();
     mkdirSync(join(testHome, ".pi", "piper"), { recursive: true });
-    require("node:fs").writeFileSync(path, JSON.stringify({ foo: "bar" }));
+    writeFileSync(path, JSON.stringify({ foo: "bar" }));
     expect(loadRegistry()).toEqual({ daemons: [] });
   });
 });
