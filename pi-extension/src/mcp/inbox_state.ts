@@ -167,6 +167,45 @@ function buildInboxRecord(params: WriteInboxStateParams): InboxStateRecord {
   };
 }
 
+export interface AtomicWriteOptions {
+  /** Optional file mode passed to `writeFileSync` (e.g. `0o600`). */
+  mode?: number;
+  /** When true, fall back to direct `writeFileSync` if temp+rename fails. */
+  fallbackDirect?: boolean;
+  /** Override temp file path (defaults to `${filePath}.${process.pid}.tmp`). */
+  tmpPath?: string;
+}
+
+/**
+ * Writes `payload` via a sibling temp file + `renameSync`. Callers pick either
+ * direct-write fallback (sidecars) or strict cleanup-and-rethrow.
+ */
+export function writeFileAtomic(
+  filePath: string,
+  payload: string,
+  opts: AtomicWriteOptions = {},
+): void {
+  const tmpPath = opts.tmpPath ?? `${filePath}.${process.pid}.tmp`;
+  const writeOpts =
+    opts.mode !== undefined ? { encoding: "utf8" as const, mode: opts.mode } : ("utf8" as const);
+  try {
+    writeFileSync(tmpPath, payload, writeOpts);
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (opts.fallbackDirect) {
+      writeFileSync(filePath, payload, writeOpts);
+      removeInboxState(tmpPath);
+      return;
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
 /**
  * Persists the current unread inbox state for an MCP mesh node so Antigravity
  * lifecycle hooks (`PreInvocation`, `Stop`) can inspect pending messages in <15ms.
@@ -175,14 +214,7 @@ export function writeInboxState(params: WriteInboxStateParams): string {
   mkdirSync(inboxStateDir(), { recursive: true });
   const filePath = inboxStatePathFor(params.cwd, params.name);
   const payload = JSON.stringify(buildInboxRecord(params), null, 2);
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmpPath, payload, "utf8");
-    renameSync(tmpPath, filePath);
-  } catch {
-    writeFileSync(filePath, payload, "utf8");
-    removeInboxState(tmpPath);
-  }
+  writeFileAtomic(filePath, payload, { fallbackDirect: true });
   return filePath;
 }
 

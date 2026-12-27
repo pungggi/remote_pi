@@ -8,12 +8,12 @@ import {
   renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
   isProcessAlive,
+  writeFileAtomic,
   normalizeWorkspacePath,
   type InboxStateRecord,
 } from "../mcp/inbox_state.js";
@@ -209,14 +209,7 @@ export function writeConversationRecord(params: WriteConversationRecordParams): 
   };
 
   const payload = JSON.stringify(record, null, 2);
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmpPath, payload, "utf8");
-    renameSync(tmpPath, filePath);
-  } catch {
-    writeFileSync(filePath, payload, "utf8");
-    removeConversationRecord(tmpPath);
-  }
+  writeFileAtomic(filePath, payload, { fallbackDirect: true });
   return filePath;
 }
 
