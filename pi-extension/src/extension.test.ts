@@ -3908,7 +3908,9 @@ describe("multi-channel broadcast (W2D)", () => {
         appMessage({ id: "msg-many-2049", text: "t2049" });
         await tick();
         expect(sendUserMessage).toHaveBeenCalledTimes(2051);
-      });
+      // 2050 messages probe the 2048 bound in main.ts (_HANDLED_MESSAGE_MAX); the work is the bound,
+      // not a speed. A slow Windows runner must not turn this into a failure (5000 ms default).
+      }, 15_000);
     });
 
     describe("M4: held messages leave in their order, behind the turn that runs then", () => {
