@@ -24,8 +24,8 @@ class MockRelay extends EventEmitter {
 
 // ── Mock storage (empty — no peer persistence tests here) ─────────────────────
 
-vi.mock("../src/pairing/storage.js", async (importOriginal) => {
-  const orig = await importOriginal<typeof import("../src/pairing/storage.js")>();
+vi.mock("./pairing/storage.js", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("./pairing/storage.js")>();
   return {
     ...orig,
     getOrCreateEd25519Keypair: vi.fn().mockResolvedValue({
@@ -43,8 +43,8 @@ vi.mock("../src/pairing/storage.js", async (importOriginal) => {
 
 // ── Mock config ───────────────────────────────────────────────────────────────
 
-vi.mock("../src/config.js", async (importOriginal) => {
-  const orig = await importOriginal<typeof import("../src/config.js")>();
+vi.mock("./config.js", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("./config.js")>();
   return {
     ...orig,
     loadConfig: vi.fn().mockReturnValue({}),
@@ -58,8 +58,8 @@ vi.mock("../src/config.js", async (importOriginal) => {
 
 // ── Mock qr ───────────────────────────────────────────────────────────────────
 
-vi.mock("../src/pairing/qr.js", async (importOriginal) => {
-  const orig = await importOriginal<typeof import("../src/pairing/qr.js")>();
+vi.mock("./pairing/qr.js", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("./pairing/qr.js")>();
   return {
     ...orig,
     displayQR: vi.fn(),
@@ -73,7 +73,7 @@ vi.mock("../src/pairing/qr.js", async (importOriginal) => {
 });
 
 // Mock RelayClient *after* qr import (so module resolution order is consistent)
-vi.mock("../src/transport/relay_client.js", () => ({
+vi.mock("./transport/relay_client.js", () => ({
   RelayClient: MockRelay,
 }));
 
@@ -86,8 +86,8 @@ const {
   _getState,
   _startRelayForTest,
   _stopForTest,
-} = await import("../src/index.js");
-const { routeClientMessage } = await import("../src/main.js");
+} = await import("./index.js");
+const { routeClientMessage } = await import("./main.js");
 
 import type { ExtensionAPI, ExtensionFactory } from "@mariozechner/pi-coding-agent";
 
@@ -264,22 +264,24 @@ describe("ping → pong roundtrip", () => {
         type: "ping", id: "ping-5sec",
       }));
 
-      // Wait 5 seconds to ensure async handler completes in time
-      await new Promise((r) => setTimeout(r, 5000));
+      await vi.waitFor(
+        () => {
+          const sent = relayRef.current!.send.mock.calls
+            .slice(sendsBefore)
+            .map((c: unknown[]) => c[0] as string);
 
-      const sent = relayRef.current!.send.mock.calls
-        .slice(sendsBefore)
-        .map((c: unknown[]) => c[0] as string);
+          const pongs = sent
+            .map(decodeSentCt)
+            .filter((d) => d.inner.type === "pong");
 
-      const pongs = sent
-        .map(decodeSentCt)
-        .filter((d) => d.inner.type === "pong");
-
-      expect(pongs).toHaveLength(1);
-      expect(pongs[0]!.inner).toMatchObject({
-        type: "pong",
-        in_reply_to: "ping-5sec",
-      });
+          expect(pongs).toHaveLength(1);
+          expect(pongs[0]!.inner).toMatchObject({
+            type: "pong",
+            in_reply_to: "ping-5sec",
+          });
+        },
+        { timeout: 5000 },
+      );
     },
     10_000,
   );

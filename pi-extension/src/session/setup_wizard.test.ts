@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { mkdtempSync, existsSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSetupWizard, type WizardUI } from "./setup_wizard.js";
@@ -196,7 +196,6 @@ describe("localConfig integration with the wizard", () => {
   test("legacy config without auto_start_relay → treated as true", () => {
     const cwd = tmpCwd();
     const cfgPath = join(cwd, ".pi", "remote-pi", "config.json");
-    const { mkdirSync, writeFileSync } = require("node:fs") as typeof import("node:fs");
     mkdirSync(join(cwd, ".pi", "remote-pi"), { recursive: true });
     writeFileSync(
       cfgPath,
@@ -222,7 +221,6 @@ describe("localConfig integration with the wizard", () => {
     // meaning. Load should ignore it without error and not persist it back.
     const cwd = tmpCwd();
     const cfgPath = join(cwd, ".pi", "remote-pi", "config.json");
-    const { mkdirSync, writeFileSync } = require("node:fs") as typeof import("node:fs");
     mkdirSync(join(cwd, ".pi", "remote-pi"), { recursive: true });
     writeFileSync(
       cfgPath,

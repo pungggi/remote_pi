@@ -61,14 +61,6 @@
   "engines": {
     "node": ">=22.19.0"
   },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "@google/genai",
-      "esbuild",
-      "koffi",
-      "protobufjs"
-    ]
-  },
   "devDependencies": {
     "@types/node": "^25.8.0",
     "@types/ws": "^8.18.1",
