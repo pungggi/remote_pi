@@ -43,6 +43,8 @@ export interface DaemonInfo {
   agent_name?: string;
   /** Plan/180 — explicit `--model` (`provider/id`) passed at spawn, if any. */
   model?: string;
+  /** Explicit `--thinking <level>` passed at spawn, if any. */
+  thinking?: string;
 }
 
 /** Requests sent CLI → supervisor. */
@@ -66,7 +68,8 @@ export type ControlRequest =
   // Plan/167 — `model` (pre-joined `provider/id`) appends `--model` to the
   // child's args. Validated by the CALLER (SAFE_MODEL_TOKEN at the tool /
   // envelope surface); the pipe is user-local, so the supervisor trusts it.
-  | { op: "start_transient"; cwd: string; name?: string; model?: string }
+  // `thinking` rides along as `--thinking <level>` under the same rule.
+  | { op: "start_transient"; cwd: string; name?: string; model?: string; thinking?: string }
   // ── Plan/140 — a real session claims its room from the keeper ──
   // Called by ANY extension instance (interactive or daemon) whose relay
   // connect failed with RoomAlreadyOpenError: the supervisor asks the

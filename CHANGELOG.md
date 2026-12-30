@@ -16,6 +16,20 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Start a spawned session at a thinking level (plan/191, pi-extension)**.
+  `spawn_worktree` takes `thinking`: one of the 7 SDK levels (`off`, `minimal`,
+  `low`, `medium`, `high`, `xhigh`, `max`), passed to the new Pi as the
+  standard `--thinking` flag.
+  - **Both spawn paths.** The visible terminal command and the headless
+    worker under the supervisor get the same flag; a supervisor restart
+    keeps it like the model.
+  - **Valid without a model.** Pi clamps the level to the model it picks.
+  - **Refused early.** An unknown level, or a level with `agent:'agy'` (AGY
+    has no thinking flag), is refused before a worktree is created, so a
+    level is never silently dropped.
+  - **On every surface.** The Pi tool, the MCP tool and the `$rp_control`
+    envelope carry the field; a spawn without it is byte for byte the old
+    request.
 - **Attachments while a turn is running (plan/189, app part)**. Before, the
   paperclip was grey for the whole turn.
   - **The paperclip works while Working and Waiting.** The attachment waits

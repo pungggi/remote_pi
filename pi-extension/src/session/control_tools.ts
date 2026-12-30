@@ -53,7 +53,7 @@ import type {
   ServerMessage,
   SessionActionMessage,
 } from "../protocol/types.js";
-import { SAFE_MODEL_TOKEN } from "../protocol/types.js";
+import { SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS, parseSpawnThinking } from "../protocol/types.js";
 import { parseAgentKind } from "../protocol/agent_selection.js";
 
 const jsonSchema = (s: object) => s as unknown as never;
@@ -82,6 +82,8 @@ export interface SpawnWorktreeOpts {
   headless?: boolean;
   /** Plan/173 — which agent the new terminal runs (default Pi). */
   agent?: string | null;
+  /** The thinking level the new Pi starts with (`pi --thinking`), if any. */
+  thinking?: string | null;
 }
 
 export interface SpawnWorktreeResult {
@@ -668,9 +670,10 @@ export function registerSessionControlTools(
       "Piper supervisor (`pi --mode rpc`) instead of a terminal window — same mesh " +
       "behavior, plus auto-restart with session resume while it lives; requires the " +
       "supervisor to be running. `agent:'agy'` starts the Antigravity CLI there instead " +
-      "of Pi (`remote-pi agy`; visible terminal only; its chat is not in the app).",
+      "of Pi (`remote-pi agy`; visible terminal only; its chat is not in the app). " +
+      "`thinking` starts the Pi at a thinking level (off…max), with or without a model.",
     promptSnippet:
-      "spawn_worktree({branch?, base?, provider?, model_id?, headless?, agent?, target?}): worktree + fresh pi session (auto-joins mesh; headless:true = invisible supervisor worker; agent:'agy' = AGY instead of Pi). Watch list_peers, then agent_send the task.",
+      "spawn_worktree({branch?, base?, provider?, model_id?, thinking?, headless?, agent?, target?}): worktree + fresh pi session (auto-joins mesh; headless:true = invisible supervisor worker; agent:'agy' = AGY instead of Pi; thinking = start level). Watch list_peers, then agent_send the task.",
     parameters: jsonSchema({
       type: "object",
       properties: {
@@ -684,6 +687,12 @@ export function registerSessionControlTools(
         },
         provider: { type: "string", description: "Optional model provider for the spawned session's `pi --model`." },
         model_id: { type: "string", description: "Optional model id — requires provider." },
+        thinking: {
+          type: "string",
+          enum: [...SPAWN_THINKING_LEVELS],
+          description:
+            "Thinking level the new Pi starts with (pi --thinking). Valid without a model; Pi only.",
+        },
         headless: {
           type: "boolean",
           description:
@@ -696,7 +705,7 @@ export function registerSessionControlTools(
       },
     }),
     execute: async (_id, params) => {
-      const { branch, base, provider, model_id, headless, agent, target } = params as {
+      const { branch, base, provider, model_id, headless, agent, target, thinking } = params as {
         branch?: string;
         base?: string;
         provider?: string;
@@ -704,6 +713,7 @@ export function registerSessionControlTools(
         headless?: boolean;
         agent?: string;
         target?: string;
+        thinking?: string;
       };
       const peer = deps.getPeer();
       const t = _resolveTarget(peer, target);
@@ -722,6 +732,14 @@ export function registerSessionControlTools(
         const msg = `invalid model identifier: ${provider}/${model_id}`;
         return { content: [{ type: "text", text: msg }], details: { ok: false } };
       }
+      // The JSON schema's enum is a hint to the model, not a guard: an
+      // unknown level is refused here, before a worktree could be created
+      // for a spawn that never starts.
+      const pickedThinking = parseSpawnThinking(thinking);
+      if (!pickedThinking.ok) {
+        return { content: [{ type: "text", text: pickedThinking.message }], details: { ok: false } };
+      }
+      const thinkingField = pickedThinking.level ? { thinking: pickedThinking.level } : {};
       if (t && "target" in t) {
         const out = await _remoteControl(peer!, t.target, {
           op: "spawn_worktree",
@@ -730,10 +748,11 @@ export function registerSessionControlTools(
           ...(provider && model_id ? { provider, model_id } : {}),
           ...(headless ? { headless: true } : {}),
           ...pickedAgent.field,
+          ...thinkingField,
         });
         return { content: [{ type: "text", text: out.text }], details: { ok: out.ok } };
       }
-      const r = await deps.spawnWorktreeLocal({ base: base ?? null, branch: branch ?? null, provider: provider ?? null, model_id: model_id ?? null, headless: headless === true, ...pickedAgent.field });
+      const r = await deps.spawnWorktreeLocal({ base: base ?? null, branch: branch ?? null, provider: provider ?? null, model_id: model_id ?? null, headless: headless === true, ...pickedAgent.field, ...thinkingField });
       // ai-review #113 L2 — headless replies already carry their own mesh
       // hints (address + agent_send/session_shutdown); appending the generic
       // visible-path line would duplicate (and slightly contradict) them.

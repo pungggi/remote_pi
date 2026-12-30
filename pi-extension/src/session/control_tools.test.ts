@@ -223,6 +223,43 @@ describe("plan/161 session-control tools — local path", () => {
     );
   });
 
+  // Plan/191 — the thinking level reaches the local spawn, with and without
+  // a model, and is absent from the request when not given.
+  test("spawn_worktree thinking flows to the local spawn (plan/191)", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = makeDeps();
+    registerSessionControlTools(pi, deps);
+    await call(tools.get("spawn_worktree")!, { thinking: "high" });
+    expect(deps.spawnWorktreeLocal).toHaveBeenCalledWith(
+      expect.objectContaining({ thinking: "high", headless: false }),
+    );
+    await call(tools.get("spawn_worktree")!, { provider: "zai", model_id: "glm-5.4", thinking: "max", headless: true });
+    expect(deps.spawnWorktreeLocal).toHaveBeenCalledWith(
+      expect.objectContaining({ thinking: "max", headless: true, provider: "zai", model_id: "glm-5.4" }),
+    );
+  });
+
+  test("spawn_worktree without thinking keeps the pre-191 request shape (plan/191)", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = makeDeps();
+    registerSessionControlTools(pi, deps);
+    await call(tools.get("spawn_worktree")!, {});
+    await call(tools.get("spawn_worktree")!, { thinking: null });
+    for (const c of vi.mocked(deps.spawnWorktreeLocal).mock.calls) {
+      expect(c[0]).not.toHaveProperty("thinking");
+    }
+  });
+
+  test("spawn_worktree with an unknown thinking level is refused before spawning (plan/191)", async () => {
+    const { pi, tools } = makeMockPi();
+    const deps = makeDeps();
+    registerSessionControlTools(pi, deps);
+    const r = await call(tools.get("spawn_worktree")!, { thinking: "ultra" });
+    expect(deps.spawnWorktreeLocal).not.toHaveBeenCalled();
+    expect((r.content as { text: string }[])[0].text).toContain("unknown thinking level");
+    expect(r.details).toEqual({ ok: false });
+  });
+
   test("spawn_worktree headless + target → $rp_control envelope carries headless (plan/167)", async () => {
     const { pi, tools } = makeMockPi();
     const peer = makeMockPeer();
@@ -237,6 +274,19 @@ describe("plan/161 session-control tools — local path", () => {
       expect.any(Number),
     );
     expect((r.content as { text: string }[])[0].text).toContain("OK");
+  });
+
+  test("spawn_worktree thinking + target → $rp_control envelope carries thinking (plan/191)", async () => {
+    const { pi, tools } = makeMockPi();
+    const peer = makeMockPeer();
+    const deps = makeDeps({ getPeer: () => peer });
+    registerSessionControlTools(pi, deps);
+    await call(tools.get("spawn_worktree")!, { target: "C:\other@p", thinking: "xhigh" });
+    expect(peer.request).toHaveBeenCalledWith(
+      expect.any(String),
+      { $rp_control: { op: "spawn_worktree", thinking: "xhigh" } },
+      expect.any(Number),
+    );
   });
 });
 

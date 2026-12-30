@@ -39,6 +39,10 @@ export interface RpcChildOptions {
    *  child's args. Lives in opts so auto-restarts keep the model. Validated
    *  by the caller (SAFE_MODEL_TOKEN); the pipe is user-local. */
   model?: string;
+  /** The thinking level the child is started with (`--thinking`), if any.
+   *  Lives in opts so auto-restarts keep it, like `model`. Validated by the
+   *  caller against the CLI's level set; the pipe is user-local. */
+  thinking?: string;
   /**
    * Daemon config injected into the child via `REMOTE_PI_DIRECT_CONFIG`
    * (JSON inline) instead of a per-cwd `.pi/remote-pi/config.json` file. The
@@ -372,6 +376,7 @@ export function rpcSpawnArgs(
   sessionName?: string,
   useContinue = true,
   model?: string,
+  thinking?: string,
 ): string[] {
   return [
     "--mode", "rpc",
@@ -379,6 +384,7 @@ export function rpcSpawnArgs(
     ...(useContinue ? ["--continue"] : []),
     ...(sessionName ? ["--name", sessionName] : []),
     ...(model ? ["--model", model] : []),
+    ...(thinking ? ["--thinking", thinking] : []),
     "-ne",
     "-e", extensionPath,
   ];
@@ -455,6 +461,7 @@ export class RpcChild extends EventEmitter {
   get isBusy(): boolean { return this._busy; }
   get pid(): number | undefined { return this.child?.pid; }
   get model(): string | undefined { return this.opts.model; }
+  get thinking(): string | undefined { return this.opts.thinking; }
   get restartCount(): number { return this._restartCount; }
   get uptimeMs(): number | undefined {
     return this._startedAt !== null ? Date.now() - this._startedAt : undefined;
@@ -480,7 +487,7 @@ export class RpcChild extends EventEmitter {
     this.forceFreshSessionOnNextSpawn = false;
     // On Windows and Termux `prefixArgs` carries pi's cli.js (node is spawned
     // directly); on other POSIX systems it is empty and `command` is `pi` itself.
-    const args = [...piTarget.prefixArgs, ...rpcSpawnArgs(this.opts.extensionPath, sessionName, useContinue, this.opts.model)];
+    const args = [...piTarget.prefixArgs, ...rpcSpawnArgs(this.opts.extensionPath, sessionName, useContinue, this.opts.model, this.opts.thinking)];
     const env: NodeJS.ProcessEnv = rpcChildEnv(this.opts);
 
     const child = spawn(piTarget.command, args, {

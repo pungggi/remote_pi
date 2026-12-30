@@ -22,7 +22,7 @@ import { z } from "zod";
 import { MeshNode } from "../session/mesh_node.js";
 import { loadLocalConfig, defaultAgentName, localConfigExists } from "../session/local_config.js";
 import { AGENT_SEND_INPUT_SCHEMA, executeAgentSend } from "./mesh_send.js";
-import { SAFE_MODEL_TOKEN } from "../protocol/types.js";
+import { SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS } from "../protocol/types.js";
 import {
   DEFAULT_WAIT_TIMEOUT_MS,
   MAX_WAIT_TIMEOUT_MS,
@@ -523,17 +523,18 @@ mcp.registerTool("list_models", {
 }));
 
 mcp.registerTool("spawn_worktree", {
-  description: "Create a git worktree on a remote peer's machine and start a fresh `pi` session there (visible terminal, auto-joins the mesh). Optional model via the standard --model flag. headless:true spawns an invisible transient worker under the Piper supervisor instead of a terminal window (requires the supervisor on the target machine).",
+  description: "Create a git worktree on a remote peer's machine and start a fresh `pi` session there (visible terminal, auto-joins the mesh). Optional model via the standard --model flag, optional thinking level via --thinking (7 SDK levels; valid without a model). headless:true spawns an invisible transient worker under the Piper supervisor instead of a terminal window (requires the supervisor on the target machine).",
   inputSchema: {
     target: z.string().describe("Peer address from list_peers, echoed verbatim"),
     branch: z.string().optional().describe("Branch to create (default work/<timestamp>)"),
     base: z.string().optional().describe("Base repo path on the target (default: its session cwd)"),
     provider: z.string().optional().describe("Optional model provider for the spawned session"),
     model_id: z.string().optional().describe("Optional model id — requires provider"),
+    thinking: z.enum(SPAWN_THINKING_LEVELS).optional().describe("Optional thinking level the new Pi STARTS with (pi --thinking): off|minimal|low|medium|high|xhigh|max. Valid without a model; Pi only (not with agent:'agy')"),
     headless: z.boolean().optional().describe("Spawn an invisible transient worker (pi --mode rpc under the Piper supervisor) instead of a visible terminal"),
     agent: z.enum(["pi", "agy"]).optional().describe("Agent to start in the worktree: 'agy' runs `remote-pi agy` (visible terminal only, not with headless)"),
   },
-}, async ({ target, branch, base, provider, model_id, headless, agent }) => {
+}, async ({ target, branch, base, provider, model_id, thinking, headless, agent }) => {
   // ai-review #107 r5: both-or-neither, same rule as the Pi tool. Without
   // this guard a provider-only call would silently DROP the model and
   // spawn with the default — worse than an error.
@@ -551,6 +552,7 @@ mcp.registerTool("spawn_worktree", {
     ...(branch ? { branch } : {}),
     ...(base ? { base } : {}),
     ...(provider && model_id ? { provider, model_id } : {}),
+    ...(thinking ? { thinking } : {}),
     ...(headless ? { headless: true } : {}),
     ...(agent === "agy" ? { agent } : {}),
   });

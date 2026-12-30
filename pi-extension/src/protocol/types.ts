@@ -978,6 +978,11 @@ export interface RpControlRequest {
      *  transient `pi --mode rpc` child under the Piper supervisor instead of
      *  a visible terminal. Requires the supervisor to be running. */
     headless?: boolean;
+    /** spawn_worktree only: the thinking level the new Pi is started with
+     *  (`pi --thinking <level>`), one of `SPAWN_THINKING_LEVELS`. Valid
+     *  without a model: Pi clamps it to the model it picks. Pi only — AGY
+     *  has no thinking flag, so the combination is refused. */
+    thinking?: SpawnThinkingLevel;
     /** ask_notice only (plan/170): true = flow opened, false = cleared. */
     open?: boolean;
     /** ask_notice only: the asking session's App↔Pi room id. */
@@ -1047,6 +1052,28 @@ export interface RpControlResult {
  *  lookahead rejects `..` segments so no path-like id (e.g. `a/../../x`)
  *  reaches a CLI flag (ai-review #107 r6). */
 export const SAFE_MODEL_TOKEN = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._\/-]*$/;
+
+/** The thinking levels a spawned Pi may be STARTED with. This is the CLI's
+ *  `--thinking` set, which has one level more than the wire `ThinkingLevel`
+ *  below: Pi clamps the level to the model's capabilities itself, so a spawn
+ *  passes every level the CLI accepts and lets Pi decide. Not the app's
+ *  control: the wire type stays at its six buttons. */
+export const SPAWN_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type SpawnThinkingLevel = (typeof SPAWN_THINKING_LEVELS)[number];
+
+/** Narrow an arbitrary value to a spawn thinking level. Absent and null mean
+ *  "none" (the session's own default); anything else must be one of the CLI's
+ *  levels, or the spawn is refused rather than started with a typo level. */
+export function parseSpawnThinking(raw: unknown): { ok: true; level: SpawnThinkingLevel | null } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, level: null };
+  if (typeof raw !== "string" || !(SPAWN_THINKING_LEVELS as readonly string[]).includes(raw)) {
+    return {
+      ok: false,
+      message: `unknown thinking level ${JSON.stringify(raw ?? null)} (expected one of ${SPAWN_THINKING_LEVELS.join(", ")})`,
+    };
+  }
+  return { ok: true, level: raw as SpawnThinkingLevel };
+}
 
 /**
  * Plan/28 — Mirror of the SDK's `ThinkingLevel` (defined in

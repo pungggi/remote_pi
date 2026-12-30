@@ -25,8 +25,8 @@
  * `./open_terminal.ts`, the AGY catalogue in `./agent_models.ts`.
  */
 
-import type { AgentKind } from "../protocol/types.js";
-import { SAFE_MODEL_TOKEN } from "../protocol/types.js";
+import type { AgentKind, SpawnThinkingLevel } from "../protocol/types.js";
+import { SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS } from "../protocol/types.js";
 
 /** What the started agent should do about existing conversations. */
 export type AgentResume =
@@ -50,6 +50,9 @@ export interface AgentCommandInput {
   /** Both halves validated by the caller (`parseAgentSelection`); checked
    *  again here because this string reaches a shell. */
   model?: { provider: string; model_id: string } | null;
+  /** Pi only: the thinking level the session starts with. Valid without a
+   *  model. AGY has no thinking flag, so `buildAgentCommand` refuses it. */
+  thinking?: SpawnThinkingLevel | null;
 }
 
 /** Safe charset for a stored Pi `sessionId` before shell interpolation
@@ -81,6 +84,17 @@ export function piModelFlag(model: AgentCommandInput["model"]): string {
   return ` --model ${model.provider}/${model.model_id}`;
 }
 
+/** ` --thinking <level>`, or an empty string without a level. The level is
+ *  checked against the CLI's set again because it reaches a shell; Pi
+ *  clamps it to the model's capabilities at start. */
+export function piThinkingFlag(thinking: AgentCommandInput["thinking"]): string {
+  if (thinking === undefined || thinking === null) return "";
+  if (!(SPAWN_THINKING_LEVELS as readonly string[]).includes(thinking)) {
+    throw new RangeError(`invalid thinking level: ${JSON.stringify(thinking)}`);
+  }
+  return ` --thinking ${thinking}`;
+}
+
 /**
  * The command a terminal runs for this agent. Throws a RangeError on a model
  * token that must not reach a command line; callers turn that into an
@@ -88,6 +102,9 @@ export function piModelFlag(model: AgentCommandInput["model"]): string {
  */
 export function buildAgentCommand(input: AgentCommandInput): string {
   if (input.agent === "agy") {
+    if (input.thinking) {
+      throw new RangeError("AGY has no thinking flag; omit thinking or start Pi");
+    }
     let modelFlag = "";
     if (input.model) {
       assertToken("id", input.model.model_id);
@@ -99,5 +116,5 @@ export function buildAgentCommand(input: AgentCommandInput): string {
   let base = "pi";
   if (resume.kind === "continue") base = "pi --continue";
   if (resume.kind === "session-id") base = `pi --session-id ${shellSingleQuote(resume.id)}`;
-  return `${base}${piModelFlag(input.model)}`;
+  return `${base}${piModelFlag(input.model)}${piThinkingFlag(input.thinking)}`;
 }

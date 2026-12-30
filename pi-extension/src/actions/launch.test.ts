@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { AGY_LAUNCH_COMMAND, buildAgentCommand, piModelFlag, shellSingleQuote } from "./launch.js";
+import { AGY_LAUNCH_COMMAND, buildAgentCommand, piModelFlag, piThinkingFlag, shellSingleQuote } from "./launch.js";
 
 describe("buildAgentCommand (plan/173 A2)", () => {
   test("Pi without a model: bare, new, continue, and the stored session id", () => {
@@ -62,6 +62,38 @@ describe("buildAgentCommand (plan/173 A2)", () => {
   test("piModelFlag is empty without a model", () => {
     expect(piModelFlag(null)).toBe("");
     expect(piModelFlag(undefined)).toBe("");
+  });
+
+  // The thinking level rides the standard `pi --thinking` flag. It is a
+  // start flag for that one session, like --model, and valid without one:
+  // Pi clamps the level to the model it picks.
+  test("Pi with a thinking level gets --thinking after --model", () => {
+    expect(buildAgentCommand({ agent: "pi", thinking: "high" })).toBe("pi --thinking high");
+    expect(buildAgentCommand({ agent: "pi", model: { provider: "zai", model_id: "glm-5.4" }, thinking: "high" })).toBe(
+      "pi --model zai/glm-5.4 --thinking high",
+    );
+    expect(buildAgentCommand({ agent: "pi", resume: { kind: "continue" }, thinking: "xhigh" })).toBe(
+      "pi --continue --thinking xhigh",
+    );
+    // The CLI's seventh level is accepted; Pi decides whether the model has it.
+    expect(buildAgentCommand({ agent: "pi", thinking: "max" })).toBe("pi --thinking max");
+  });
+
+  test("a missing thinking level adds no flag", () => {
+    expect(piThinkingFlag(null)).toBe("");
+    expect(piThinkingFlag(undefined)).toBe("");
+    expect(buildAgentCommand({ agent: "pi", thinking: null })).toBe("pi");
+  });
+
+  test("AGY has no thinking flag: a thinking level is refused, not dropped", () => {
+    expect(() => buildAgentCommand({ agent: "agy", thinking: "high" })).toThrow(/AGY has no thinking flag/);
+    expect(() => buildAgentCommand({ agent: "agy", thinking: "max" })).toThrow(RangeError);
+  });
+
+  test("a thinking level outside the CLI set is refused before it reaches a shell", () => {
+    for (const bad of ["ultra", "HIGH", "high;rm -rf", "", " "]) {
+      expect(() => buildAgentCommand({ agent: "pi", thinking: bad as never })).toThrow(/invalid thinking level/);
+    }
   });
 
   test("a session id is single-quoted for PowerShell and POSIX shells", () => {
