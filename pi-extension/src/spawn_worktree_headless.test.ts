@@ -107,6 +107,43 @@ describe("plan/167 _spawnWorktreeSession — headless branch", () => {
     expect(sv.callSupervisor).not.toHaveBeenCalled();
   });
 
+  // Plan/191 — the thinking level reaches the supervisor as its own field,
+  // with or without a model, and never creates a worktree when it is bad.
+  test("plan/191: headless + thinking → start_transient carries thinking", async () => {
+    const r = await _spawnWorktreeSession({ headless: true, thinking: "high" });
+    expect(r.ok).toBe(true);
+    expect(sv.callSupervisor).toHaveBeenCalledWith({
+      op: "start_transient",
+      cwd: WT_PATH,
+      name: "remote_pi_agents",
+      thinking: "high",
+    });
+  });
+
+  test("plan/191: headless + model + thinking → both reach start_transient", async () => {
+    const r = await _spawnWorktreeSession({
+      headless: true, provider: "zai", model_id: "glm-5.4", thinking: "max",
+    });
+    expect(r.ok).toBe(true);
+    expect(sv.callSupervisor).toHaveBeenCalledWith({
+      op: "start_transient",
+      cwd: WT_PATH,
+      name: "remote_pi_agents",
+      model: "zai/glm-5.4",
+      thinking: "max",
+    });
+  });
+
+  test("plan/191: an unknown thinking level is refused before createWorktree", async () => {
+    for (const bad of ["ultra", "HIGH", "high;rm -rf"]) {
+      const r = await _spawnWorktreeSession({ headless: true, thinking: bad });
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("unknown thinking level");
+    }
+    expect(wt.createWorktree).not.toHaveBeenCalled();
+    expect(sv.callSupervisor).not.toHaveBeenCalled();
+  });
+
   test("started:false (already running) → ok with already-running note", async () => {
     sv.callSupervisor.mockResolvedValue({
       id: "abcd1234", cwd: WT_PATH, room_id: "r", started: false,
@@ -165,6 +202,28 @@ describe("plan/173 _spawnWorktreeSession — model and agent", () => {
     const r = await _spawnWorktreeSession({ provider: "zai", model_id: "glm-5.3-flash" });
     expect(r.ok).toBe(true);
     expect(wt.openTerminalTab).toHaveBeenCalledWith(WT_PATH, "pi --model zai/glm-5.3-flash");
+  });
+
+  // Plan/191 — the visible terminal gets the standard `--thinking` flag, in
+  // both spawn paths the same way.
+  test("plan/191: a thinking level starts pi with --thinking, with and without a model", async () => {
+    await _spawnWorktreeSession({ thinking: "high" });
+    expect(wt.openTerminalTab).toHaveBeenCalledWith(WT_PATH, "pi --thinking high");
+    await _spawnWorktreeSession({ provider: "zai", model_id: "glm-5.4", thinking: "low" });
+    expect(wt.openTerminalTab).toHaveBeenCalledWith(WT_PATH, "pi --model zai/glm-5.4 --thinking low");
+  });
+
+  test("plan/191: no thinking level keeps the pre-191 command untouched", async () => {
+    await _spawnWorktreeSession({ thinking: null });
+    expect(wt.openTerminalTab).toHaveBeenCalledWith(WT_PATH, "pi");
+  });
+
+  test("plan/191: AGY with a thinking level is refused before a worktree is created", async () => {
+    const r = await _spawnWorktreeSession({ agent: "agy", thinking: "high" });
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/cannot start AGY with a thinking level/);
+    expect(wt.createWorktree).not.toHaveBeenCalled();
+    expect(wt.openTerminalTab).not.toHaveBeenCalled();
   });
 
   test("agent:'agy' runs `remote-pi agy` in the worktree, with a canvas up front", async () => {

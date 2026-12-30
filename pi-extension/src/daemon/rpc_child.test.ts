@@ -54,6 +54,25 @@ describe("rpcSpawnArgs", () => {
     expect(args).not.toContain("--model");
   });
 
+  // The thinking level rides the standard CLI flag after --model, so a
+  // restart keeps it exactly like the model. No model needed: Pi clamps.
+  test("plan/191: appends --thinking <level> when one is given, after --model", () => {
+    expect(rpcSpawnArgs("/path/to/dist/index.js", "w", true, "zai/glm-5.4", "high")).toEqual([
+      "--mode", "rpc", "--approve", "--continue", "--name", "w",
+      "--model", "zai/glm-5.4", "--thinking", "high",
+      "-ne", "-e", "/path/to/dist/index.js",
+    ]);
+  });
+
+  test("plan/191: --thinking without a model, and no flag when omitted", () => {
+    expect(rpcSpawnArgs("/path/to/dist/index.js", "w", true, undefined, "max")).toEqual([
+      "--mode", "rpc", "--approve", "--continue", "--name", "w",
+      "--thinking", "max",
+      "-ne", "-e", "/path/to/dist/index.js",
+    ]);
+    expect(rpcSpawnArgs("/path/to/dist/index.js", "w", true, "zai/glm-5.4")).not.toContain("--thinking");
+  });
+
   test("always passes --approve (pi >=0.79 project trust; RPC is non-interactive)", () => {
     expect(rpcSpawnArgs("/path/to/dist/index.js")).toContain("--approve");
     expect(rpcSpawnArgs("/path/to/dist/index.js", "PC", false)).toContain("--approve");

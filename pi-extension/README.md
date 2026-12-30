@@ -91,7 +91,8 @@ The LLM uses these tools:
   one of them early
 - `peer_session` — compact, reset or shut down a session (yours or a peer's)
 - `blackboard` — shared notes and tasks for one repository
-- `spawn_worktree` — start a fresh Pi session in a new git worktree
+- `spawn_worktree` — start a fresh Pi session in a new git worktree (optional
+  model and thinking level)
 - `show_image`, `show_file` — show an image or a document on the paired phone
 
 **Why so few:** every declared tool costs prompt tokens on every request.

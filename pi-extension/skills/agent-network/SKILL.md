@@ -458,7 +458,7 @@ declares six, each with a REQUIRED `target`:
 | Gracefully END the process (plan/166) | `peer_session({ action: "shutdown", target? })` | `session_shutdown({ target })` |
 | Switch the model (live + persisted default) | `model_set({ provider, model_id, target? })`: script-only where `codemode` is active, a declared tool otherwise | `model_set({ target, provider, model_id })` |
 | List the models of a host | `list_models({ target?, agent?, include_all? })`: script-only where `codemode` is active, a declared tool otherwise | `list_models({ target, agent?, include_all? })` |
-| Start a session in a new git worktree | `spawn_worktree({ branch?, base?, provider?, model_id?, headless?, agent?, target? })` | `spawn_worktree({ target, branch?, base?, provider?, model_id?, headless?, agent? })` |
+| Start a session in a new git worktree | `spawn_worktree({ branch?, base?, provider?, model_id?, thinking?, headless?, agent?, target? })` | `spawn_worktree({ target, branch?, base?, provider?, model_id?, thinking?, headless?, agent? })` |
 
 - **`list_models`** lists the available Pi models plus configured AGY models of
   the target host, annotated with strength tiers
@@ -474,6 +474,11 @@ declares six, each with a REQUIRED `target`:
   terminal, optional `--model provider/model_id`). `headless:true` (plan/167)
   spawns an INVISIBLE transient worker under the Piper supervisor instead:
   same mesh behavior, no window.
+- **`thinking` on `spawn_worktree`** (plan/191) starts the new Pi at one of
+  the 7 SDK levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
+  via the standard `pi --thinking` flag. It needs no model: Pi clamps the
+  level to the model it picks. Pi only: with `agent:'agy'` it is refused, so
+  a level is never silently dropped.
 
 **Script-only on Pi.** Where the `codemode` tool is active, `list_models` and
 `model_set` are not offered as tools, to keep the prompt small. Call them from

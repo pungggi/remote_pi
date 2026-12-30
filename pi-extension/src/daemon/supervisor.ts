@@ -13,6 +13,7 @@ import { getOrCreateEd25519Keypair } from "../pairing/storage.js";
 import { resolveRelayUrl } from "../config.js";
 import { readRoomsRegistry } from "../session/rooms_registry.js";
 import type { DaemonControlResult, DaemonControlStatusRow } from "../protocol/types.js";
+import { SPAWN_THINKING_LEVELS } from "../protocol/types.js";
 import { clampPairTtlMs } from "../pairing/qr.js";
 import { EXIT_DAEMON_FRESH_SESSION, RpcChild, parsePairCodeDetails, type RpcChildExitEvent, type RpcChildOptions } from "./rpc_child.js";
 import {
@@ -347,7 +348,7 @@ export class Supervisor {
       case "send":         return this._opSend(req.id, req.text);
       case "register":     return this._opRegister(req.cwd);
       case "unregister":   return this._opUnregister(req.id);
-      case "start_transient": return this._opStartTransient(req.cwd, req.name, req.model);
+      case "start_transient": return this._opStartTransient(req.cwd, req.name, req.model, req.thinking);
       // Plan/140 — real session claims its room from the keeper.
       case "claim_room":
         return { ok: true, data: { room_id: req.room_id, dropped: this.keeper?.dropRoom(req.room_id) ?? false } };
@@ -435,6 +436,7 @@ export class Supervisor {
           ...(slot.child.state === "running" ? { busy: slot.child.isBusy } : {}),
           ...(slot.name ? { agent_name: slot.name } : {}),
           ...(slot.child.model ? { model: slot.child.model } : {}),
+          ...(slot.child.thinking ? { thinking: slot.child.thinking } : {}),
           ...(transientDead ? { dead_since: transientDead.at } : {}),
         });
       }
@@ -672,7 +674,18 @@ export class Supervisor {
    * transient or registry-backed, e.g. a pin) is a no-op success — the room
    * is already (becoming) live, no need to double-spawn.
    */
-  private _opStartTransient(rawCwd: string, name?: string, model?: string): ControlReply<unknown> {
+  private _opStartTransient(rawCwd: string, name?: string, model?: string, thinking?: string): ControlReply<unknown> {
+    // The thinking level is a closed set, so the supervisor checks it itself
+    // instead of trusting whoever writes the pipe. This is the guard that
+    // stays alive for every future caller and for restarts (the level sits
+    // in the child's options). It must live HERE and not in `rpcSpawnArgs`:
+    // a throw during a restart would land in the exit handler.
+    if (thinking !== undefined && !(SPAWN_THINKING_LEVELS as readonly string[]).includes(thinking)) {
+      return {
+        ok: false,
+        error: `unknown thinking level ${JSON.stringify(thinking)} (expected one of ${SPAWN_THINKING_LEVELS.join(", ")})`,
+      };
+    }
     let cwd: string;
     try {
       cwd = normalizeCwd(rawCwd);
@@ -690,7 +703,7 @@ export class Supervisor {
     // crash-backoff wiring) but tag the slot transient so stop/boot treat
     // it as ephemeral. `--continue` (inside rpcSpawnArgs) resumes the cwd's
     // most-recent session JSONL → the existing conversation carries over.
-    const spawned = this._spawnEntry(id, cwd, effectiveName, true, model);
+    const spawned = this._spawnEntry(id, cwd, effectiveName, true, model, thinking);
     // ai-review #113 L1 — `started:false` means "already running" to callers
     // (idempotent re-tap). When _spawnEntry failed for another reason (e.g.
     // the plan/159 one-child-per-cwd collision guard) report an ERROR instead
@@ -1040,7 +1053,7 @@ export class Supervisor {
     child.on("stderr", (text: string) => appendDaemonLog(id, text));
   }
 
-  private _spawnEntry(id: string, cwd: string, name?: string, transient = false, model?: string): boolean {
+  private _spawnEntry(id: string, cwd: string, name?: string, transient = false, model?: string, thinking?: string): boolean {
     // Plan/159 — one child per cwd, ever. Two ids covering the same folder
     // (e.g. a registry entry for home + the built-in device daemon) means one
     // child loses the room lock and lingers as an unmanaged plain agent
@@ -1084,6 +1097,7 @@ export class Supervisor {
       env: { REMOTE_PI_DAEMON_KIND: transient ? "transient" : "daemon" },
     };
     if (model) childOpts.model = model;
+    if (thinking) childOpts.thinking = thinking;
     if (this.opts.piBin !== undefined) childOpts.piBin = this.opts.piBin;
     const child = new RpcChild(childOpts);
     const slot: ChildSlot = { id, cwd, child, restartTimer: null, restartAttempt: 0, spawnedAt: Date.now(), transient, name };

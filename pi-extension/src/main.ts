@@ -146,7 +146,7 @@ import {
 } from "./actions/handlers.js";
 import { handleGitStatus, getGitStatus } from "./actions/git_status.js";
 import type { WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
-import { SAFE_MODEL_TOKEN } from "./protocol/types.js";
+import { AGY_THINKING_PROBLEM, SAFE_MODEL_TOKEN, parseSpawnThinking } from "./protocol/types.js";
 import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWorktree, createWorktree, openTerminalTab, startModelProblem } from "./actions/open_terminal.js";
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
@@ -6951,6 +6951,9 @@ export async function _spawnWorktreeSession(opts: {
   /** Plan/173 — which agent the new terminal runs (default Pi). `agy` starts
    *  `remote-pi agy` in the worktree and cannot be headless. */
   agent?: string | null;
+  /** The thinking level the new Pi starts with (`pi --thinking <level>`).
+   *  Valid without a model. Pi only: AGY has no thinking flag. */
+  thinking?: string | null;
 }): Promise<{ ok: boolean; message: string; path?: string; branch?: string }> {
   const base = opts.base && opts.base.trim() ? opts.base.trim() : (ext.myRoomMeta?.cwd ?? process.cwd());
   // ai-review #107 r2: `base` from a remote caller is an arbitrary path BY
@@ -6981,6 +6984,15 @@ export async function _spawnWorktreeSession(opts: {
       message: "spawn_worktree cannot start AGY headless (AGY has no supervisor worker); omit headless.",
     };
   }
+  // The thinking level is checked against the CLI's set before anything is
+  // created. AGY has no thinking flag: refuse rather than start it and drop
+  // the level silently, which would read as success.
+  const pickedThinking = parseSpawnThinking(opts.thinking);
+  if (!pickedThinking.ok) return { ok: false, message: pickedThinking.message };
+  if (agent === "agy" && pickedThinking.level) {
+    return { ok: false, message: AGY_THINKING_PROBLEM };
+  }
+  const thinking = pickedThinking.level;
   // Plan/173 — refuse an AGY model this device does not offer before a
   // worktree is created (see `startModelProblem`).
   if (agent === "agy") {
@@ -7005,6 +7017,7 @@ export async function _spawnWorktreeSession(opts: {
         cwd: wt.entry.path,
         name: agentName,
         ...(model ? { model } : {}),
+        ...(thinking ? { thinking } : {}),
       });
       // Plan/180 — reflect the freshly spawned headless worker immediately in
       // the footer statusline + Mesh Inspector even before it finishes booting.
@@ -7048,6 +7061,7 @@ export async function _spawnWorktreeSession(opts: {
     agent,
     resume: { kind: "new" },
     model: pickedModel,
+    thinking,
   });
   // Plan/173 — AGY draws into the detached tmux session before the first
   // attach, so it gets a canvas up front. Pi keeps the two-argument call of
@@ -7274,6 +7288,7 @@ async function _handleControlEnvelopeInner(
         model_id: ctrl.model_id ?? null,
         headless: ctrl.headless === true,
         agent: ctrl.agent ?? null,
+        thinking: ctrl.thinking ?? null,
       });
       reply({
         ok: r.ok,
