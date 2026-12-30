@@ -13,6 +13,7 @@ import { getOrCreateEd25519Keypair } from "../pairing/storage.js";
 import { resolveRelayUrl } from "../config.js";
 import { readRoomsRegistry } from "../session/rooms_registry.js";
 import type { DaemonControlResult, DaemonControlStatusRow } from "../protocol/types.js";
+import { SPAWN_THINKING_LEVELS } from "../protocol/types.js";
 import { clampPairTtlMs } from "../pairing/qr.js";
 import { EXIT_DAEMON_FRESH_SESSION, RpcChild, parsePairCodeDetails, type RpcChildExitEvent, type RpcChildOptions } from "./rpc_child.js";
 import {
@@ -674,6 +675,17 @@ export class Supervisor {
    * is already (becoming) live, no need to double-spawn.
    */
   private _opStartTransient(rawCwd: string, name?: string, model?: string, thinking?: string): ControlReply<unknown> {
+    // The thinking level is a closed set, so the supervisor checks it itself
+    // instead of trusting whoever writes the pipe. This is the guard that
+    // stays alive for every future caller and for restarts (the level sits
+    // in the child's options). It must live HERE and not in `rpcSpawnArgs`:
+    // a throw during a restart would land in the exit handler.
+    if (thinking !== undefined && !(SPAWN_THINKING_LEVELS as readonly string[]).includes(thinking)) {
+      return {
+        ok: false,
+        error: `unknown thinking level ${JSON.stringify(thinking)} (expected one of ${SPAWN_THINKING_LEVELS.join(", ")})`,
+      };
+    }
     let cwd: string;
     try {
       cwd = normalizeCwd(rawCwd);

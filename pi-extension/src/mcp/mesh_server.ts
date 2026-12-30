@@ -22,7 +22,7 @@ import { z } from "zod";
 import { MeshNode } from "../session/mesh_node.js";
 import { loadLocalConfig, defaultAgentName, localConfigExists } from "../session/local_config.js";
 import { AGENT_SEND_INPUT_SCHEMA, executeAgentSend } from "./mesh_send.js";
-import { SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS } from "../protocol/types.js";
+import { AGY_THINKING_PROBLEM, SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS } from "../protocol/types.js";
 import {
   DEFAULT_WAIT_TIMEOUT_MS,
   MAX_WAIT_TIMEOUT_MS,
@@ -544,6 +544,14 @@ mcp.registerTool("spawn_worktree", {
         type: "text" as const,
         text: "spawn_worktree requires both provider and model_id (or neither).",
       }],
+      isError: true,
+    };
+  }
+  // AGY has no thinking flag. Refused here as well, so a new MCP host never
+  // sends the combination to an old peer, which would silently drop the level.
+  if (agent === "agy" && thinking) {
+    return {
+      content: [{ type: "text" as const, text: AGY_THINKING_PROBLEM }],
       isError: true,
     };
   }

@@ -1069,11 +1069,17 @@ export function parseSpawnThinking(raw: unknown): { ok: true; level: SpawnThinki
   if (typeof raw !== "string" || !(SPAWN_THINKING_LEVELS as readonly string[]).includes(raw)) {
     return {
       ok: false,
-      message: `unknown thinking level ${JSON.stringify(raw ?? null)} (expected one of ${SPAWN_THINKING_LEVELS.join(", ")})`,
+      message: `unknown thinking level ${JSON.stringify(raw)} (expected one of ${SPAWN_THINKING_LEVELS.join(", ")})`,
     };
   }
   return { ok: true, level: raw as SpawnThinkingLevel };
 }
+
+/** Why a spawn cannot start AGY with a thinking level. One text for every
+ *  surface that refuses the combination (the Pi tool, the MCP tool, the
+ *  spawn itself, the command builder), so a reader greps one string. */
+export const AGY_THINKING_PROBLEM =
+  "spawn_worktree cannot start AGY with a thinking level (AGY has no thinking flag); omit thinking.";
 
 /**
  * Plan/28 — Mirror of the SDK's `ThinkingLevel` (defined in

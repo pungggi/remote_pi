@@ -260,6 +260,22 @@ describe("plan/161 session-control tools — local path", () => {
     expect(r.details).toEqual({ ok: false });
   });
 
+  // The target refuses the combination since this plan. A NEW caller must
+  // not rely on that: an OLD peer does not know `thinking` and would start
+  // AGY without it. So the caller refuses before anything is sent.
+  test("spawn_worktree agent:'agy' + thinking is refused on the caller's side, locally and towards a target (plan/191)", async () => {
+    const { pi, tools } = makeMockPi();
+    const peer = makeMockPeer();
+    const deps = makeDeps({ getPeer: () => peer });
+    registerSessionControlTools(pi, deps);
+    const local = await call(tools.get("spawn_worktree")!, { agent: "agy", thinking: "high" });
+    expect((local.content as { text: string }[])[0].text).toContain("cannot start AGY with a thinking level");
+    const remote = await call(tools.get("spawn_worktree")!, { agent: "agy", thinking: "high", target: "C:\other@p" });
+    expect((remote.content as { text: string }[])[0].text).toContain("cannot start AGY with a thinking level");
+    expect(deps.spawnWorktreeLocal).not.toHaveBeenCalled();
+    expect(peer.request).not.toHaveBeenCalled();
+  });
+
   test("spawn_worktree headless + target → $rp_control envelope carries headless (plan/167)", async () => {
     const { pi, tools } = makeMockPi();
     const peer = makeMockPeer();

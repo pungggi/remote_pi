@@ -53,7 +53,7 @@ import type {
   ServerMessage,
   SessionActionMessage,
 } from "../protocol/types.js";
-import { SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS, parseSpawnThinking } from "../protocol/types.js";
+import { AGY_THINKING_PROBLEM, SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS, parseSpawnThinking } from "../protocol/types.js";
 import { parseAgentKind } from "../protocol/agent_selection.js";
 
 const jsonSchema = (s: object) => s as unknown as never;
@@ -740,6 +740,12 @@ export function registerSessionControlTools(
         return { content: [{ type: "text", text: pickedThinking.message }], details: { ok: false } };
       }
       const thinkingField = pickedThinking.level ? { thinking: pickedThinking.level } : {};
+      // Refused on the caller's side too: a NEW caller must never send the
+      // combination to an OLD peer, which does not know `thinking` and would
+      // start AGY without it. That half success is what the refusal prevents.
+      if (pickedAgent.field.agent === "agy" && pickedThinking.level) {
+        return { content: [{ type: "text", text: AGY_THINKING_PROBLEM }], details: { ok: false } };
+      }
       if (t && "target" in t) {
         const out = await _remoteControl(peer!, t.target, {
           op: "spawn_worktree",

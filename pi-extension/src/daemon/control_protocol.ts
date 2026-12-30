@@ -68,7 +68,8 @@ export type ControlRequest =
   // Plan/167 — `model` (pre-joined `provider/id`) appends `--model` to the
   // child's args. Validated by the CALLER (SAFE_MODEL_TOKEN at the tool /
   // envelope surface); the pipe is user-local, so the supervisor trusts it.
-  // `thinking` rides along as `--thinking <level>` under the same rule.
+  // `thinking` rides along as `--thinking <level>`. Its set is closed, so the
+  // supervisor checks that one itself and refuses the op on an unknown level.
   | { op: "start_transient"; cwd: string; name?: string; model?: string; thinking?: string }
   // ── Plan/140 — a real session claims its room from the keeper ──
   // Called by ANY extension instance (interactive or daemon) whose relay

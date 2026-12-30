@@ -26,7 +26,7 @@
  */
 
 import type { AgentKind, SpawnThinkingLevel } from "../protocol/types.js";
-import { SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS } from "../protocol/types.js";
+import { AGY_THINKING_PROBLEM, SAFE_MODEL_TOKEN, SPAWN_THINKING_LEVELS } from "../protocol/types.js";
 
 /** What the started agent should do about existing conversations. */
 export type AgentResume =
@@ -84,9 +84,12 @@ export function piModelFlag(model: AgentCommandInput["model"]): string {
   return ` --model ${model.provider}/${model.model_id}`;
 }
 
-/** ` --thinking <level>`, or an empty string without a level. The level is
- *  checked against the CLI's set again because it reaches a shell; Pi
- *  clamps it to the model's capabilities at start. */
+/** ` --thinking <level>`, or an empty string without a level.
+ *
+ *  The level is checked against the CLI's set again here because the result
+ *  reaches a command line. On the spawn path this check cannot fire: the
+ *  level was narrowed by `parseSpawnThinking` first. It serves the direct
+ *  callers of this exported builder, today and after a refactor. */
 export function piThinkingFlag(thinking: AgentCommandInput["thinking"]): string {
   if (thinking === undefined || thinking === null) return "";
   if (!(SPAWN_THINKING_LEVELS as readonly string[]).includes(thinking)) {
@@ -103,7 +106,7 @@ export function piThinkingFlag(thinking: AgentCommandInput["thinking"]): string 
 export function buildAgentCommand(input: AgentCommandInput): string {
   if (input.agent === "agy") {
     if (input.thinking) {
-      throw new RangeError("AGY has no thinking flag; omit thinking or start Pi");
+      throw new RangeError(AGY_THINKING_PROBLEM);
     }
     let modelFlag = "";
     if (input.model) {

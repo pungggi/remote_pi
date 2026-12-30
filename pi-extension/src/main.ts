@@ -146,7 +146,7 @@ import {
 } from "./actions/handlers.js";
 import { handleGitStatus, getGitStatus } from "./actions/git_status.js";
 import type { WireGhRef, WireGitStatus, WireSessionStats } from "./protocol/types.js";
-import { SAFE_MODEL_TOKEN, parseSpawnThinking } from "./protocol/types.js";
+import { AGY_THINKING_PROBLEM, SAFE_MODEL_TOKEN, parseSpawnThinking } from "./protocol/types.js";
 import { AGY_TMUX_SIZE, handleOpenTerminal, handleListWorktrees, handleRemoveWorktree, createWorktree, openTerminalTab, startModelProblem } from "./actions/open_terminal.js";
 import { handleForgetRoom } from "./actions/forget_room.js";
 import { handleStartSession } from "./actions/start_session.js";
@@ -6990,7 +6990,7 @@ export async function _spawnWorktreeSession(opts: {
   const pickedThinking = parseSpawnThinking(opts.thinking);
   if (!pickedThinking.ok) return { ok: false, message: pickedThinking.message };
   if (agent === "agy" && pickedThinking.level) {
-    return { ok: false, message: "spawn_worktree cannot start AGY with a thinking level (AGY has no thinking flag); omit thinking." };
+    return { ok: false, message: AGY_THINKING_PROBLEM };
   }
   const thinking = pickedThinking.level;
   // Plan/173 — refuse an AGY model this device does not offer before a

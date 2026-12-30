@@ -26,7 +26,9 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   - **Valid without a model.** Pi clamps the level to the model it picks.
   - **Refused early.** An unknown level, or a level with `agent:'agy'` (AGY
     has no thinking flag), is refused before a worktree is created, so a
-    level is never silently dropped.
+    level is never silently dropped. The supervisor checks the level again
+    at its own entry, and both tools refuse AGY plus a level on the
+    caller's side.
   - **On every surface.** The Pi tool, the MCP tool and the `$rp_control`
     envelope carry the field; a spawn without it is byte for byte the old
     request.

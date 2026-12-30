@@ -461,6 +461,38 @@ describe("mesh_server blackboard tools (plan/184 PR2)", () => {
     });
   });
 
+  // Plan/191 — through the real SDK, so this is evidence and not a mock:
+  // the `z.enum` on `thinking` is enforced before the handler runs (an
+  // unknown level never reaches it), and the host itself refuses AGY plus a
+  // level, so a new MCP peer never sends that to an old Pi peer.
+  test("module-level spawn_worktree: the SDK enforces the thinking enum, and AGY + thinking is refused by the host (plan/191)", async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "spawn-test-client", version: "0.0.0" });
+    await Promise.all([moduleMcp.connect(serverTransport), client.connect(clientTransport)]);
+    cleanups.push(async () => {
+      await client.close();
+      await moduleMcp.close();
+    });
+
+    const call = async (args: Record<string, unknown>) => {
+      try {
+        const res = await client.callTool({ name: "spawn_worktree", arguments: args });
+        const content = (res.content ?? []) as Array<{ type: string; text?: string }>;
+        return { text: content.map((c) => c.text ?? "").join("\n"), isError: res.isError === true };
+      } catch (e) {
+        return { text: e instanceof Error ? e.message : String(e), isError: true };
+      }
+    };
+
+    const bad = await call({ target: "C:\\other@pi", thinking: "ultra" });
+    expect(bad.isError).toBe(true);
+    expect(bad.text).toMatch(/Invalid arguments for tool spawn_worktree/);
+
+    const agy = await call({ target: "C:\\other@pi", agent: "agy", thinking: "high" });
+    expect(agy.isError).toBe(true);
+    expect(agy.text).toContain("cannot start AGY with a thinking level");
+  });
+
   const distServerPath = resolve(
     dirname(fileURLToPath(import.meta.url)),
     "../../dist/mcp/mesh_server.js",

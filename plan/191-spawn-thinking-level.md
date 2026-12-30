@@ -37,19 +37,27 @@ level for AGY, a persisted default for new sessions, a suffix on
 
 ## Design decisions
 
-1. **One checked set, three guards.** `SPAWN_THINKING_LEVELS` in
-   `protocol/types.ts` is the single list. `parseSpawnThinking` turns an
-   arbitrary value into a level or a refusal. The same check runs at the
-   tool surface (so a bad call never leaves the caller's machine), in
-   `_spawnWorktreeSession` (before `createWorktree`), and in the two pure
-   command builders (because the value reaches a shell).
+1. **One checked set, living guards where values enter.**
+   `SPAWN_THINKING_LEVELS` in `protocol/types.ts` is the single list.
+   `parseSpawnThinking` turns an arbitrary value into a level or a refusal.
+   The check runs where untrusted values arrive: on both tool surfaces (a
+   bad call never leaves the caller's machine; on MCP the SDK enforces the
+   `z.enum` before the handler runs), in `_spawnWorktreeSession` (before
+   `createWorktree`), and in the supervisor's `start_transient` op (the
+   pipe is trusted like `model`, but a closed set is cheap to check, and
+   the guard then covers restarts and future callers). The check in
+   `buildAgentCommand` is defensive for direct callers of the exported
+   builder: on the spawn path it cannot fire, because the level was
+   narrowed before it (review of #210).
 2. **Refuse before create.** An unknown level, or a level with AGY, is
    refused before a worktree exists. A leftover worktree for a spawn that
    never started is the failure mode plan/167 already fought (ai-review
    #113 M2).
 3. **AGY is refused, never silently dropped.** Starting AGY and ignoring
    the level would read as success for a request half of which never
-   happened. The rule matches the unknown-agent rule of plan/173.
+   happened. The rule matches the unknown-agent rule of plan/173. Both
+   tool surfaces refuse on the caller's side too: an old peer does not
+   know `thinking` and would start AGY without it (review of #210, LOW 5).
 4. **The level travels as its own field.** `thinking` on
    `RpControlRequest`, on `start_transient` and on `RpcChildOptions`. It
    lives in the child's options so auto-restarts keep it, exactly like

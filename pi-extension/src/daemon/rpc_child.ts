@@ -40,8 +40,9 @@ export interface RpcChildOptions {
    *  by the caller (SAFE_MODEL_TOKEN); the pipe is user-local. */
   model?: string;
   /** The thinking level the child is started with (`--thinking`), if any.
-   *  Lives in opts so auto-restarts keep it, like `model`. Validated by the
-   *  caller against the CLI's level set; the pipe is user-local. */
+   *  Lives in opts so auto-restarts keep it, like `model`. Checked by the
+   *  supervisor's `start_transient` op, the only path that sets it, against
+   *  the CLI's level set; the pipe is user-local. */
   thinking?: string;
   /**
    * Daemon config injected into the child via `REMOTE_PI_DIRECT_CONFIG`
@@ -376,6 +377,9 @@ export function rpcSpawnArgs(
   sessionName?: string,
   useContinue = true,
   model?: string,
+  /** Appended as `--thinking <level>`. Not checked here: a throw on a
+   *  RESTART would land in the supervisor's exit handler. The level is
+   *  checked where it enters, the supervisor's `start_transient` op. */
   thinking?: string,
 ): string[] {
   return [

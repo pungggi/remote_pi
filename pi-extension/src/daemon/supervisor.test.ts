@@ -410,6 +410,23 @@ describe("Supervisor — start_transient (plan/124 — bring session to life)", 
     await ask({ op: "stop", id: r.ok ? r.data!.id : "" });
   });
 
+  // The level is a closed set, so the supervisor checks it itself: whoever
+  // writes the control pipe cannot put an arbitrary string behind
+  // `--thinking`. The caller validates too; this guard stays alive for
+  // future callers and for restarts.
+  test("plan/191: start_transient with an unknown thinking level is refused and spawns nothing", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pi-sv-trb-"));
+    for (const bad of ["high;rm -rf", "ultra", ""]) {
+      const r = await ask({
+        op: "start_transient", cwd: tmp, name: "worker-bad", thinking: bad,
+      }) as ControlReply<unknown>;
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toContain("unknown thinking level");
+    }
+    const list = await ask({ op: "list" }) as ControlReply<{ daemons: DaemonInfo[] }>;
+    expect(list.ok && list.data!.daemons.some((d) => d.agent_name === "worker-bad")).toBe(false);
+  });
+
   test("surfaces in `list` as a transient entry, then is removed by `stop`", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "pi-sv-trl-"));
     const r = await ask({
