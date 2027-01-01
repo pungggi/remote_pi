@@ -16,6 +16,25 @@ import { isInterruptBody } from "../session/interrupt_policy.js";
 const MAX_PREVIEW_ITEMS = 5;
 const MAX_BODY_PREVIEW_CHARS = 120;
 
+/**
+ * Restart handover limits (docs/grok-trigger.md §7). `pending` keeps full
+ * bodies on disk for every MCP host, so it is bounded: at most
+ * MAX_PENDING_HANDOVER messages (arrival order, the rest are not kept) and a
+ * body serializing to more than MAX_PENDING_BODY_BYTES is replaced by a note
+ * asking the sender to resend. A dead writer's record with pending messages
+ * is spared by the dead-PID pruners while it is younger than HANDOVER_TTL_MS:
+ * that is the window in which the same host may restart its mesh server and
+ * hand the messages over. The same numbers are hard-coded in
+ * `agy-plugin/scripts/mesh_hook.mjs` and `sidecars/mesh-watcher/watcher.mjs`
+ * (standalone scripts without imports): keep them in step by hand.
+ */
+export const MAX_PENDING_HANDOVER = 20;
+export const MAX_PENDING_BODY_BYTES = 2048;
+export const HANDOVER_TTL_MS = 10 * 60_000;
+
+const HANDOVER_TRUNCATED_NOTE =
+  "Body larger than 2 KB was not kept across the mesh server restart. Ask the sender to resend.";
+
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 export const MIN_WAIT_TIMEOUT_MS = 50;
 export const MAX_WAIT_TIMEOUT_MS = 3_600_000;
@@ -59,6 +78,19 @@ export interface InboxStateRecord {
   readonly lastMessageId: string | null;
   readonly updatedAt: number;
   readonly preview: readonly InboxPreviewItem[];
+  /**
+   * Full copies of the unread messages (bounded, see MAX_PENDING_HANDOVER).
+   * Lets the successor of a restarted mesh server hand them over
+   * (`readInboxHandoff`); hooks and sidecars read `preview` only.
+   */
+  readonly pending?: readonly InboxMessageLike[];
+  /**
+   * Cold-start wake the writer already performed for this unread state
+   * (`cold:<lastMessageId>:<count>`), or null. The successor of a restarted
+   * server takes it over, so a wake that happened is not repeated; a wake that
+   * failed or never ran leaves it null and the successor wakes.
+   */
+  readonly wokenKey?: string | null;
 }
 
 export interface WriteInboxStateParams {
@@ -69,6 +101,8 @@ export interface WriteInboxStateParams {
   readonly pid?: number;
   /** Override the recorded parent PID (defaults to `process.ppid`). */
   readonly ppid?: number;
+  /** Cold-start wake key the caller already woke for (see `InboxStateRecord.wokenKey`). */
+  readonly wokenKey?: string | null;
 }
 
 /**
@@ -143,6 +177,29 @@ export function prioritizeUrgentMessages(
   return urgent.length === 0 ? [...normal] : [...urgent, ...normal];
 }
 
+/**
+ * The handover copy of a message: the message itself while its serialized
+ * body fits MAX_PENDING_BODY_BYTES, else the envelope with a note in place of
+ * the body. `bytes` is the UTF-8 size of the body that was not kept.
+ */
+export function handoverCopyOf(msg: InboxMessageLike): InboxMessageLike {
+  let text: string;
+  try {
+    text = typeof msg.body === "string" ? msg.body : JSON.stringify(msg.body);
+  } catch {
+    text = String(msg.body);
+  }
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes <= MAX_PENDING_BODY_BYTES) return msg;
+  return {
+    id: msg.id,
+    from: msg.from,
+    re: msg.re,
+    at: msg.at,
+    body: { $rp_handover_truncated: true, bytes, note: HANDOVER_TRUNCATED_NOTE },
+  };
+}
+
 function buildInboxRecord(params: WriteInboxStateParams): InboxStateRecord {
   const lastMsg = params.messages[params.messages.length - 1];
   return {
@@ -154,6 +211,10 @@ function buildInboxRecord(params: WriteInboxStateParams): InboxStateRecord {
     unreadCount: params.messages.length,
     lastMessageId: lastMsg?.id ?? null,
     updatedAt: Date.now(),
+    ...(params.messages.length > 0
+      ? { pending: params.messages.slice(0, MAX_PENDING_HANDOVER).map(handoverCopyOf) }
+      : {}),
+    ...(params.messages.length > 0 ? { wokenKey: params.wokenKey ?? null } : {}),
     preview: prioritizeUrgentMessages(params.messages)
       .slice(0, MAX_PREVIEW_ITEMS)
       .map((m) => ({
@@ -243,6 +304,63 @@ export function removeInboxState(filePath: string | null | undefined): void {
   }
 }
 
+export interface InboxHandoff {
+  /** PID of the mesh server that wrote the record. */
+  readonly pid: number;
+  /** Session host pid it recorded (`ppid`), or null when it recorded none. */
+  readonly ppid: number | null;
+  /** The unread messages it left behind, validated (already bounded and truncated). */
+  readonly messages: InboxMessageLike[];
+  /** When it last wrote the record (ms epoch), 0 when unknown. */
+  readonly updatedAt: number;
+  /** Cold-start wake it already performed for them, or null. */
+  readonly wokenKey: string | null;
+}
+
+function parseHandoffMessage(raw: unknown): InboxMessageLike | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  if (typeof m["id"] !== "string" || !m["id"] || typeof m["from"] !== "string" || typeof m["at"] !== "string") {
+    return null;
+  }
+  if (m["re"] !== null && m["re"] !== undefined && typeof m["re"] !== "string") return null;
+  if (!("body" in m)) return null;
+  return {
+    id: m["id"],
+    from: m["from"],
+    at: m["at"],
+    re: typeof m["re"] === "string" ? m["re"] : null,
+    body: m["body"],
+  };
+}
+
+/**
+ * Reads the state file of `(cwd, name)` for a restart handover, without the
+ * dead-PID pruning of {@link readUnreadInboxStates}: a dead writer is exactly
+ * the case the caller wants to see. Returns null when there is no file or it
+ * names no valid writer pid; `messages` is empty when nothing was pending.
+ */
+export function readInboxHandoff(cwd: string, name: string): InboxHandoff | null {
+  const filePath = inboxStatePathFor(cwd, name);
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<InboxStateRecord>;
+    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
+    const messages = Array.isArray(parsed.pending)
+      ? parsed.pending.map(parseHandoffMessage).filter((m): m is InboxMessageLike => m !== null)
+      : [];
+    return {
+      pid: parsed.pid,
+      ppid: typeof parsed.ppid === "number" && parsed.ppid > 0 ? parsed.ppid : null,
+      messages,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+      wokenKey: typeof parsed.wokenKey === "string" && parsed.wokenKey ? parsed.wokenKey : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function matchesWorkspace(recordCwd: string, roots: readonly string[]): boolean {
   if (roots.length === 0) return true;
   const normRecord = normalizeWorkspacePath(recordCwd);
@@ -257,6 +375,27 @@ function matchesWorkspace(recordCwd: string, roots: readonly string[]): boolean 
   return false;
 }
 
+/**
+ * Plan/fix R1-1: a record whose writer is gone is normally pruned on sight.
+ * One that still holds pending messages and is younger than HANDOVER_TTL_MS is
+ * a restart handover in progress (Grok restarts a session's MCP servers at
+ * its first turn; node start, lock and broker connect take seconds) and is
+ * left alone: the same host's successor reads it with `readInboxHandoff`.
+ * After the TTL it is stale like any other dead record.
+ */
+export function shouldSpareDeadInboxRecord(
+  record: Pick<Partial<InboxStateRecord>, "pending" | "updatedAt">,
+  now: number = Date.now(),
+): boolean {
+  return (
+    Array.isArray(record.pending) &&
+    record.pending.length > 0 &&
+    typeof record.updatedAt === "number" &&
+    Number.isFinite(record.updatedAt) &&
+    now - record.updatedAt < HANDOVER_TTL_MS
+  );
+}
+
 function parseUnreadInboxFile(
   fullPath: string,
   workspaceRoots: readonly string[],
@@ -264,7 +403,7 @@ function parseUnreadInboxFile(
   try {
     const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as Partial<InboxStateRecord>;
     if (typeof parsed.pid !== "number" || !isProcessAlive(parsed.pid)) {
-      removeInboxState(fullPath);
+      if (!shouldSpareDeadInboxRecord(parsed)) removeInboxState(fullPath);
       return null;
     }
     if (
@@ -387,6 +526,12 @@ export class MeshInbox {
 
   peekAll(): readonly InboxMessageLike[] {
     return prioritizeUrgentMessages(this.messages);
+  }
+
+  /** The unread messages in arrival order (what `lastMessageId` and the
+   *  restart handover record are built from; `peekAll` reorders urgent ones). */
+  pending(): readonly InboxMessageLike[] {
+    return [...this.messages];
   }
 
   push(msg: InboxMessageLike): void {
