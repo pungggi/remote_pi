@@ -301,7 +301,9 @@ function readWorkspaceInboxes(roots) {
     try {
       const parsed = JSON.parse(readFileSync(fullPath, "utf8"));
       if (typeof parsed.pid !== "number" || !isProcessAlive(parsed.pid)) {
-        try { unlinkSync(fullPath); } catch { /* ignore */ }
+        if (!isHandoverInFlight(parsed)) {
+          try { unlinkSync(fullPath); } catch { /* ignore */ }
+        }
         continue;
       }
       if (typeof parsed.cwd !== "string" || !matchesWorkspace(parsed.cwd, roots)) {
@@ -396,6 +398,21 @@ function buildSendersSummary(records) {
 const PREVIEW_ITEMS = 3;
 const PREVIEW_CHARS = 300;
 const NUDGE_MAX_CHARS = 1_200;
+
+// Restart handover (same number as HANDOVER_TTL_MS in src/mcp/inbox_state.ts;
+// this script has no imports, so keep them in step by hand): a dead writer's
+// record that still holds pending messages younger than 10 min is a handover
+// the same host's next mesh server reads. Leave it alone.
+const HANDOVER_TTL_MS = 10 * 60_000;
+
+function isHandoverInFlight(record) {
+  return (
+    Array.isArray(record?.pending) &&
+    record.pending.length > 0 &&
+    typeof record.updatedAt === "number" &&
+    Date.now() - record.updatedAt < HANDOVER_TTL_MS
+  );
+}
 
 /**
  * Plan/182 — `[from X]: <preview>` lines for the PreInvocation nudge, so a

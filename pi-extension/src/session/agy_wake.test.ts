@@ -436,4 +436,40 @@ describe("agy_wake", () => {
     expect(busy).toEqual({ action: "busy_retry" });
     expect(wakeViaTerminal).toHaveBeenCalledTimes(1);
   });
+
+  test("R1-6: ANTIGRAVITY_* in the environment does not switch off a Grok host's terminal wake", async () => {
+    const ws = join(tempHome, "ws-grok-hub-shell");
+    const wakeViaTerminal = vi.fn().mockResolvedValue({ status: "woken" });
+    const wakeViaAgentApi = vi.fn().mockReturnValue(true);
+    const hubEnv = { ANTIGRAVITY_LS_ADDRESS: "localhost:12345", ANTIGRAVITY_AGENTAPI_EXE: "agy.exe" };
+
+    // Cold start (no hooks installed): terminal wake, not "no channel".
+    const cold = await attemptWakeForInbox(makeInbox(ws, { name: "grok", ppid: 30584 }), createAgyWakeState(0), {
+      isAgyHost: false,
+      canTerminalWake: true,
+      hostPid: 30584,
+      env: hubEnv,
+      now: () => 10_000,
+      wakeViaTerminal,
+      wakeViaAgentApi,
+    });
+    expect(cold).toEqual({ action: "woken", via: "terminal_cold" });
+    expect(wakeViaAgentApi).not.toHaveBeenCalled();
+
+    // Idle record (hooks installed): still the terminal, never agentapi.
+    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: 30584, state: "idle" });
+    wakeViaTerminal.mockClear();
+    const idle = await attemptWakeForInbox(makeInbox(ws, { name: "grok", ppid: 30584, lastMessageId: "g-9" }), createAgyWakeState(0), {
+      isAgyHost: false,
+      canTerminalWake: true,
+      hostPid: 30584,
+      env: hubEnv,
+      now: () => 10_000,
+      wakeViaTerminal,
+      wakeViaAgentApi,
+    });
+    expect(idle).toEqual({ action: "woken", via: "terminal_idle" });
+    expect(wakeViaAgentApi).not.toHaveBeenCalled();
+    expect(wakeViaTerminal).toHaveBeenCalledTimes(1);
+  });
 });

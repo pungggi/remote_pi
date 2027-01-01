@@ -24,9 +24,15 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   - **The TUI is not `process.ppid`.** Grok runs the server under a runtime
     node with a hidden console; the wake targets the `grok` process found by
     walking the ancestor chain (`grok_host.ts`).
-  - **Headless runs stay untouched.** A `grok` process that is not in
-    `~/.grok/active_sessions.json` (`grok -p`, `grok agent …`) has no wake
-    channel, so keys never land in the caller's shell.
+  - **Headless runs stay untouched.** A `grok` process is woken only when it
+    is the interactive session registered in
+    `~/.grok/active_sessions.json`, and the entry's `opened_at` is not
+    before the process start and its folder is the server's (Windows
+    recycles PIDs, a bare PID match is not enough). Otherwise (`grok -p`,
+    `grok agent …`) there is no wake channel, so keys never land in the
+    caller's shell.
+  - **`ANTIGRAVITY_*` in the environment no longer switches the wake off.**
+    `agentapi` is used for AGY hosts only.
   - **Measured:** wake prompt in the TUI 4 to 6 s after `agent_send`; the
     reply arrives 18 to 19 s after the send (model time).
 - **Start a spawned session at a thinking level (plan/191, pi-extension)**.
@@ -162,10 +168,18 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
   Grok restarts a session's MCP servers when the session's first turn
   starts, and the inbox is in memory: the message that triggered the wake
   was gone when the model read the inbox. The state file now carries the
-  full pending messages, `shutdown` keeps it while messages are unread, and
-  the successor of the **same** host PID re-queues them at join (then marks
-  the wake as done, so the running turn is not woken twice). A leftover file
+  pending messages (bounded: 20, bodies over 2 KB become a resend note) and
+  the wake key, `shutdown` keeps it while messages are unread, and the
+  successor of the **same** host PID re-queues them (and takes over a wake
+  that happened, so the running turn is not woken twice). A leftover file
   of another session of that name is removed as before.
+  - **Taken over before the broker connect**, right after the folder lock:
+    the file carries a dead PID, and dead-PID pruners (another host's wake
+    path, an AGY hook or sidecar, also of an older build) delete such files
+    on sight; node start, lock and connect take seconds.
+  - **Pruners spare a handover in flight**: `readUnreadInboxStates`, the
+    AGY hook and the sidecar leave a dead-PID record alone while it holds
+    pending messages and is younger than 10 minutes.
 - **Dialogs of other Pi extensions reach the phone (plan/190, app part)**. A
   plain confirm shows the question with `No` and `Yes`; the close button
   still cancels it. A multi-line prompt starts with its existing text.

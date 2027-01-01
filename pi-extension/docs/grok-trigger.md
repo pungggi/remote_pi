@@ -100,15 +100,28 @@ grok.exe (TUI, user's console)
 
 Typing into that hidden console "succeeds" and reaches nobody.
 `src/session/grok_host.ts` therefore walks the ancestor chain from
-`process.ppid` (PowerShell `Get-CimInstance` on Windows, `ps` elsewhere) until
-a process named `grok` / `grok.exe` / `gork` / `gork.exe` appears. The result
-is cached per process.
+`process.ppid` (one PowerShell `Get-CimInstance` run on Windows, `ps`
+elsewhere) until a process named `grok` / `grok.exe` / `gork` / `gork.exe`
+appears. The result is cached per process; a miss is looked up again after
+30 s, because a TUI registers a moment after it starts. Every miss is logged
+to the server's stderr (so the line repeats at each retry while messages
+wait).
 
 **Headless runs are excluded.** `grok -p` shares its caller's console, and keys
-typed there would outlive the run and land in that shell. The found PID must
-also be listed in `~/.grok/active_sessions.json` (Grok's registry of
-interactive sessions, `cli.session_registry`; headless runs do not register).
-Otherwise there is no wake channel and the server logs it once.
+typed there would outlive the run and land in that shell. The found process
+must also be the interactive session Grok registered in
+`~/.grok/active_sessions.json` (`cli.session_registry`; headless runs do not
+register). A bare PID match is not enough, since Windows recycles PIDs (a
+stale entry with the PID of a killed TUI was observed). The entry must also
+pass two checks:
+
+- **Start time:** the process must have started no later than the entry's
+  `opened_at` (1 s slack). A recycled PID started after the dead TUI
+  registered.
+- **Folder:** the entry's `cwd` must be the mesh server's cwd.
+
+If neither can be checked, the match is refused. Otherwise there is no wake
+channel, and the server says so on stderr (once per lookup).
 
 The TUI PID is also written as `ppid` into the inbox state file, so a
 lifecycle hook's conversation record (`hostPid` = the TUI) matches it, as for
@@ -121,20 +134,37 @@ turn starts** (daemon route, `hosted_mcp_routing`). The mesh server's inbox is
 in memory, so a message that arrived before that first turn was lost exactly
 when the wake turn began (first test run: the model found an empty inbox).
 
-- `writeInboxState` now stores the full unread messages as `pending` next to
-  the bounded `preview` (`src/mcp/inbox_state.ts`, `readInboxHandoff()`).
-- `shutdown()` keeps the state file when messages are unread.
-- `recoverUnreadFromPreviousServer()` runs at join, before the file is
-  rewritten. It re-queues the messages **only when the same host PID** brings
-  up the successor (same TUI, restarted server). It then marks the cold-start
-  wake as done for them, so the running turn is not woken a second time.
-- A leftover file from another session of that name is removed, as before.
+- **The record.** `writeInboxState` stores the unread messages as `pending`
+  next to the bounded `preview` (`src/mcp/inbox_state.ts`), capped: at most
+  20 messages in arrival order, and a body over 2 KB is replaced by a note
+  asking the sender to resend. It also stores `wokenKey`, the cold-start
+  wake the server already performed for that unread state.
+- **Shutdown.** `shutdown()` keeps the state file when messages are unread.
+- **Recovery before the broker connect.** `recoverUnreadFromPreviousServer()`
+  runs right after the folder lock, before the node is created or connected.
+  The file carries a dead PID, and every dead-PID pruner deletes such files
+  on sight: another host's wake path, an AGY hook or sidecar, including those
+  of an older remote-pi build on the same machine. Node start, lock and
+  broker connect take seconds; the handover must not wait for them.
+- **Same host only.** The messages are re-queued only when the same host PID
+  (same TUI) brings up the successor. `wokenKey` is taken over with them, so
+  a wake that happened is not repeated. A wake that failed or never ran left
+  it null, and the successor wakes as usual. Any other leftover file of that
+  name is dropped and removed, as before.
+- **Pruners spare a handover in flight.** `readUnreadInboxStates`, the AGY
+  hook (`mesh_hook.mjs`) and the sidecar (`watcher.mjs`) leave a dead-PID
+  record alone while it holds pending messages and is younger than 10
+  minutes (`HANDOVER_TTL_MS`). After that it is stale like any other.
+- **ANTIGRAVITY variables no longer matter.** `ANTIGRAVITY_LS_ADDRESS` or
+  `ANTIGRAVITY_AGENTAPI_EXE` in the environment (a Grok TUI started from an
+  Antigravity Hub shell) used to switch the wake off; `agentapi` is now used
+  only for AGY hosts.
 
 ---
 
 ## 5. Measured results
 
-Rig: a second Grok TUI in a hidden console in `%TEMP%\gt_live2`, with a
+Rig: a second Grok TUI in a hidden console in `%TEMP%\gt-live`, with a
 project `.grok/config.toml` that points `remote-pi-mesh` at the worktree
 `dist/`. The Pi peer (`remote_pi_work_grok-trigger@remote_pi`) sent with
 `agent_send`; Grok had to answer with `agent_send` and `re`.
@@ -190,15 +220,36 @@ Grok does not pipe the mesh server's stderr into `~/.grok/logs/mcp/*.stderr.log`
 (the file stays empty). To debug, read the inbox state file:
 `pending`, `unreadCount` and `ppid` (= TUI PID) tell what the server saw.
 
+The restart handover has an automated rig that needs no Grok at all:
+`src/mcp/mesh_server.handover.test.ts` runs the built server over stdio in an
+isolated `REMOTE_PI_HOME` and checks the re-queue, the drop, the take-over
+before the broker connect under a dead-PID pruner, the shutdown keep and
+remove, and the Grok host without a TUI.
+
 ---
 
 ## 7. What is not covered
 
 - **Busy sessions cost one extra turn.** Without Grok hooks there is no
   conversation record, so a message in mid-turn takes the cold-start path: the
-  wake line is typed, Grok queues it as a follow-up (`follow_up_behavior =
-  "queue"`), and the follow-up turn reads the inbox. It works (run 4) but the
-  model is called once more than with AGY's `Stop` continuation.
+  wake line is typed, Grok queues it as a follow-up, and the follow-up turn
+  reads the inbox. It works (run 4) but the model is called once more than
+  with AGY's `Stop` continuation.
+- **The busy case depends on `follow_up_behavior`.** The default
+  `[ui].follow_up_behavior = "queue"` runs the typed line after the current
+  turn. With `"interrupt"` the same keystrokes cancel the running turn and
+  send the wake line at once (Grok's cancel-and-send), so a mid-turn message
+  would cut the user's turn short. Keep the default while the wake is on.
+- **Handover window and TTL.** The restart handover relies on the state file
+  surviving from the old server's shutdown to the successor's lock, now a few
+  milliseconds apart. A pruner that does not know the sparing rule and runs
+  exactly in that window (an older build's AGY hook) can still delete it;
+  the 10-minute TTL bounds how long a spared record with message bodies
+  stays on disk after a host died without a successor.
+- **PID recycling is checked, not proven.** The registry match uses the
+  process start time and the folder. A TUI started within one second of a
+  dead TUI's registration and handed its PID would pass; that is not a
+  realistic sequence, but it is the slack the check allows.
 - **Grok hooks for parity with AGY** are designed but not implemented:
   - `UserPromptSubmit`, `PreToolUse`, `PostToolUse` → record `busy` (as
     `SessionStart` / `PreInvocation` do for AGY).
@@ -255,10 +306,18 @@ Grok does not pipe the mesh server's stderr into `~/.grok/logs/mcp/*.stderr.log`
 ## 9. Files
 
 - `src/session/grok_host.ts` (new): `isGrokMcpHost`, `findGrokTuiPid`,
-  `readGrokActiveSessions`.
-- `src/session/agy_wake.ts`: `canTerminalWake`.
+  `matchRegisteredGrokSession`, `readGrokActiveSessions`,
+  `createAncestorQuery`.
+- `src/session/agy_wake.ts`: `canTerminalWake`; `agentapi` only for AGY hosts.
 - `src/mcp/mesh_server.ts`: `terminalWakeHost()`, `hostTuiPid()`,
-  `recoverUnreadFromPreviousServer()`, shutdown keeps unread state.
-- `src/mcp/inbox_state.ts`: `pending` in the state record,
-  `readInboxHandoff()`.
-- Tests: `grok_host.test.ts`, `agy_wake.test.ts`, `inbox_state.test.ts`.
+  `persistInboxSidecar()`, `recoverUnreadFromPreviousServer()` (before the
+  broker connect), shutdown keeps unread state.
+- `src/mcp/inbox_state.ts`: bounded `pending` and `wokenKey` in the state
+  record, `readInboxHandoff()`, `shouldSpareDeadInboxRecord()`,
+  `MeshInbox.pending()`.
+- `agy-plugin/scripts/mesh_hook.mjs`, `agy-plugin/sidecars/mesh-watcher/watcher.mjs`:
+  spare a handover record younger than 10 minutes.
+- Tests: `grok_host.test.ts`, `agy_wake.test.ts`, `inbox_state.test.ts`, and
+  `mesh_server.handover.test.ts` (the built server over stdio: re-queue,
+  drop, take-over-before-connect under a pruner, shutdown keep/remove, Grok
+  without TUI).

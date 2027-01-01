@@ -14,6 +14,13 @@
  * TUI name appears. Same idea as `mesh_hook.mjs`'s `resolveSessionHostPid`,
  * which skips the shell that wrapped a hook.
  *
+ * That process must also be the interactive session Grok registered in
+ * `~/.grok/active_sessions.json`: a headless `grok -p` shares its caller's
+ * console, and keys typed there would outlive the run and land in that shell.
+ * A bare PID match is not enough, because Windows recycles PIDs (a stale
+ * registry entry with the PID of a long-gone TUI was observed); the entry's
+ * `opened_at` must not predate the process, and its `cwd` must be ours.
+ *
  * Grok has no equivalent of `agentapi send-message` for a shell-route TUI
  * (only the daemon/leader route lets a second client start a turn in a
  * session), so the console wake is the idle trigger, exactly as for the `agy`
@@ -24,6 +31,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { normalizeWorkspacePath } from "../mcp/inbox_state.js";
 
 /** Process names (lower-cased base name) of the Grok TUI executable. */
 export const GROK_TUI_PROCESS_NAMES: ReadonlySet<string> = new Set([
@@ -35,20 +43,30 @@ export const GROK_TUI_PROCESS_NAMES: ReadonlySet<string> = new Set([
 
 const MAX_ANCESTOR_HOPS = 8;
 const QUERY_TIMEOUT_MS = 10_000;
-const MAX_STDOUT_BYTES = 256;
+const MAX_STDOUT_BYTES = 4_096;
+/** `opened_at` may trail the process start by any amount (a `/new` session
+ *  re-registers); it never leads it. Clock granularity gets this slack. */
+const OPENED_AT_SLACK_MS = 1_000;
 
-export interface ProcessParentInfo {
+/** One process of the ancestor chain, as the OS reported it. */
+export interface ProcessInfo {
+  readonly pid: number;
   readonly ppid: number | null;
   readonly name: string;
+  /** Process creation time (ms epoch), or null when the OS did not tell. */
+  readonly startedAt: number | null;
 }
 
-export type ParentQuery = (pid: number) => Promise<ProcessParentInfo | null>;
+/** `chain[0]` describes `startPid`, `chain[1]` its parent, and so on. */
+export type AncestorQuery = (startPid: number, maxHops: number) => Promise<ProcessInfo[]>;
 
 export interface FindGrokTuiPidDeps {
-  readonly queryParent?: ParentQuery;
+  readonly queryAncestors?: AncestorQuery;
   readonly maxHops?: number;
   /** Default true: the TUI must be a registered interactive session. */
   readonly requireRegistered?: boolean;
+  /** Working directory the registry entry must match (the mesh server's). */
+  readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly now?: () => number;
 }
@@ -66,6 +84,8 @@ export interface GrokActiveSession {
   readonly sessionId: string;
   readonly pid: number;
   readonly cwd: string;
+  /** `opened_at` of the registry entry (ms epoch), or null when unreadable. */
+  readonly openedAt: number | null;
 }
 
 /** `~/.grok/active_sessions.json`: Grok's cross-process registry of its
@@ -87,16 +107,70 @@ export function readGrokActiveSessions(env: NodeJS.ProcessEnv = process.env): Gr
       if (!entry || typeof entry !== "object") continue;
       const e = entry as Record<string, unknown>;
       if (typeof e["pid"] !== "number" || !Number.isInteger(e["pid"]) || e["pid"] <= 0) continue;
+      const openedRaw = typeof e["opened_at"] === "string" ? Date.parse(e["opened_at"]) : NaN;
       sessions.push({
         sessionId: typeof e["session_id"] === "string" ? e["session_id"] : "",
         pid: e["pid"],
         cwd: typeof e["cwd"] === "string" ? e["cwd"] : "",
+        openedAt: Number.isFinite(openedRaw) ? openedRaw : null,
       });
     }
     return sessions;
   } catch {
     return [];
   }
+}
+
+function sameFolder(a: string, b: string): boolean {
+  return normalizeWorkspacePath(a) === normalizeWorkspacePath(b);
+}
+
+export type GrokSessionMatch =
+  | { readonly ok: true; readonly session: GrokActiveSession }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Decides whether `pid` is a registered interactive Grok session that is
+ * really the process we found. Three checks, each with a reason:
+ *
+ * - **PID**: an entry with that pid exists.
+ * - **Start time** (when the OS told us): the entry's `opened_at` is not
+ *   before the process started. A recycled PID's process started after the
+ *   dead TUI registered, so it fails here.
+ * - **Folder** (when both sides have one): the entry's `cwd` is the mesh
+ *   server's cwd.
+ *
+ * When neither the start time nor the folder can be checked, the match is
+ * refused: the wake types into a console, so doubt means no wake.
+ */
+export function matchRegisteredGrokSession(
+  pid: number,
+  deps: { readonly startedAt?: number | null; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv } = {},
+): GrokSessionMatch {
+  const session = readGrokActiveSessions(deps.env).find((s) => s.pid === pid);
+  if (!session) return { ok: false, reason: `pid ${pid} is not in active_sessions.json` };
+
+  const startedAt = deps.startedAt ?? null;
+  const cwd = deps.cwd?.trim() ?? "";
+  const hasFolder = cwd !== "" && session.cwd !== "";
+  if (startedAt === null && !hasFolder) {
+    return { ok: false, reason: `pid ${pid} is registered, but neither its start time nor its folder is known to check` };
+  }
+  if (startedAt !== null) {
+    if (session.openedAt === null) {
+      return { ok: false, reason: `pid ${pid} is registered without a readable opened_at` };
+    }
+    if (startedAt > session.openedAt + OPENED_AT_SLACK_MS) {
+      return {
+        ok: false,
+        reason: `pid ${pid} started ${new Date(startedAt).toISOString()}, after the session opened at ${new Date(session.openedAt).toISOString()} (recycled pid)`,
+      };
+    }
+  }
+  if (hasFolder && !sameFolder(session.cwd, cwd)) {
+    return { ok: false, reason: `pid ${pid} is registered for ${session.cwd}, not for ${cwd}` };
+  }
+  return { ok: true, session };
 }
 
 /** True when `pid` is a registered interactive Grok session (a TUI). */
@@ -107,124 +181,194 @@ export function isRegisteredGrokSessionPid(
   return readGrokActiveSessions(env).some((s) => s.pid === pid);
 }
 
+/** Runs one command, collects stdout (bounded), resolves "" on any failure. */
+function spawnCollect(
+  spawnFn: typeof spawn,
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let out = "";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    let child;
+    try {
+      child = spawnFn(command, [...args], {
+        env: process.env,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      finish("");
+      return;
+    }
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (out.length < MAX_STDOUT_BYTES) out += chunk.toString().slice(0, MAX_STDOUT_BYTES - out.length);
+    });
+    child.on("error", () => finish(""));
+    child.on("close", (code) => finish(code === 0 ? out : ""));
+    timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      finish("");
+    }, timeoutMs);
+    timer.unref?.();
+  });
+}
+
+/** `ps` etime, `[[dd-]hh:]mm:ss`, in seconds; null when it does not parse. */
+function parseEtimeSeconds(raw: string): number | null {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(raw.trim());
+  if (!m) return null;
+  const days = Number(m[1] ?? 0);
+  const hours = Number(m[2] ?? 0);
+  return ((days * 24 + hours) * 60 + Number(m[3])) * 60 + Number(m[4]);
+}
+
+/** One line of `ps -o pid=,ppid=,comm=,etime= -p <pid>`. `comm` may hold
+ *  spaces, so etime is the last field and pid/ppid the first two. */
+function parsePosixPsLine(raw: string, at: number): ProcessInfo | null {
+  const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s+((?:\d+-)?(?:\d+:)?\d+:\d+)\s*$/.exec(raw.trim());
+  if (!m) return null;
+  const secs = parseEtimeSeconds(m[4]!);
+  return {
+    pid: Number(m[1]),
+    ppid: Number(m[2]),
+    name: basename(m[3]!.trim()),
+    startedAt: secs === null ? null : at - secs * 1_000,
+  };
+}
+
 /**
- * Asks the OS for the parent PID and executable name of `pid`.
- * Windows: PowerShell CIM query (slow when cold, hence the 10 s cap).
- * POSIX: `ps -o ppid=,comm= -p <pid>`.
+ * Asks the OS for the ancestor chain of `startPid`, nearest first. Windows:
+ * one PowerShell invocation walks the whole chain (a CIM query per hop is
+ * slow when cold, a process spawn per hop would be worse). POSIX: one fast
+ * `ps` per hop. Resolves to `[]` when nothing could be read.
  */
-export function createProcessParentQuery(deps: {
+export function createAncestorQuery(deps: {
   readonly platform?: NodeJS.Platform;
   readonly spawnFn?: typeof spawn;
-} = {}): ParentQuery {
+  readonly now?: () => number;
+} = {}): AncestorQuery {
   const platform = deps.platform ?? process.platform;
   const spawnFn = deps.spawnFn ?? spawn;
-  return (pid) =>
-    new Promise((resolve) => {
-      const isWindows = platform === "win32";
-      const command = isWindows ? "powershell.exe" : "ps";
-      const args = isWindows
-        ? [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { "$($p.ParentProcessId)|$($p.Name)" }`,
-          ]
-        : ["-o", "ppid=,comm=", "-p", String(pid)];
-      let settled = false;
-      let stdout = "";
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (value: ProcessParentInfo | null): void => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        resolve(value);
-      };
-      let child;
-      try {
-        child = spawnFn(command, args, {
-          env: process.env,
-          stdio: ["ignore", "pipe", "ignore"],
-          windowsHide: true,
-        });
-      } catch {
-        finish(null);
-        return;
+  const now = deps.now ?? Date.now;
+
+  if (platform !== "win32") {
+    return async (startPid, maxHops) => {
+      const chain: ProcessInfo[] = [];
+      let pid = startPid;
+      for (let hop = 0; hop < maxHops; hop++) {
+        const out = await spawnCollect(spawnFn, "ps", ["-o", "pid=,ppid=,comm=,etime=", "-p", String(pid)], QUERY_TIMEOUT_MS);
+        const info = parsePosixPsLine(out, now());
+        if (!info) break;
+        chain.push(info);
+        if (info.ppid === null || info.ppid <= 0 || info.ppid === info.pid) break;
+        pid = info.ppid;
       }
-      child.stdout?.on("data", (chunk: Buffer | string) => {
-        if (stdout.length < MAX_STDOUT_BYTES) stdout += chunk.toString().slice(0, MAX_STDOUT_BYTES - stdout.length);
+      return chain;
+    };
+  }
+
+  return async (startPid, maxHops) => {
+    // `$pid` is read-only in PowerShell, hence `$cur`. Rows: pid|ppid|name|startedAt.
+    const script = [
+      `$cur = [uint32]${startPid}; $rows = @()`,
+      `for ($i = 0; $i -lt ${maxHops}; $i++) {`,
+      `  $p = Get-CimInstance Win32_Process -Filter "ProcessId=$cur"`,
+      `  if (-not $p) { break }`,
+      `  $started = ""`,
+      `  if ($p.CreationDate) { $started = $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ") }`,
+      `  $rows += ("{0}|{1}|{2}|{3}" -f $p.ProcessId, $p.ParentProcessId, $p.Name, $started)`,
+      `  if ($p.ParentProcessId -le 0 -or $p.ParentProcessId -eq $p.ProcessId) { break }`,
+      `  $cur = [uint32]$p.ParentProcessId`,
+      `}`,
+      // PowerShell newline escape: the rows arrive one per line.
+      `$rows -join "\`n"`,
+    ].join("\n");
+    const out = await spawnCollect(
+      spawnFn,
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      QUERY_TIMEOUT_MS,
+    );
+    const chain: ProcessInfo[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      const [pidStr, ppidStr, nameStr, startedStr] = line.split("|");
+      const pid = Number.parseInt((pidStr ?? "").trim(), 10);
+      const ppid = Number.parseInt((ppidStr ?? "").trim(), 10);
+      if (!Number.isInteger(pid) || pid <= 0) continue;
+      const startedMs = startedStr ? Date.parse(startedStr.trim()) : NaN;
+      chain.push({
+        pid,
+        ppid: Number.isInteger(ppid) && ppid > 0 ? ppid : null,
+        name: (nameStr ?? "").trim(),
+        startedAt: Number.isFinite(startedMs) ? startedMs : null,
       });
-      child.on("error", () => finish(null));
-      child.on("close", (code) => {
-        if (code !== 0) {
-          finish(null);
-          return;
-        }
-        const raw = stdout.trim();
-        if (isWindows) {
-          const [ppidStr, nameStr] = raw.split("|");
-          const parsed = Number.parseInt((ppidStr ?? "").trim(), 10);
-          finish(Number.isInteger(parsed) && parsed > 0 ? { ppid: parsed, name: (nameStr ?? "").trim() } : null);
-          return;
-        }
-        const match = /^(\d+)\s+(.+)$/.exec(raw);
-        const parsed = match ? Number.parseInt(match[1]!, 10) : NaN;
-        finish(Number.isInteger(parsed) && parsed > 0 ? { ppid: parsed, name: (match?.[2] ?? "").trim() } : null);
-      });
-      timer = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch { /* already gone */ }
-        finish(null);
-      }, QUERY_TIMEOUT_MS);
-      timer.unref?.();
-    });
+    }
+    return chain;
+  };
 }
 
 // A found TUI pid is final; a miss (not found, not registered, query failed)
 // is retried after this long, since a TUI registers a moment after launch.
 const NULL_RESULT_TTL_MS = 30_000;
 const tuiPidCache = new Map<number, { pid: number | null; at: number }>();
-let defaultQuery: ParentQuery | null = null;
+let defaultQuery: AncestorQuery | null = null;
 
 /**
  * Walks up from `startPid` (normally `process.ppid`) and returns the PID of
  * the nearest ancestor whose executable is the Grok TUI, or null when the
  * chain ends without one (then the host is headless, `grok agent …`, or the
  * lookup failed). Results are cached per `startPid`: the ancestry of a live
- * process does not change, and a Windows query costs a second or more.
+ * process does not change, and an OS query costs a second or more.
  *
  * `requireRegistered` (default true) additionally demands that the process is
- * in `active_sessions.json`, i.e. an interactive session. A headless `grok -p`
- * shares its caller's console, and keys typed there would outlive the run and
- * land in that shell: without the registry check a wake would be attempted.
+ * the interactive session registered in `active_sessions.json`, checked with
+ * `matchRegisteredGrokSession` (pid, start time, folder). `deps.cwd` is the
+ * folder the registry entry must match; pass the mesh server's cwd.
  */
 export async function findGrokTuiPid(
   startPid: number,
   deps: FindGrokTuiPidDeps = {},
 ): Promise<number | null> {
   if (!Number.isInteger(startPid) || startPid <= 0) return null;
-  const query = deps.queryParent ?? defaultQuery ?? (defaultQuery = createProcessParentQuery());
+  const query = deps.queryAncestors ?? defaultQuery ?? (defaultQuery = createAncestorQuery());
   const nowFn = deps.now ?? Date.now;
   const now = nowFn();
-  if (!deps.queryParent) {
+  if (!deps.queryAncestors) {
     const cached = tuiPidCache.get(startPid);
     if (cached && (cached.pid !== null || now - cached.at < NULL_RESULT_TTL_MS)) return cached.pid;
   }
 
   const maxHops = deps.maxHops ?? MAX_ANCESTOR_HOPS;
-  let pid = startPid;
-  let result: number | null = null;
-  for (let hop = 0; hop < maxHops; hop++) {
-    const info = await query(pid);
-    if (!info) break;
+  const chain = await query(startPid, maxHops);
+  let tui: ProcessInfo | null = null;
+  for (const info of chain.slice(0, maxHops)) {
     if (GROK_TUI_PROCESS_NAMES.has(basename(info.name).toLowerCase())) {
-      result = pid;
+      tui = info;
       break;
     }
-    if (info.ppid === null || info.ppid <= 0 || info.ppid === pid) break;
-    pid = info.ppid;
   }
-  if (result !== null && (deps.requireRegistered ?? true) && !isRegisteredGrokSessionPid(result, deps.env)) {
-    result = null;
+
+  let result: number | null = null;
+  if (tui) {
+    result = tui.pid;
+    if (deps.requireRegistered ?? true) {
+      const match = matchRegisteredGrokSession(tui.pid, {
+        startedAt: tui.startedAt,
+        cwd: deps.cwd,
+        env: deps.env,
+      });
+      if (!match.ok) result = null;
+    }
   }
-  if (!deps.queryParent) tuiPidCache.set(startPid, { pid: result, at: now });
+  if (!deps.queryAncestors) tuiPidCache.set(startPid, { pid: result, at: now });
   return result;
 }

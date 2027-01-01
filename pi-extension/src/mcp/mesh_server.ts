@@ -149,7 +149,7 @@ function hostTuiPid(): Promise<number | null> {
   if (!_grokHost) return Promise.resolve(process.ppid);
   if (_hostTuiPid !== null) return Promise.resolve(_hostTuiPid);
   if (!_hostTuiPidTask) {
-    _hostTuiPidTask = findGrokTuiPid(process.ppid)
+    _hostTuiPidTask = findGrokTuiPid(process.ppid, { cwd: _canonCwd })
       .catch(() => null)
       .then((pid) => {
         _hostTuiPid = pid;
@@ -203,6 +203,10 @@ function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
         });
         if (outcome.action === "woken" || outcome.action === "already_woken") {
           _wakeErrorCount = 0;
+          // The cold-start key is part of the restart handover record
+          // (`wokenKey`): a successor must not wake again for a wake that
+          // happened, so persist it now rather than at the next inbox change.
+          if (outcome.action === "woken") persistInboxSidecar();
           return;
         }
         if (outcome.action === "wait_cold_start") {
@@ -236,21 +240,34 @@ function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
   _wakeTimer.unref?.();
 }
 
-function syncInboxState(messages: readonly InboxMessageLike[]): void {
+/**
+ * Writes the inbox state file from the inbox as it is now: the hooks'
+ * sidecar and the restart handover record. `messages` must be in arrival
+ * order, which is what `lastMessageId` and the cold-start wake key are built
+ * from (`MeshInbox.pending()`).
+ */
+function persistInboxSidecar(messages: readonly InboxMessageLike[] = inbox.pending()): string | null {
   const address = _mesh?.address() ?? `${_canonCwd}@${_lockedAgentName}`;
+  const path = writeInboxStateSafe({
+    cwd: _canonCwd,
+    name: _lockedAgentName,
+    address,
+    messages,
+    wokenKey: _wakeState.lastColdStartWokenKey,
+    // A Grok host's session owner is the TUI, not the runtime node in
+    // between, so a lifecycle hook's record (hostPid = grok pid) matches.
+    ...(_grokHost && _hostTuiPid !== null ? { ppid: _hostTuiPid } : {}),
+  });
+  if (path !== null) _inboxStatePath = path;
+  return path;
+}
+
+function syncInboxState(messages: readonly InboxMessageLike[]): void {
   syncMcpInboxChange(messages, {
     // Plan/182 — the unread count is the `queue` other peers see in their ACKs.
     // Refresh before writing the sidecar so a sidecar failure does not delay it.
     refreshPresence: () => _presence?.refresh(),
-    writeSidecar: (items) => writeInboxStateSafe({
-      cwd: _canonCwd,
-      name: _lockedAgentName,
-      address,
-      messages: items,
-      // A Grok host's session owner is the TUI, not the runtime node in
-      // between, so a lifecycle hook's record (hostPid = grok pid) matches.
-      ...(_grokHost && _hostTuiPid !== null ? { ppid: _hostTuiPid } : {}),
-    }),
+    writeSidecar: (items) => persistInboxSidecar(items),
     onSidecarError: () => {
       // The sidecar only feeds Antigravity lifecycle hooks — it must never take
       // the connected mesh down (a throw here previously landed in the join
@@ -302,20 +319,19 @@ async function recoverUnreadFromPreviousServer(): Promise<void> {
 
   const known = new Set(inbox.peekAll().map((m) => m.id));
   let recovered = 0;
-  let lastId: string | null = null;
   for (const msg of prev.messages) {
     if (known.has(msg.id)) continue;
     known.add(msg.id);
     inbox.push(msg);
     recovered++;
-    lastId = msg.id;
   }
   if (recovered > 0) {
     logErr(`recovered ${recovered} unread message(s) from the previous mesh server (pid ${prev.pid})`);
-    // The old server already woke the host for these (that is the turn running
-    // now); keep the cold-start wake from firing a second time for them. Same
-    // key shape as the cold-start branch of attemptWakeForInbox.
-    _wakeState.lastColdStartWokenKey = `cold:${lastId ?? ""}:${inbox.count()}`;
+    // Take over the wake the old server performed, if it performed one (its
+    // `wokenKey`): that is the turn running now, and waking again would queue
+    // a second prompt. A wake that failed or never ran left it null, and then
+    // the cold-start wake below fires as usual.
+    if (prev.wokenKey) _wakeState.lastColdStartWokenKey = prev.wokenKey;
   }
 }
 
@@ -888,6 +904,17 @@ async function tryJoinMesh(): Promise<void> {
   _lock = res;
   _lockedAgentName = res.lockedName;
 
+  // Restart handover first (review R1-1). The predecessor's state file carries
+  // a dead pid, and dead-pid pruners delete such files on sight (another
+  // host's wake path, an AGY hook of an older build). Node start, lock and
+  // broker connect take seconds, so the file is taken over before the window
+  // opens: this re-queues the messages and rewrites the file with our pid.
+  try {
+    await recoverUnreadFromPreviousServer();
+  } catch (err) {
+    logErr(`restart handover failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   const node = createConfiguredMeshNode(_lockedAgentName);
   _mesh = node;
 
@@ -895,13 +922,10 @@ async function tryJoinMesh(): Promise<void> {
     await node.connect();
     // Prune dead-PID conversation records left over by previous ephemeral runs.
     pruneDeadConversations();
-    // A restarted server (Grok's first-turn restart) hands its unread messages
-    // over before the join path rewrites the state file below.
-    await recoverUnreadFromPreviousServer();
     // Sidecar sync is last-but-non-throwing; only flip the "up" flags once
     // everything that the join contract needs has succeeded — otherwise the
     // catch below would release the lock while _joined=true suppresses retries.
-    syncInboxState(inbox.peekAll());
+    syncInboxState(inbox.pending());
     _presence = createMcpPresence({
       publish: (patch) => node.updateMeta(patch),
       readTurnState: readHostTurnState,
@@ -915,7 +939,7 @@ async function tryJoinMesh(): Promise<void> {
     // then rewrites the inbox record with the session owner's pid.
     if (_grokHost) {
       void hostTuiPid().then((pid) => {
-        if (pid !== null && !_shuttingDown) syncInboxState(inbox.peekAll());
+        if (pid !== null && !_shuttingDown) persistInboxSidecar();
       });
     }
   } catch (e) {
