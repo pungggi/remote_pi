@@ -231,16 +231,19 @@ function parseEtimeSeconds(raw: string): number | null {
   return ((days * 24 + hours) * 60 + Number(m[3])) * 60 + Number(m[4]);
 }
 
-/** One line of `ps -o pid=,ppid=,comm=,etime= -p <pid>`. `comm` may hold
- *  spaces, so etime is the last field and pid/ppid the first two. */
+/** One line of `ps -o pid=,ppid=,etime=,args= -p <pid>`: `PID PPID ELAPSED ARGS…`.
+ *  The name is the basename of the first word of `args`, the executable as
+ *  it was started. `comm` would be the thread name, and Node calls its main
+ *  thread `mainthread` on Linux (seen on CI), so it does not name the
+ *  program. */
 function parsePosixPsLine(raw: string, at: number): ProcessInfo | null {
-  const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s+((?:\d+-)?(?:\d+:)?\d+:\d+)\s*$/.exec(raw.trim());
+  const m = /^\s*(\d+)\s+(\d+)\s+((?:\d+-)?(?:\d+:)?\d+:\d+)\s+(.+)$/.exec(raw.trim());
   if (!m) return null;
-  const secs = parseEtimeSeconds(m[4]!);
+  const secs = parseEtimeSeconds(m[3]!);
   return {
     pid: Number(m[1]),
     ppid: Number(m[2]),
-    name: basename(m[3]!.trim()),
+    name: basename(m[4]!.trim().split(/\s+/)[0] ?? ""),
     startedAt: secs === null ? null : at - secs * 1_000,
   };
 }
@@ -265,7 +268,7 @@ export function createAncestorQuery(deps: {
       const chain: ProcessInfo[] = [];
       let pid = startPid;
       for (let hop = 0; hop < maxHops; hop++) {
-        const out = await spawnCollect(spawnFn, "ps", ["-o", "pid=,ppid=,comm=,etime=", "-p", String(pid)], QUERY_TIMEOUT_MS);
+        const out = await spawnCollect(spawnFn, "ps", ["-o", "pid=,ppid=,etime=,args=", "-p", String(pid)], QUERY_TIMEOUT_MS);
         const info = parsePosixPsLine(out, now());
         if (!info) break;
         chain.push(info);

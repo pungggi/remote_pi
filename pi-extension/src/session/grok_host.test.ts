@@ -1,8 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+import type { ChildProcess, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
+  createAncestorQuery,
   findGrokTuiPid,
   isGrokMcpHost,
   matchRegisteredGrokSession,
@@ -54,10 +57,22 @@ describe("grok_host", () => {
     writeFileSync(join(tempHome, "active_sessions.json"), JSON.stringify(entries), "utf8");
   }
 
+  // The registry entry's folder: a real folder of this machine, so the folder
+  // check holds on Linux CI as well as on Windows (a Windows-style path is
+  // not a path there). Created per test, like the registry file.
+  let ws = "";
+  let other = "";
+  beforeEach(() => {
+    ws = join(tempHome, "source");
+    other = join(tempHome, "other-project");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(other, { recursive: true });
+  });
+
   const tuiEntry = (overrides: Record<string, unknown> = {}) => ({
     session_id: "s1",
     pid: 30584,
-    cwd: "C:\\Users\\x\\source",
+    cwd: ws,
     opened_at: new Date(TUI_STARTED + 4_000).toISOString(),
     ...overrides,
   });
@@ -78,7 +93,7 @@ describe("grok_host", () => {
       {
         session_id: "s1",
         pid: 30584,
-        cwd: "C:\\Users\\x\\source",
+        cwd: ws,
         opened_at: "2027-01-01T11:15:46.904Z",
       },
       { session_id: "s2", pid: "12", cwd: "C:\\nope" },
@@ -88,7 +103,7 @@ describe("grok_host", () => {
       null,
     ]);
     expect(readGrokActiveSessions()).toEqual([
-      { sessionId: "s1", pid: 30584, cwd: "C:\\Users\\x\\source", openedAt: Date.parse("2027-01-01T11:15:46.904Z") },
+      { sessionId: "s1", pid: 30584, cwd: ws, openedAt: Date.parse("2027-01-01T11:15:46.904Z") },
       { sessionId: "s4", pid: 7, cwd: "/w", openedAt: null },
     ]);
 
@@ -102,7 +117,7 @@ describe("grok_host", () => {
     registerSessions([tuiEntry()]);
     const visited: number[] = [];
     const query = chainQuery(windowsChain(), visited);
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "c:\\users\\x\\source\\" })).toBe(30584);
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws + sep })).toBe(30584);
     // One query for the whole chain (a PowerShell spawn per hop would be slow).
     expect(visited).toEqual([31032]);
   });
@@ -128,27 +143,27 @@ describe("grok_host", () => {
       proc(30, 40, "WindowsTerminal.exe", T0),
       proc(40, null, "explorer.exe", T0),
     ];
-    expect(await findGrokTuiPid(10, { queryAncestors: chainQuery(claudeChain), cwd: "C:\\Users\\x\\source" })).toBeNull();
+    expect(await findGrokTuiPid(10, { queryAncestors: chainQuery(claudeChain), cwd: ws })).toBeNull();
     expect(await findGrokTuiPid(0, { queryAncestors: chainQuery(claudeChain) })).toBeNull();
     expect(await findGrokTuiPid(-1, { queryAncestors: chainQuery(claudeChain) })).toBeNull();
     // Hop limit: the TUI sits beyond maxHops.
     expect(
-      await findGrokTuiPid(31032, { queryAncestors: chainQuery(windowsChain()), maxHops: 1, cwd: "C:\\Users\\x\\source" }),
+      await findGrokTuiPid(31032, { queryAncestors: chainQuery(windowsChain()), maxHops: 1, cwd: ws }),
     ).toBeNull();
     // Nothing readable at all.
-    expect(await findGrokTuiPid(31032, { queryAncestors: async () => [], cwd: "C:\\Users\\x\\source" })).toBeNull();
+    expect(await findGrokTuiPid(31032, { queryAncestors: async () => [], cwd: ws })).toBeNull();
   });
 
   test("findGrokTuiPid refuses an unregistered grok process (headless run)", async () => {
     const query = chainQuery(windowsChain());
     // No registry file: `grok -p` shares its caller's console, nobody may type there.
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "C:\\Users\\x\\source" })).toBeNull();
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws })).toBeNull();
     // A different pid registered: still no.
-    registerSessions([{ session_id: "s9", pid: 999, cwd: "C:\\Users\\x\\source", opened_at: new Date(T0).toISOString() }]);
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "C:\\Users\\x\\source" })).toBeNull();
+    registerSessions([{ session_id: "s9", pid: 999, cwd: ws, opened_at: new Date(T0).toISOString() }]);
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws })).toBeNull();
     // Registered TUI: found.
     registerSessions([tuiEntry()]);
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "C:\\Users\\x\\source" })).toBe(30584);
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws })).toBe(30584);
   });
 
   test("R1-2: a recycled pid whose process started after the session opened is refused", async () => {
@@ -160,56 +175,59 @@ describe("grok_host", () => {
     ];
     registerSessions([tuiEntry()]);
     const query = chainQuery(recycled);
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "C:\\Users\\x\\source" })).toBeNull();
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws })).toBeNull();
 
-    const verdict = matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED + 3_600_000, cwd: "C:\\Users\\x\\source" });
+    const verdict = matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED + 3_600_000, cwd: ws });
     expect(verdict.ok).toBe(false);
     if (!verdict.ok) expect(verdict.reason).toContain("recycled pid");
 
     // The same pid, process started before the session opened: accepted.
-    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: "C:\\Users\\x\\source" })).toEqual({
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: ws })).toEqual({
       ok: true,
       session: expect.objectContaining({ pid: 30584 }),
     });
     // Slack of one second for clock granularity.
-    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED + 4_000 + 999, cwd: "C:\\Users\\x\\source" }).ok).toBe(true);
-    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED + 4_000 + 1_001, cwd: "C:\\Users\\x\\source" }).ok).toBe(false);
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED + 4_000 + 999, cwd: ws }).ok).toBe(true);
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED + 4_000 + 1_001, cwd: ws }).ok).toBe(false);
   });
 
   test("R1-2: a registered session of another folder is refused; the start time alone is not enough", async () => {
-    registerSessions([tuiEntry({ cwd: "C:\\Users\\x\\other-project" })]);
+    registerSessions([tuiEntry({ cwd: other })]);
     expect(
-      matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: "C:\\Users\\x\\source" }),
-    ).toEqual({ ok: false, reason: expect.stringContaining("not for C:\\Users\\x\\source") });
-    // Same folder in another spelling (case, trailing separator): accepted.
+      matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: ws }),
+    ).toEqual({ ok: false, reason: expect.stringContaining(`not for ${ws}`) });
+    // Same folder with a trailing separator: accepted.
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: other + sep }).ok).toBe(true);
+    // Same folder in another letter case: accepted on Windows only, where
+    // the file system ignores it; on Linux it is another folder.
     expect(
-      matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: "c:\\users\\x\\OTHER-PROJECT\\" }).ok,
-    ).toBe(true);
+      matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: other.toUpperCase() }).ok,
+    ).toBe(process.platform === "win32");
     // Through findGrokTuiPid the folder comes from the mesh server's cwd.
     registerSessions([tuiEntry()]);
-    expect(await findGrokTuiPid(31032, { queryAncestors: chainQuery(windowsChain()), cwd: "C:\\Users\\x\\elsewhere" })).toBeNull();
-    expect(await findGrokTuiPid(31032, { queryAncestors: chainQuery(windowsChain()), cwd: "C:\\Users\\x\\source" })).toBe(30584);
+    expect(await findGrokTuiPid(31032, { queryAncestors: chainQuery(windowsChain()), cwd: join(tempHome, "elsewhere") })).toBeNull();
+    expect(await findGrokTuiPid(31032, { queryAncestors: chainQuery(windowsChain()), cwd: ws })).toBe(30584);
   });
 
   test("R1-2: without a start time the folder decides; without either the match is refused", () => {
     registerSessions([tuiEntry()]);
     // Start time unknown (OS did not tell): folder match is required.
-    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: "C:\\Users\\x\\source" }).ok).toBe(true);
-    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: "C:\\Users\\x\\nope" }).ok).toBe(false);
+    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: ws }).ok).toBe(true);
+    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: join(tempHome, "nope") }).ok).toBe(false);
     expect(matchRegisteredGrokSession(30584, { startedAt: null }).ok).toBe(false);
     // Entry without opened_at: the start time cannot be checked, folder must.
     registerSessions([tuiEntry({ opened_at: "garbage" })]);
-    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: "C:\\Users\\x\\source" }).ok).toBe(false);
-    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: "C:\\Users\\x\\source" }).ok).toBe(true);
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: ws }).ok).toBe(false);
+    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: ws }).ok).toBe(true);
     // Entry without cwd: the start time must be checkable.
     registerSessions([tuiEntry({ cwd: "" })]);
-    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: "C:\\Users\\x\\source" }).ok).toBe(true);
-    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: "C:\\Users\\x\\source" }).ok).toBe(false);
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: ws }).ok).toBe(true);
+    expect(matchRegisteredGrokSession(30584, { startedAt: null, cwd: ws }).ok).toBe(false);
   });
 
   test("a session opened long after the process started is still that process (/new re-registers)", () => {
     registerSessions([tuiEntry({ opened_at: new Date(TUI_STARTED + 6 * 60 * MINUTE).toISOString() })]);
-    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: "C:\\Users\\x\\source" }).ok).toBe(true);
+    expect(matchRegisteredGrokSession(30584, { startedAt: TUI_STARTED, cwd: ws }).ok).toBe(true);
   });
 
   test("findGrokTuiPid: an injected query is never served from the module cache", async () => {
@@ -219,9 +237,44 @@ describe("grok_host", () => {
       calls++;
       return startPid === 31032 ? windowsChain() : [];
     };
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "C:\\Users\\x\\source" })).toBe(30584);
-    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: "C:\\Users\\x\\source" })).toBe(30584);
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws })).toBe(30584);
+    expect(await findGrokTuiPid(31032, { queryAncestors: query, cwd: ws })).toBe(30584);
     expect(calls).toBe(2);
+  });
+
+  test("createAncestorQuery (POSIX branch): one ps per hop, name from args, start time from etime", async () => {
+    // `ps -o pid=,ppid=,etime=,args=` output as Linux writes it: padded
+    // columns, then the command line. `comm` would say `mainthread` for a
+    // Node process there, hence args.
+    const lines: Record<number, string> = {
+      50: '     50      40       00:03 /usr/local/bin/node dist/mcp/mesh_server.js',
+      40: '     40      30    1:02:03 /home/u/.grok/runtime/abc/node/bin/node --use-system-ca x',
+      30: '     30       1    2-00:00:01 /home/u/.grok/bin/grok',
+    };
+    const spawnFn = ((command: string, args: string[]) => {
+      const child = new EventEmitter() as unknown as ChildProcess & { stdout: EventEmitter };
+      child.stdout = new EventEmitter();
+      child.kill = vi.fn().mockReturnValue(true);
+      const pid = Number(args[args.length - 1]);
+      expect(command).toBe("ps");
+      queueMicrotask(() => {
+        if (lines[pid]) child.stdout.emit("data", Buffer.from(lines[pid] + "\n"));
+        child.emit("close", 0);
+      });
+      return child;
+    }) as unknown as typeof spawn;
+    const now = Date.parse("2027-01-01T12:00:00.000Z");
+    const query = createAncestorQuery({ platform: "linux", spawnFn, now: () => now });
+    const chain = await query(50, 8);
+    expect(chain).toEqual([
+      { pid: 50, ppid: 40, name: "node", startedAt: now - 3_000 },
+      { pid: 40, ppid: 30, name: "node", startedAt: now - ((1 * 3600 + 2 * 60 + 3) * 1_000) },
+      { pid: 30, ppid: 1, name: "grok", startedAt: now - ((2 * 86400 + 1) * 1_000) },
+      // pid 1 is not in the table: the chain ends there, after the query.
+    ]);
+    // findGrokTuiPid on top of it, with the registry checks.
+    registerSessions([tuiEntry({ pid: 30, opened_at: new Date(now - 1_000).toISOString() })]);
+    expect(await findGrokTuiPid(50, { queryAncestors: query, cwd: ws })).toBe(30);
   });
 
   test("createAncestorQuery reads the real chain of this process (PowerShell on Windows, ps elsewhere)", async () => {
@@ -229,7 +282,7 @@ describe("grok_host", () => {
     const chain = await query(process.pid, 3);
     expect(chain.length).toBeGreaterThanOrEqual(1);
     expect(chain[0]!.pid).toBe(process.pid);
-    expect(chain[0]!.name.toLowerCase()).toMatch(/^(node|node\.exe)$/);
+    expect(chain[0]!.name.toLowerCase()).toMatch(/^(node|nodejs|node\.exe)$/);
     // The start time is what tells a recycled pid from the TUI (R1-2).
     expect(chain[0]!.startedAt).not.toBeNull();
     if (chain[0]!.startedAt !== null) {

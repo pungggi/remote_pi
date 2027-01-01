@@ -378,11 +378,13 @@ describe("agy_wake", () => {
   test("Grok Build host (canTerminalWake, not agy) wakes cold-start and idle sessions at the resolved TUI pid", async () => {
     const ws = join(tempHome, "ws-grok");
     const wakeViaTerminal = vi.fn().mockResolvedValue({ status: "woken" });
-    // mesh_server runs under grok's runtime node; the TUI is 30584. The server
-    // records the TUI pid as the inbox `ppid`, so a hook record (hostPid =
-    // TUI) is found for it.
+    // mesh_server runs under grok's runtime node; the resolved TUI pid is
+    // 30584 (`hostPid`, the wake target). The server records the TUI pid as
+    // the inbox `ppid`; the hook record's hostPid must be a LIVE pid (the
+    // registry prunes records of dead hosts), so it is this test process,
+    // as in the agy tests above. `deps.hostPid` decides where the keys go.
     const grokInbox = (overrides: Partial<InboxStateRecord> = {}) =>
-      makeInbox(ws, { name: "grok", ppid: 30584, ...overrides });
+      makeInbox(ws, { name: "grok", ppid: process.pid, ...overrides });
 
     // Cold start: no conversation record (Grok has no lifecycle hooks installed).
     const cold = await attemptWakeForInbox(grokInbox({ lastMessageId: "g-1" }), createAgyWakeState(0), {
@@ -409,7 +411,7 @@ describe("agy_wake", () => {
     wakeViaTerminal.mockClear();
 
     // Idle record (hook-written, hostPid = the TUI): woken once, at the TUI pid.
-    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: 30584, state: "idle" });
+    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: process.pid, state: "idle" });
     wakeViaTerminal.mockClear();
     const idle = await attemptWakeForInbox(grokInbox({ lastMessageId: "g-2" }), createAgyWakeState(0), {
       isAgyHost: false,
@@ -424,7 +426,7 @@ describe("agy_wake", () => {
     expect(wakeViaTerminal).toHaveBeenCalledWith(expect.objectContaining({ targetPid: 30584 }));
 
     // Busy record: left alone, like agy.
-    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: 30584, state: "busy" });
+    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: process.pid, state: "busy" });
     const busy = await attemptWakeForInbox(grokInbox({ lastMessageId: "g-3" }), createAgyWakeState(0), {
       isAgyHost: false,
       canTerminalWake: true,
@@ -444,7 +446,7 @@ describe("agy_wake", () => {
     const hubEnv = { ANTIGRAVITY_LS_ADDRESS: "localhost:12345", ANTIGRAVITY_AGENTAPI_EXE: "agy.exe" };
 
     // Cold start (no hooks installed): terminal wake, not "no channel".
-    const cold = await attemptWakeForInbox(makeInbox(ws, { name: "grok", ppid: 30584 }), createAgyWakeState(0), {
+    const cold = await attemptWakeForInbox(makeInbox(ws, { name: "grok", ppid: process.pid }), createAgyWakeState(0), {
       isAgyHost: false,
       canTerminalWake: true,
       hostPid: 30584,
@@ -457,9 +459,9 @@ describe("agy_wake", () => {
     expect(wakeViaAgentApi).not.toHaveBeenCalled();
 
     // Idle record (hooks installed): still the terminal, never agentapi.
-    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: 30584, state: "idle" });
+    writeConversationRecord({ conversationId: "grok-conv", workspacePath: ws, hostPid: process.pid, state: "idle" });
     wakeViaTerminal.mockClear();
-    const idle = await attemptWakeForInbox(makeInbox(ws, { name: "grok", ppid: 30584, lastMessageId: "g-9" }), createAgyWakeState(0), {
+    const idle = await attemptWakeForInbox(makeInbox(ws, { name: "grok", ppid: process.pid, lastMessageId: "g-9" }), createAgyWakeState(0), {
       isAgyHost: false,
       canTerminalWake: true,
       hostPid: 30584,
