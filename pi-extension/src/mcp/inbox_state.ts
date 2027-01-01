@@ -59,6 +59,12 @@ export interface InboxStateRecord {
   readonly lastMessageId: string | null;
   readonly updatedAt: number;
   readonly preview: readonly InboxPreviewItem[];
+  /**
+   * Full copies of the unread messages (same order as `preview`'s source).
+   * Lets the successor of a restarted mesh server hand them over
+   * (`readInboxHandoff`); hooks and sidecars read `preview` only.
+   */
+  readonly pending?: readonly InboxMessageLike[];
 }
 
 export interface WriteInboxStateParams {
@@ -154,6 +160,7 @@ function buildInboxRecord(params: WriteInboxStateParams): InboxStateRecord {
     unreadCount: params.messages.length,
     lastMessageId: lastMsg?.id ?? null,
     updatedAt: Date.now(),
+    ...(params.messages.length > 0 ? { pending: [...params.messages] } : {}),
     preview: prioritizeUrgentMessages(params.messages)
       .slice(0, MAX_PREVIEW_ITEMS)
       .map((m) => ({
@@ -240,6 +247,57 @@ export function removeInboxState(filePath: string | null | undefined): void {
     unlinkSync(filePath);
   } catch {
     // Already removed or never written.
+  }
+}
+
+export interface InboxHandoff {
+  /** PID of the mesh server that wrote the record. */
+  readonly pid: number;
+  /** Session host pid it recorded (`ppid`), or null when it recorded none. */
+  readonly ppid: number | null;
+  /** The unread messages it left behind, validated. */
+  readonly messages: InboxMessageLike[];
+}
+
+function parseHandoffMessage(raw: unknown): InboxMessageLike | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  if (typeof m["id"] !== "string" || !m["id"] || typeof m["from"] !== "string" || typeof m["at"] !== "string") {
+    return null;
+  }
+  if (m["re"] !== null && m["re"] !== undefined && typeof m["re"] !== "string") return null;
+  if (!("body" in m)) return null;
+  return {
+    id: m["id"],
+    from: m["from"],
+    at: m["at"],
+    re: typeof m["re"] === "string" ? m["re"] : null,
+    body: m["body"],
+  };
+}
+
+/**
+ * Reads the state file of `(cwd, name)` for a restart handover, without the
+ * dead-PID pruning of {@link readUnreadInboxStates}: a dead writer is exactly
+ * the case the caller wants to see. Returns null when there is no file or it
+ * names no valid writer pid; `messages` is empty when nothing was pending.
+ */
+export function readInboxHandoff(cwd: string, name: string): InboxHandoff | null {
+  const filePath = inboxStatePathFor(cwd, name);
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<InboxStateRecord>;
+    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
+    const messages = Array.isArray(parsed.pending)
+      ? parsed.pending.map(parseHandoffMessage).filter((m): m is InboxMessageLike => m !== null)
+      : [];
+    return {
+      pid: parsed.pid,
+      ppid: typeof parsed.ppid === "number" && parsed.ppid > 0 ? parsed.ppid : null,
+      messages,
+    };
+  } catch {
+    return null;
   }
 }
 

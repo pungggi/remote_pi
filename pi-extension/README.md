@@ -516,6 +516,15 @@ Name collisions inside a session get a numeric suffix automatically
 (`backend`, `backend#2`, `backend#3`). The broker assigns it and returns the
 real name to the peer.
 
+### Other harnesses as peers
+
+AGY, Claude Code and Grok Build join through the same MCP server
+(`remote-pi-mesh`, `--auto-join`). An idle AGY or Grok TUI is woken when a
+message arrives: the wake line is typed into its console and the turn reads
+the inbox. Grok Build needs `REMOTE_PI_MCP_HOST=grok` in the server's env for
+that; see [`docs/grok-trigger.md`](./docs/grok-trigger.md) for the setup, the
+measured timings and the open points.
+
 ---
 
 ## Command reference

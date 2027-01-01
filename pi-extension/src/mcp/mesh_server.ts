@@ -29,6 +29,9 @@ import {
   MIN_WAIT_TIMEOUT_MS,
   MeshInbox,
   formatIncomingMessages,
+  inboxStatePathFor,
+  isProcessAlive,
+  readInboxHandoff,
   readUnreadInboxStates,
   removeInboxState,
   writeInboxStateSafe,
@@ -50,6 +53,7 @@ import {
   createAgyWakeState,
   isAgyMcpHost,
 } from "../session/agy_wake.js";
+import { findGrokTuiPid, isGrokMcpHost } from "../session/grok_host.js";
 import { extractRpControl, handleMcpControlEnvelope } from "./control_handler.js";
 import { classifyInboundEnvelope, toConversationalMessage } from "./inbound.js";
 import { sessionSockPath, sessionAuditPath, LOCAL_SESSION_NAME } from "../session/global_config.js";
@@ -73,6 +77,7 @@ const MAX_JOIN_ATTEMPTS = 4;
 const DIRECT_WAKE_FALLBACK_DELAY_MS = 300;
 const DIRECT_WAKE_BUSY_RETRY_MS = 1_000;
 const MAX_FALLBACK_WAKE_ERROR_RETRIES = 5;
+const HOST_PID_RETRY_MS = 30_000;
 
 // ── Args / config ─────────────────────────────────────────────────────────────
 
@@ -121,6 +126,46 @@ let _wakeInFlight = false;
 let _wakeErrorCount = 0;
 const _wakeState = createAgyWakeState();
 
+/**
+ * Grok Build hosts (`REMOTE_PI_MCP_HOST=grok`) wake through the same console
+ * path as the `agy` CLI (docs/grok-trigger.md). Their TUI is NOT
+ * `process.ppid`: Grok runs the mesh server under a runtime `node.exe` with a
+ * hidden console of its own, so the wake target is the `grok` process above
+ * it (`grok_host.ts`), resolved once on the first wake. Without a TUI pid a
+ * Grok host has no wake channel at all: typing into the hidden console would
+ * report success and reach nobody.
+ */
+const _grokHost = isGrokMcpHost();
+let _hostTuiPid: number | null = null;
+let _hostTuiPidTask: Promise<number | null> | null = null;
+
+function terminalWakeHost(): boolean {
+  return isAgyMcpHost(_baseAgentName) || _grokHost;
+}
+
+/** The pid whose console the TUI reads: `process.ppid` for agy, the `grok`
+ *  process for Grok (null while unresolved or when there is none). */
+function hostTuiPid(): Promise<number | null> {
+  if (!_grokHost) return Promise.resolve(process.ppid);
+  if (_hostTuiPid !== null) return Promise.resolve(_hostTuiPid);
+  if (!_hostTuiPidTask) {
+    _hostTuiPidTask = findGrokTuiPid(process.ppid)
+      .catch(() => null)
+      .then((pid) => {
+        _hostTuiPid = pid;
+        if (pid === null) {
+          logErr("grok TUI process not found above the mesh server — idle wake is off for this session");
+          // A TUI registers a moment after it starts: look again later
+          // instead of caching the miss for the life of this server.
+          const retry = setTimeout(() => { _hostTuiPidTask = null; }, HOST_PID_RETRY_MS);
+          retry.unref?.();
+        }
+        return pid;
+      });
+  }
+  return _hostTuiPidTask;
+}
+
 function clearWakeTimer(): void {
   if (_wakeTimer) {
     clearTimeout(_wakeTimer);
@@ -130,7 +175,7 @@ function clearWakeTimer(): void {
 
 function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
   if (_shuttingDown) return;
-  if (!isAgyMcpHost(_baseAgentName)) return;
+  if (!terminalWakeHost()) return;
   clearWakeTimer();
   _wakeTimer = setTimeout(() => {
     _wakeTimer = null;
@@ -146,9 +191,15 @@ function scheduleAgyWake(delayMs = DIRECT_WAKE_FALLBACK_DELAY_MS): void {
         const mine = states.find((s) => s.pid === process.pid);
         if (!mine || mine.unreadCount <= 0) return;
 
+        // No TUI process (headless `grok -p`, `grok agent …`, or the lookup
+        // failed): nothing reads a console, so there is nobody to wake.
+        const hostPid = await hostTuiPid();
+        if (hostPid === null || _shuttingDown) return;
+
         const outcome = await attemptWakeForInbox(mine, _wakeState, {
           isAgyHost: isAgyMcpHost(_baseAgentName),
-          hostPid: process.ppid,
+          canTerminalWake: true,
+          hostPid,
         });
         if (outcome.action === "woken" || outcome.action === "already_woken") {
           _wakeErrorCount = 0;
@@ -196,6 +247,9 @@ function syncInboxState(messages: readonly InboxMessageLike[]): void {
       name: _lockedAgentName,
       address,
       messages: items,
+      // A Grok host's session owner is the TUI, not the runtime node in
+      // between, so a lifecycle hook's record (hostPid = grok pid) matches.
+      ...(_grokHost && _hostTuiPid !== null ? { ppid: _hostTuiPid } : {}),
     }),
     onSidecarError: () => {
       // The sidecar only feeds Antigravity lifecycle hooks — it must never take
@@ -216,6 +270,53 @@ function syncInboxState(messages: readonly InboxMessageLike[]): void {
       }
     },
   });
+}
+
+/**
+ * Restart handover (docs/grok-trigger.md): Grok restarts a session's MCP
+ * servers when the session's first turn starts, so a message that arrived
+ * before that turn sat in a server that is now gone, and the wake turn that
+ * the old server injected found an empty inbox. The old server keeps its state
+ * file when it shuts down with unread messages (`shutdown`); this recovers
+ * them when the SAME host (same TUI pid) brings up the successor. Any other
+ * leftover file for this (cwd, name) is stale and removed.
+ */
+async function recoverUnreadFromPreviousServer(): Promise<void> {
+  const statePath = inboxStatePathFor(_canonCwd, _lockedAgentName);
+  const prev = readInboxHandoff(_canonCwd, _lockedAgentName);
+  if (!prev || prev.pid === process.pid) return;
+  const stale = async (why: string): Promise<void> => {
+    if (prev.messages.length > 0) {
+      logErr(`dropping ${prev.messages.length} unread message(s) left by mesh server ${prev.pid}: ${why}`);
+    }
+    removeInboxState(statePath);
+  };
+  if (prev.messages.length === 0) {
+    removeInboxState(statePath);
+    return;
+  }
+  if (isProcessAlive(prev.pid)) return; // not ours to touch
+  const hostPid = await hostTuiPid();
+  if (hostPid === null) return await stale("session host unknown");
+  if (prev.ppid !== hostPid) return await stale("another session of this host name");
+
+  const known = new Set(inbox.peekAll().map((m) => m.id));
+  let recovered = 0;
+  let lastId: string | null = null;
+  for (const msg of prev.messages) {
+    if (known.has(msg.id)) continue;
+    known.add(msg.id);
+    inbox.push(msg);
+    recovered++;
+    lastId = msg.id;
+  }
+  if (recovered > 0) {
+    logErr(`recovered ${recovered} unread message(s) from the previous mesh server (pid ${prev.pid})`);
+    // The old server already woke the host for these (that is the turn running
+    // now); keep the cold-start wake from firing a second time for them. Same
+    // key shape as the cold-start branch of attemptWakeForInbox.
+    _wakeState.lastColdStartWokenKey = `cold:${lastId ?? ""}:${inbox.count()}`;
+  }
 }
 
 const inbox = new MeshInbox((messages) => {
@@ -648,10 +749,10 @@ let _shuttingDown = false;
  * its first hook ran.
  */
 function readHostTurnState(): McpTurnState | null {
-  if (!isAgyMcpHost(_baseAgentName)) return null;
+  if (!terminalWakeHost()) return null;
   const conversation = findConversationForInbox({
     cwd: _canonCwd,
-    ppid: process.ppid,
+    ppid: _grokHost ? (_hostTuiPid ?? process.ppid) : process.ppid,
     name: _lockedAgentName,
   });
   return conversation?.state ?? null;
@@ -794,6 +895,9 @@ async function tryJoinMesh(): Promise<void> {
     await node.connect();
     // Prune dead-PID conversation records left over by previous ephemeral runs.
     pruneDeadConversations();
+    // A restarted server (Grok's first-turn restart) hands its unread messages
+    // over before the join path rewrites the state file below.
+    await recoverUnreadFromPreviousServer();
     // Sidecar sync is last-but-non-throwing; only flip the "up" flags once
     // everything that the join contract needs has succeeded — otherwise the
     // catch below would release the lock while _joined=true suppresses retries.
@@ -807,6 +911,13 @@ async function tryJoinMesh(): Promise<void> {
     meshReady = true;
     _joined = true;
     _lockAttempt = 0;
+    // A Grok host learns its TUI pid in the background (one OS query) and
+    // then rewrites the inbox record with the session owner's pid.
+    if (_grokHost) {
+      void hostTuiPid().then((pid) => {
+        if (pid !== null && !_shuttingDown) syncInboxState(inbox.peekAll());
+      });
+    }
   } catch (e) {
     _lockAttempt++;
     meshReady = false;
@@ -848,8 +959,11 @@ function shutdown(): void {
   if (_lockRetryTimer) { clearTimeout(_lockRetryTimer); _lockRetryTimer = null; }
   clearWakeTimer();
   _presence?.stop();
+  // Unread messages survive in the state file for the successor this host may
+  // start (see recoverUnreadFromPreviousServer); an empty one is removed.
+  const hadUnread = inbox.count() > 0;
   inbox.close();
-  removeInboxState(_inboxStatePath);
+  if (!hadUnread) removeInboxState(_inboxStatePath);
   // Clean up ephemeral conversation records owned by this host (e.g. `agy -p`)
   // and sweep any stale dead-PID entries.
   removeConversationsForHost(process.ppid, _canonCwd);

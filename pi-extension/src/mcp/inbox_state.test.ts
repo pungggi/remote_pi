@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   MeshInbox,
   formatBodyPreview,
+  readInboxHandoff,
   readUnreadInboxStates,
   removeInboxState,
   writeInboxState,
@@ -326,5 +327,72 @@ describe("inbox_state", () => {
     expect(records[0]!.preview[0]!.id).toBe("urg-7");
     expect(records[0]!.preview[0]!.urgent).toBe(true);
     expect(records[0]!.preview.slice(1).map((p) => p.id)).toEqual(["ord-1", "ord-2", "ord-3", "ord-4"]);
+  });
+
+  test("the state file carries full pending messages and readInboxHandoff reads them back without pruning", () => {
+    const cwd = join(tempHome, "proj-handoff");
+    const msgs = [
+      sampleMsg({ id: "h-1", body: { task: "full body 1" } }),
+      sampleMsg({ id: "h-2", re: "h-1", body: "full body 2" }),
+    ];
+    const statePath = writeInboxState({
+      cwd,
+      name: "grok",
+      address: `${cwd}@grok`,
+      pid: 424242, // a server that is already gone
+      ppid: 777,
+      messages: msgs,
+    });
+
+    // Pending keeps the bodies and the arrival order, unlike the capped preview.
+    const onDisk = JSON.parse(readFileSync(statePath, "utf8")) as { pending: unknown[]; preview: unknown[] };
+    expect(onDisk.pending).toEqual(msgs);
+
+    // A dead writer is exactly the handover case: the file must survive the read.
+    const handoff = readInboxHandoff(cwd, "grok");
+    expect(handoff).toEqual({ pid: 424242, ppid: 777, messages: msgs });
+    expect(existsSync(statePath)).toBe(true);
+
+    // The regular reader prunes the dead writer's file (unchanged behaviour).
+    expect(readUnreadInboxStates([cwd])).toEqual([]);
+    expect(existsSync(statePath)).toBe(false);
+    expect(readInboxHandoff(cwd, "grok")).toBeNull();
+  });
+
+  test("readInboxHandoff drops malformed pending entries and reports a missing ppid as null", () => {
+    const cwd = join(tempHome, "proj-handoff-bad");
+    const statePath = writeInboxState({ cwd, name: "grok", address: `${cwd}@grok`, pid: process.pid, messages: [] });
+    expect(readInboxHandoff(cwd, "grok")).toEqual({ pid: process.pid, ppid: process.ppid, messages: [] });
+
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        pid: process.pid,
+        cwd,
+        name: "grok",
+        address: `${cwd}@grok`,
+        unreadCount: 3,
+        lastMessageId: "ok-2",
+        updatedAt: Date.now(),
+        preview: [],
+        pending: [
+          { id: "ok-1", from: "a@pi", re: null, at: "2027-01-01T12:00:00Z", body: { x: 1 } },
+          { id: "", from: "a@pi", at: "2027-01-01T12:00:00Z", body: 1 },
+          { id: "bad-re", from: "a@pi", re: 5, at: "2027-01-01T12:00:00Z", body: 1 },
+          { id: "no-body", from: "a@pi", at: "2027-01-01T12:00:00Z" },
+          "junk",
+          { id: "ok-2", from: "b@pi", re: "ok-1", at: "2027-01-01T12:00:01Z", body: "two" },
+        ],
+      }),
+      "utf8",
+    );
+    expect(readInboxHandoff(cwd, "grok")).toEqual({
+      pid: process.pid,
+      ppid: null,
+      messages: [
+        { id: "ok-1", from: "a@pi", re: null, at: "2027-01-01T12:00:00Z", body: { x: 1 } },
+        { id: "ok-2", from: "b@pi", re: "ok-1", at: "2027-01-01T12:00:01Z", body: "two" },
+      ],
+    });
   });
 });

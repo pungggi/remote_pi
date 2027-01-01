@@ -68,6 +68,12 @@ export interface AgyWakeDeps {
   readonly platform?: NodeJS.Platform;
   readonly hostPid?: number;
   readonly isAgyHost: boolean;
+  /**
+   * The host's TUI reads its console with the console API, so a keystroke
+   * wake can start a turn in it. Defaults to `isAgyHost`; Grok Build sets it
+   * (its TUI wakes the same way, see `grok_host.ts`).
+   */
+  readonly canTerminalWake?: boolean;
   readonly coldStartGraceMs?: number;
   readonly terminalWakeCooldownMs?: number;
   readonly now?: () => number;
@@ -326,6 +332,7 @@ export async function attemptWakeForInbox(
   const now = nowFn();
   const cooldownMs = deps.terminalWakeCooldownMs ?? DEFAULT_TERMINAL_WAKE_COOLDOWN_MS;
   const hasAgentApiEnv = Boolean(env["ANTIGRAVITY_LS_ADDRESS"] || env["ANTIGRAVITY_AGENTAPI_EXE"]);
+  const canTerminalWake = deps.canTerminalWake ?? deps.isAgyHost;
   const findConv = deps.findConversation ?? findConversationForInbox;
   const conv = findConv(inbox);
 
@@ -365,7 +372,7 @@ export async function attemptWakeForInbox(
       }
     }
 
-    if (!deps.isAgyHost) return { action: "no_wake_channel" };
+    if (!canTerminalWake) return { action: "no_wake_channel" };
 
     // Post-terminal-wake cooldown: prevents burst messages arriving while
     // `console_wake.ps1` / `SessionStart` / `PreInvocation` are still settling
@@ -412,7 +419,7 @@ export async function attemptWakeForInbox(
   }
 
   // 3. No conversation record yet (cold-start interactive `agy` CLI sitting at empty prompt).
-  if (!deps.isAgyHost || hasAgentApiEnv) {
+  if (!canTerminalWake || hasAgentApiEnv) {
     return { action: "no_wake_channel" };
   }
 

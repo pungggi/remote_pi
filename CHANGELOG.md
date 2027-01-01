@@ -16,6 +16,19 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Added
 
+- **Grok Build reads mesh messages while idle (pi-extension, MCP server)**.
+  A `remote-pi-mesh` server started with `REMOTE_PI_MCP_HOST=grok` now wakes
+  an idle Grok TUI the way the `agy` CLI is woken: 300 ms after a message
+  lands, the wake line is typed into the TUI's console and the turn reads
+  the inbox. Details and measurements: `docs/grok-trigger.md`.
+  - **The TUI is not `process.ppid`.** Grok runs the server under a runtime
+    node with a hidden console; the wake targets the `grok` process found by
+    walking the ancestor chain (`grok_host.ts`).
+  - **Headless runs stay untouched.** A `grok` process that is not in
+    `~/.grok/active_sessions.json` (`grok -p`, `grok agent …`) has no wake
+    channel, so keys never land in the caller's shell.
+  - **Measured:** wake prompt in the TUI 4 to 6 s after `agent_send`; the
+    reply arrives 18 to 19 s after the send (model time).
 - **Start a spawned session at a thinking level (plan/191, pi-extension)**.
   `spawn_worktree` takes `thinking`: one of the 7 SDK levels (`off`, `minimal`,
   `low`, `medium`, `high`, `xhigh`, `max`), passed to the new Pi as the
@@ -145,6 +158,14 @@ and 0.10.1 releases moved to their sections on 2026-11-27.
 
 ### Fixed
 
+- **Unread mesh messages survive a restart of the MCP server (pi-extension)**.
+  Grok restarts a session's MCP servers when the session's first turn
+  starts, and the inbox is in memory: the message that triggered the wake
+  was gone when the model read the inbox. The state file now carries the
+  full pending messages, `shutdown` keeps it while messages are unread, and
+  the successor of the **same** host PID re-queues them at join (then marks
+  the wake as done, so the running turn is not woken twice). A leftover file
+  of another session of that name is removed as before.
 - **Dialogs of other Pi extensions reach the phone (plan/190, app part)**. A
   plain confirm shows the question with `No` and `Yes`; the close button
   still cancels it. A multi-line prompt starts with its existing text.
